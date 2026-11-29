@@ -30,7 +30,7 @@ mk-storage = { path = "crates/storage" }
 mockall = "0.15.0"
 
 # Error handling
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 thiserror = "2.0.21"
 
 # Crypto
