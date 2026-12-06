@@ -42,7 +42,7 @@ secrecy = "0.10.3"
 sha2 = "0.11.2"
 
 bytes = "1.12.2"
-mail-parser = "1.0.3"
+mail-parser = "1.0.4"
 
 # HTML email rendering
 ammonia = "4.2.5"
