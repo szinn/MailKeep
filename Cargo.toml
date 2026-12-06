@@ -60,13 +60,13 @@ async-imap = { version = "0.12.0", default-features = false, features = [
 ] }
 futures = "0.3.34"
 rustls = { version = "0.23.48", default-features = false, features = [
-    "ring",
+    "aws_lc_rs",
     "logging",
     "std",
     "tls12",
 ] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = [
-    "ring",
+    "aws_lc_rs",
     "logging",
     "tls12",
 ] }

@@ -79,9 +79,7 @@ fn format_folders(folders: &[RemoteFolder]) -> String {
     let mut out = format!("{} folder{}:\n", folders.len(), if folders.len() == 1 { "" } else { "s" });
     let width = folders.iter().map(|f| f.path.chars().count()).max().unwrap_or(0);
     for folder in folders {
-        let tag = folder
-            .special_use
-            .map_or_else(|| if folder.no_select { "(noselect)" } else { "" }, special_use_tag);
+        let tag = folder.special_use.map_or(if folder.no_select { "(noselect)" } else { "" }, special_use_tag);
         // Writing to a String is infallible.
         if tag.is_empty() {
             let _ = writeln!(out, "  {}", folder.path);

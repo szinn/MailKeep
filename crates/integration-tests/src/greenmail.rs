@@ -88,7 +88,7 @@ impl Greenmail {
 /// `ring` provider explicitly via `builder_with_provider` so the test never
 /// depends on a process-level default `CryptoProvider` being installed.
 fn insecure_adapter() -> ImapAdapter {
-    let config = rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+    let config = rustls::ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
         .with_safe_default_protocol_versions()
         .expect("ring provider supports the default protocol versions")
         .dangerous()
@@ -181,7 +181,9 @@ mod danger {
         }
 
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+            rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
         }
     }
 }
