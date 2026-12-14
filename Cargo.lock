@@ -107,7 +107,7 @@ version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9b3e85fba3bb93b4a9ad0f599f4eb839f1897a6252021a9846c42573046d5ce"
 dependencies = [
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -732,7 +732,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "http-body",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2867,7 +2867,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee93edf3c501f0035bbeffeccfed0b79e14c311f12195ec0e661e114a0f60da4"
 dependencies = [
  "portable-atomic",
- "rand 0.10.4",
+ "rand 0.10.5",
  "web-time",
 ]
 
@@ -4578,7 +4578,7 @@ dependencies = [
  "mk-core",
  "mk-parser",
  "openidconnect",
- "rand 0.10.4",
+ "rand 0.10.5",
  "secrecy",
  "serde",
  "thiserror 2.0.21",
@@ -5612,7 +5612,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash 2.1.4",
@@ -5683,9 +5683,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
@@ -6918,7 +6918,7 @@ dependencies = [
  "log",
  "md-5",
  "memchr",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rust_decimal",
  "serde",
  "serde_json",
