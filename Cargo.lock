@@ -4279,9 +4279,9 @@ dependencies = [
 
 [[package]]
 name = "mail-parser"
-version = "1.0.4"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8327f86a65209fd5f54006de983f5ee116135a85e6e529442c069adc098ae21"
+checksum = "7cf90f9a98c022f60db5c29f57aad3c844136cfd850dff03ddf4ddc692fea06d"
 dependencies = [
  "encodify",
  "hashify",
