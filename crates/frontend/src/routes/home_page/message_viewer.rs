@@ -18,14 +18,25 @@ pub(crate) struct AttachmentDto {
     pub size_bytes: i64,
 }
 
+/// One address for the viewer. `mailto` is the full precomputed href; `None`
+/// means the address is rendered as plain text (unknown sender).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AddressDto {
+    pub name: Option<String>,
+    pub address: String,
+    pub mailto: Option<String>,
+}
+
 /// Everything the viewer renders for one message.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MessageViewDto {
     pub token: String,
     pub subject: Option<String>,
-    pub from: String,
-    pub to: Vec<String>,
-    pub cc: Vec<String>,
+    pub from: AddressDto,
+    pub to: Vec<AddressDto>,
+    pub cc: Vec<AddressDto>,
+    pub bcc: Vec<AddressDto>,
+    pub reply_to: Vec<AddressDto>,
     pub date_display: Option<String>,
     /// Sanitized HTML for the iframe srcdoc; `None` when there is no HTML body
     /// or the raw bytes are unavailable.
@@ -65,6 +76,40 @@ pub(crate) async fn view_message(token: String, load_remote: bool) -> Result<Mes
     Ok(build_dto(&message, &attachments, rendered))
 }
 
+/// Percent-encode every UTF-8 byte outside `A-Za-z0-9 - . _ ~ @ + ! $ ' * =`
+/// (uppercase hex) so the address is safe inside a `mailto:` href.
+#[cfg(feature = "server")]
+fn encode(s: &str) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~@+!$'*=".contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Map an address + optional display name to its DTO. Blank names and names
+/// equal to the address are dropped; the parser's unknown-sender sentinel gets
+/// no `mailto`.
+#[cfg(feature = "server")]
+fn to_address_dto(address: &str, name: Option<&str>) -> AddressDto {
+    let name = name
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(address))
+        .map(str::to_string);
+    let mailto = (address != mk_parser::SENTINEL_FROM).then(|| format!("mailto:{}", encode(address)));
+    AddressDto {
+        name,
+        address: address.to_string(),
+        mailto,
+    }
+}
+
 /// Pure DTO assembly, unit-tested without axum plumbing. `rendered` is `None`
 /// on the blob-missing path (headers + attachments, no body).
 #[cfg(feature = "server")]
@@ -77,8 +122,9 @@ fn build_dto(
 
     use crate::routes::account_add_page::dtos::relative_time;
 
-    let display_addr = |a: &mk_core::message::NamedAddress| a.name.clone().unwrap_or_else(|| a.address.as_str().to_string());
-    let from = message.from_name.clone().unwrap_or_else(|| message.from_address.as_str().to_string());
+    let map_addrs =
+        |addrs: &[mk_core::message::NamedAddress]| -> Vec<AddressDto> { addrs.iter().map(|a| to_address_dto(a.address.as_str(), a.name.as_deref())).collect() };
+    let from = to_address_dto(message.from_address.as_str(), message.from_name.as_deref());
     let (body_html, body_text, has_remote_content) = match rendered {
         Some(r) => (r.html, r.text, r.has_remote_content),
         None => (None, None, false),
@@ -88,8 +134,10 @@ fn build_dto(
         token: message.token.to_string(),
         subject: message.subject.clone(),
         from,
-        to: message.to_addresses.iter().map(display_addr).collect(),
-        cc: message.cc_addresses.iter().map(display_addr).collect(),
+        to: map_addrs(&message.to_addresses),
+        cc: map_addrs(&message.cc_addresses),
+        bcc: map_addrs(&message.bcc_addresses),
+        reply_to: map_addrs(&message.reply_to_addresses),
         date_display: message.sent_date.map(|t| relative_time(t, Utc::now())),
         body_html,
         body_text,
@@ -130,6 +178,38 @@ fn build_srcdoc(body_html: &str, load_remote: bool) -> String {
          {img_src}; font-src 'self'\"><base target=\"_blank\"><meta name=\"color-scheme\" content=\"light\"></head><body bgcolor=\"#ffffff\" \
          text=\"#111827\">{body_html}</body></html>"
     )
+}
+
+/// One header row's addresses: `Label: Name <address>, …`, with only the
+/// address linked (plain text when there is no `mailto`).
+#[component]
+fn AddressList(label: &'static str, addrs: Vec<AddressDto>) -> Element {
+    let last = addrs.len().saturating_sub(1);
+    rsx! {
+        span { "{label}: " }
+        for (i, a) in addrs.into_iter().enumerate() {
+            span { key: "{i}",
+                if let Some(name) = a.name.clone() {
+                    "{name} <"
+                }
+                if let Some(href) = a.mailto.clone() {
+                    a {
+                        href: "{href}",
+                        class: "underline hover:text-blue-600 dark:hover:text-blue-400",
+                        "{a.address}"
+                    }
+                } else {
+                    span { "{a.address}" }
+                }
+                if a.name.is_some() {
+                    ">"
+                }
+                if i != last {
+                    ", "
+                }
+            }
+        }
+    }
 }
 
 #[component]
@@ -188,12 +268,28 @@ pub(crate) fn MessageViewer(token: String) -> Element {
                             div { class: "text-base font-semibold text-gray-900 dark:text-slate-100",
                                 "{msg.subject.clone().unwrap_or_else(|| \"(no subject)\".to_string())}"
                             }
-                            div { class: "text-sm text-gray-600 dark:text-slate-300", "From: {msg.from}" }
+                            div { class: "text-sm text-gray-600 dark:text-slate-300",
+                                AddressList { label: "From", addrs: vec![msg.from.clone()] }
+                            }
                             if !msg.to.is_empty() {
-                                div { class: "text-xs text-gray-500 dark:text-slate-400", "To: {msg.to.join(\", \")}" }
+                                div { class: "text-xs text-gray-500 dark:text-slate-400",
+                                    AddressList { label: "To", addrs: msg.to.clone() }
+                                }
                             }
                             if !msg.cc.is_empty() {
-                                div { class: "text-xs text-gray-500 dark:text-slate-400", "Cc: {msg.cc.join(\", \")}" }
+                                div { class: "text-xs text-gray-500 dark:text-slate-400",
+                                    AddressList { label: "Cc", addrs: msg.cc.clone() }
+                                }
+                            }
+                            if !msg.bcc.is_empty() {
+                                div { class: "text-xs text-gray-500 dark:text-slate-400",
+                                    AddressList { label: "Bcc", addrs: msg.bcc.clone() }
+                                }
+                            }
+                            if !msg.reply_to.is_empty() {
+                                div { class: "text-xs text-gray-500 dark:text-slate-400",
+                                    AddressList { label: "Reply-To", addrs: msg.reply_to.clone() }
+                                }
                             }
                             if let Some(when) = msg.date_display.clone() {
                                 div { class: "text-xs text-gray-400 dark:text-slate-500", "{when}" }
@@ -319,6 +415,14 @@ mod tests {
             .unwrap()
     }
 
+    fn addr(name: Option<&str>, address: &str, mailto: Option<&str>) -> AddressDto {
+        AddressDto {
+            name: name.map(str::to_string),
+            address: address.to_string(),
+            mailto: mailto.map(str::to_string),
+        }
+    }
+
     fn sample_attachment() -> MessageAttachment {
         MessageAttachment {
             id: 9,
@@ -346,11 +450,15 @@ mod tests {
         };
         let dto = build_dto(&sample_message(), &[sample_attachment()], Some(rendered));
         assert_eq!(dto.subject.as_deref(), Some("Hi"));
-        assert_eq!(dto.from, "Alice");
-        // `display_addr` prefers the name when present, else falls back to the
-        // address.
-        assert_eq!(dto.to, vec!["Bob Jones".to_string(), "carol@example.com".to_string()]);
-        assert_eq!(dto.cc, vec!["dan@example.com".to_string()]);
+        assert_eq!(dto.from, addr(Some("Alice"), "alice@example.com", Some("mailto:alice@example.com")));
+        assert_eq!(
+            dto.to,
+            vec![
+                addr(Some("Bob Jones"), "bob@example.com", Some("mailto:bob@example.com")),
+                addr(None, "carol@example.com", Some("mailto:carol@example.com")),
+            ]
+        );
+        assert_eq!(dto.cc, vec![addr(None, "dan@example.com", Some("mailto:dan@example.com"))]);
         // `sent_date` is present, so the relative-time mapping runs.
         assert_eq!(dto.date_display.as_deref(), Some("5m ago"));
         assert_eq!(dto.body_html.as_deref(), Some("<p>hi</p>"));
@@ -364,7 +472,47 @@ mod tests {
         let mut message = sample_message();
         message.from_name = None;
         let dto = build_dto(&message, &[], None);
-        assert_eq!(dto.from, "alice@example.com");
+        assert_eq!(dto.from, addr(None, "alice@example.com", Some("mailto:alice@example.com")));
+    }
+
+    #[test]
+    fn to_address_dto_normalises_names() {
+        assert_eq!(to_address_dto("a@x.com", Some("   ")).name, None);
+        assert_eq!(to_address_dto("a@x.com", Some("A@X.com")).name, None);
+        assert_eq!(to_address_dto("a@x.com", Some("  Al  ")).name.as_deref(), Some("Al"));
+    }
+
+    #[test]
+    fn build_dto_sentinel_from_has_no_mailto() {
+        let mut message = sample_message();
+        message.from_address = EmailAddress::new(mk_parser::SENTINEL_FROM).unwrap();
+        message.from_name = None;
+        let dto = build_dto(&message, &[], None);
+        assert_eq!(dto.from.address, mk_parser::SENTINEL_FROM);
+        assert_eq!(dto.from.mailto, None);
+    }
+
+    #[test]
+    fn build_dto_maps_bcc_and_reply_to() {
+        let mut message = sample_message();
+        message.bcc_addresses = vec![NamedAddress {
+            address: EmailAddress::new("eve@example.com").unwrap(),
+            name: Some("Eve".to_string()),
+        }];
+        message.reply_to_addresses = vec![NamedAddress {
+            address: EmailAddress::new("reply@example.com").unwrap(),
+            name: None,
+        }];
+        let dto = build_dto(&message, &[], None);
+        assert_eq!(dto.bcc, vec![addr(Some("Eve"), "eve@example.com", Some("mailto:eve@example.com"))]);
+        assert_eq!(dto.reply_to, vec![addr(None, "reply@example.com", Some("mailto:reply@example.com"))]);
+    }
+
+    #[test]
+    fn encode_escapes_reserved_and_keeps_safe_chars() {
+        assert_eq!(encode("a?b#c&d%e f"), "a%3Fb%23c%26d%25e%20f");
+        assert_eq!(encode("a+b@x.com"), "a+b@x.com");
+        assert_eq!(encode("é"), "%C3%A9");
     }
 
     #[test]

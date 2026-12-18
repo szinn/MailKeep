@@ -7,7 +7,7 @@ use mk_core::{
 };
 
 /// Sentinel address used when a message has no parseable `From:` header.
-const SENTINEL_FROM: &str = "unknown@mailkeep.invalid";
+pub const SENTINEL_FROM: &str = "unknown@mailkeep.invalid";
 const SNIPPET_MAX_CHARS: usize = 200;
 
 /// One extracted attachment: decoded bytes + metadata. The handler writes the
