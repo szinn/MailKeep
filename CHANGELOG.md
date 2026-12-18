@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.15](https://github.com/szinn/MailKeep/compare/v0.1.14..v0.1.15) - 2026-12-18
+
+### Features
+
+- _(frontend)_ Show name and mailto: link for message viewer addresses - ([a4225c7](https://github.com/szinn/MailKeep/commit/a4225c7929b85671e4ba86dcd04d737a37f1bf97))
+
+### Bug Fixes
+
+- _(cli)_ Sign release commit before tagging and push tag via jj - ([55e4bb5](https://github.com/szinn/MailKeep/commit/55e4bb5ad8889009ac762e14de10d6007558a3d7))
+- _(parser)_ Adapt to mail-parser 1.0 and axum_session 0.22 APIs - ([27ab10f](https://github.com/szinn/MailKeep/commit/27ab10f602be7a741879d3d0c468d3bb31a6a0a1))
+
+### Refactor
+
+- _(database)_ Build archive stats queries with SeaORM - ([b1a4c3c](https://github.com/szinn/MailKeep/commit/b1a4c3c27700449bf8b540d0edc6809e496769dc))
+
+### Documentation
+
+- _(claude)_ Correct stale database, HTTP-method and insights instructions - ([e75f6ed](https://github.com/szinn/MailKeep/commit/e75f6edb0ff77b2e957a53a533f69bf2322b4c75))
+- _(claude)_ Refresh agent instructions for MailKeep - ([9e7528a](https://github.com/szinn/MailKeep/commit/9e7528a4fcb5471836f608c98f6c96fd8ca63630))
+
+### Miscellaneous Tasks
+
+- _(ci)_ Enable sccache - ([a8f2ddb](https://github.com/szinn/MailKeep/commit/a8f2ddbeb031a54833866184266a3b0aa2f27424))
+
 ## [0.1.14](https://github.com/szinn/MailKeep/compare/v0.1.13..v0.1.14) - 2026-09-21
 
 ### Bug Fixes
