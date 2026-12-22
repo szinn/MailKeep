@@ -159,6 +159,8 @@ mod tests {
             email_address: Set(format!("user{id}@example.com")),
             capabilities: Set("[]".into()),
             change_password_on_login: Set(false),
+            oidc_issuer: Set(None),
+            oidc_subject: Set(None),
             created_at: Set(ts(1).into()),
             updated_at: Set(ts(1).into()),
         }

@@ -3,6 +3,7 @@ use mk_core::{
     Error, RepositoryError,
     auth::{NewSession, Session, SessionRepository},
     repository::Transaction,
+    user::UserId,
 };
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter, QuerySelect, sea_query::OnConflict};
 
@@ -49,10 +50,11 @@ impl SessionRepository for SessionRepositoryAdapter {
             session: Set(session.session),
             expires_at: Set(session.expires_at.into()),
             created_at: Set(Utc::now().into()),
+            user_id: Set(session.user_id.map(|id| id as i64)),
         };
 
         let on_conflict = OnConflict::column(sessions::Column::Id)
-            .update_columns([sessions::Column::Session, sessions::Column::ExpiresAt])
+            .update_columns([sessions::Column::Session, sessions::Column::ExpiresAt, sessions::Column::UserId])
             .to_owned();
 
         prelude::Sessions::insert(model)
@@ -130,6 +132,28 @@ impl SessionRepository for SessionRepositoryAdapter {
         Ok(ids)
     }
 
+    async fn delete_by_user_id(&self, transaction: &dyn Transaction, user_id: UserId) -> Result<Vec<String>, Error> {
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+        let condition = sessions::Column::UserId.eq(user_id as i64);
+
+        let ids: Vec<String> = prelude::Sessions::find()
+            .select_only()
+            .column(sessions::Column::Id)
+            .filter(condition.clone())
+            .into_tuple()
+            .all(transaction)
+            .await
+            .map_err(handle_dberr)?;
+
+        prelude::Sessions::delete_many()
+            .filter(condition)
+            .exec(transaction)
+            .await
+            .map_err(handle_dberr)?;
+
+        Ok(ids)
+    }
+
     async fn delete_all(&self, transaction: &dyn Transaction) -> Result<(), Error> {
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
 
@@ -158,7 +182,11 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{Duration, Utc};
-    use mk_core::{auth::NewSession, repository::RepositoryService};
+    use mk_core::{
+        auth::NewSession,
+        repository::{RepositoryService, Transaction},
+        user::UserId,
+    };
     use sea_orm::{ActiveModelTrait, Database, EntityTrait, IntoActiveModel};
 
     use crate::{create_repository_service, transaction::TransactionImpl};
@@ -356,6 +384,55 @@ mod tests {
 
         let count = svc.session_repository().count(&*tx).await.unwrap();
         assert_eq!(count, 0);
+    }
+
+    // ===================
+    // Tests: user_id
+    // ===================
+    fn owned(id: &str, user_id: Option<UserId>) -> NewSession {
+        NewSession::new(id, "data", Utc::now() + Duration::hours(1)).unwrap().with_user_id(user_id)
+    }
+
+    async fn stored_user_id(tx: &dyn Transaction, id: &str) -> Option<i64> {
+        crate::entities::prelude::Sessions::find_by_id(id)
+            .one(TransactionImpl::get_db_transaction(tx).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .user_id
+    }
+
+    #[tokio::test]
+    async fn test_delete_by_user_id_deletes_only_that_users_sessions() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+
+        for (id, user_id) in [("mine-1", Some(1)), ("mine-2", Some(1)), ("theirs", Some(2)), ("anonymous", None)] {
+            svc.session_repository().store(&*tx, owned(id, user_id)).await.unwrap();
+        }
+
+        let mut deleted = svc.session_repository().delete_by_user_id(&*tx, 1).await.unwrap();
+        deleted.sort();
+
+        assert_eq!(deleted, vec!["mine-1", "mine-2"]);
+        let mut remaining = svc.session_repository().get_ids(&*tx).await.unwrap();
+        remaining.sort();
+        assert_eq!(remaining, vec!["anonymous", "theirs"]);
+    }
+
+    #[tokio::test]
+    async fn test_store_updates_user_id_including_to_none() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+
+        svc.session_repository().store(&*tx, owned("sess-1", None)).await.unwrap();
+        assert_eq!(stored_user_id(&*tx, "sess-1").await, None);
+
+        svc.session_repository().store(&*tx, owned("sess-1", Some(1))).await.unwrap();
+        assert_eq!(stored_user_id(&*tx, "sess-1").await, Some(1));
+
+        svc.session_repository().store(&*tx, owned("sess-1", None)).await.unwrap();
+        assert_eq!(stored_user_id(&*tx, "sess-1").await, None);
     }
 
     // ===================
