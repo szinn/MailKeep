@@ -25,7 +25,8 @@ pub trait UserRepository: Send + Sync {
     /// Links an OIDC identity to a user that is currently unlinked.
     ///
     /// Returns `true` iff the user was unlinked and is now linked; `false`
-    /// if the user already had an identity (which is never overwritten).
+    /// if the user already had an identity (which is never overwritten) or if
+    /// no user has that id.
     async fn link_oidc_identity(&self, transaction: &dyn Transaction, id: UserId, identity: &OidcIdentity) -> Result<bool, Error>;
     /// Removes any linked OIDC identity from a user.
     async fn clear_oidc_identity(&self, transaction: &dyn Transaction, id: UserId) -> Result<(), Error>;

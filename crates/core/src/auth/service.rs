@@ -637,6 +637,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_resolve_oidc_login_identity_taken_by_other_user_in_race_rejected() {
+        let user = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        let mut other = crate::user::User::fake(2, "bob", "hash", "bob@example.com", HashSet::new());
+        other.oidc_identity = Some(oidc_identity("sub-1"));
+        let mut repo = MockUserRepository::new();
+        let mut seq = mockall::Sequence::new();
+        repo.expect_find_by_oidc_identity()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _| Box::pin(async { Ok(None) }));
+        repo.expect_find_by_email().returning(move |_, _| {
+            let user = user.clone();
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        repo.expect_link_oidc_identity().returning(|_, _, _| Box::pin(async { Ok(false) }));
+        repo.expect_find_by_oidc_identity().times(1).in_sequence(&mut seq).returning(move |_, _| {
+            let other = other.clone();
+            Box::pin(async move { Ok(Some(other)) })
+        });
+        let svc = create_login_service(repo);
+
+        let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("alice@example.com"))).await.unwrap();
+
+        assert!(matches!(result, OidcLoginOutcome::AlreadyLinked(u) if u.id == 1));
+    }
+
+    #[tokio::test]
     async fn test_resolve_oidc_login_lost_link_race_rejected() {
         let user = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
         let mut repo = MockUserRepository::new();

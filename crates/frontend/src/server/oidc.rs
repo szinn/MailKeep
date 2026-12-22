@@ -477,7 +477,7 @@ fn user_for_outcome(result: Result<OidcLoginOutcome, Error>, identity: &OidcIden
             tracing::error!(
                 iss = %iss,
                 sub = %sub,
-                "OIDC callback: not linked and no usable email claim — need `email` scope"
+                "OIDC callback: not linked and the email claim is missing or malformed — check that the IdP sends it for the `email` scope"
             );
             None
         }

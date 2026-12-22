@@ -3,7 +3,12 @@ use std::{fmt::Debug, sync::Arc};
 use axum_session::{DatabaseError, DatabasePool, SessionStore};
 use axum_session_auth::HasPermission;
 use chrono::DateTime;
-use mk_core::{CoreServices, Error, auth::NewSession, types::Capability, user::UserId};
+use mk_core::{
+    CoreServices, Error,
+    auth::NewSession,
+    types::Capability,
+    user::{User, UserId},
+};
 
 use crate::server::AuthUser;
 
@@ -43,18 +48,34 @@ fn session_user_id(session: &str) -> Option<UserId> {
 /// database, so each deleted session is also evicted from `session_store`.
 /// The second pass catches a request that was loading or saving a session
 /// during the first.
+///
+/// One race remains: a login or request that reads its state before the clear
+/// and saves it after the second pass can leave a live session. The library
+/// has no hook to prevent this.
+///
+/// Evicting a session that is in use makes `axum_session` log "Session data
+/// unexpectedly missing" at WARN. That is expected.
+///
+/// `actor` is the username recorded in the audit log, which is written as soon
+/// as the link is cleared, even if ending the sessions then fails.
 pub(crate) async fn clear_sso_and_end_sessions(
     core_services: &CoreServices,
     session_store: &SessionStore<BackendSessionPool>,
-    user_id: UserId,
+    actor: &str,
+    user: &User,
 ) -> Result<(), Error> {
-    let mut session_ids = core_services.user_service.clear_oidc_identity(user_id).await?;
-    evict_sessions(session_store, &session_ids);
+    let first_ids = core_services.user_service.clear_oidc_identity(user.id).await?;
+    tracing::info!(actor = %actor, target = %user.username, "Cleared SSO link");
+    evict_sessions(session_store, &first_ids);
 
+    let second_pass = core_services.auth_service.delete_by_user_id(user.id).await;
     // A session loaded just before the first delete can be back in memory
-    // without a row, so the first ids are evicted again too.
-    session_ids.extend(core_services.auth_service.delete_by_user_id(user_id).await?);
-    evict_sessions(session_store, &session_ids);
+    // without a row, so the first ids are evicted again whatever the result.
+    evict_sessions(session_store, &first_ids);
+    let second_ids = second_pass.inspect_err(|e| {
+        tracing::error!(error = %e, target = %user.username, "SSO link was cleared, but the second pass of ending sessions failed");
+    })?;
+    evict_sessions(session_store, &second_ids);
     Ok(())
 }
 
@@ -169,20 +190,22 @@ mod tests {
         Router,
         body::Body,
         extract::{Extension, Path},
-        http::{Request, StatusCode, header},
+        http::{Method, Request, StatusCode, header},
         routing::get,
     };
     use axum_session::{SessionConfig, SessionLayer};
     use axum_session_auth::{AuthConfig, AuthSessionLayer, Authentication};
+    use dioxus::server::{DioxusRouterExt, FullstackState};
     use futures::future::BoxFuture;
     use mk_core::{
+        RepositoryError,
         auth::{Session, repository::MockSessionRepository},
         create_services,
         repository::testing::default_repository_service_builder,
         test_support::default_external_services_builder,
-        user::{User, repository::user::MockUserRepository},
+        user::{UserToken, repository::user::MockUserRepository},
     };
-    use tokio::sync::Notify;
+    use tokio::{sync::Notify, task::JoinHandle};
     use tower::{ServiceBuilder, ServiceExt};
 
     use super::*;
@@ -229,7 +252,11 @@ mod tests {
         late_save: Mutex<Option<NewSession>>,
         /// Runs once, before the second `delete_by_user_id`.
         before_second_delete: Mutex<Option<BoxFuture<'static, ()>>>,
+        /// Makes the second `delete_by_user_id` fail.
+        fail_second_delete: Mutex<bool>,
         deletes: Mutex<usize>,
+        /// Users whose SSO link was cleared.
+        cleared_links: Mutex<Vec<UserId>>,
     }
 
     impl FakeDb {
@@ -252,7 +279,7 @@ mod tests {
             row.map(to_session)
         }
 
-        async fn delete_by_user_id(&self, user_id: UserId) -> Vec<String> {
+        async fn delete_by_user_id(&self, user_id: UserId) -> Result<Vec<String>, Error> {
             let is_second = {
                 let mut deletes = self.deletes.lock().unwrap();
                 *deletes += 1;
@@ -263,13 +290,16 @@ mod tests {
                 if let Some(hook) = hook {
                     hook.await;
                 }
+                if *self.fail_second_delete.lock().unwrap() {
+                    return Err(Error::RepositoryError(RepositoryError::Database("second delete failed".into())));
+                }
             }
             let ids = self.session_ids(user_id);
             self.rows.lock().unwrap().retain(|id, _| !ids.contains(id));
             if let Some(session) = self.late_save.lock().unwrap().take() {
                 self.store(session);
             }
-            ids
+            Ok(ids)
         }
     }
 
@@ -307,24 +337,29 @@ mod tests {
         let fake = db.clone();
         repo.expect_delete_by_user_id().returning(move |_, user_id| {
             let fake = fake.clone();
-            Box::pin(async move { Ok(fake.delete_by_user_id(user_id).await) })
+            Box::pin(async move { fake.delete_by_user_id(user_id).await })
         });
         repo
     }
 
-    fn user_repository() -> MockUserRepository {
+    /// Alice is an Admin, Bob an ordinary user and Carol a Super Admin.
+    fn user_repository(db: &Arc<FakeDb>) -> MockUserRepository {
         let mut repo = MockUserRepository::new();
         repo.expect_find_by_id().returning(|_, id| {
-            let name = match id {
-                ALICE => "alice",
-                BOB => "bob",
-                CAROL => "carol",
+            let (name, capabilities) = match id {
+                ALICE => ("alice", HashSet::from([Capability::Admin])),
+                BOB => ("bob", HashSet::new()),
+                CAROL => ("carol", HashSet::from([Capability::SuperAdmin])),
                 _ => panic!("unexpected user id {id}"),
             };
-            let user = User::fake(id, name, "hash", format!("{name}@example.com"), HashSet::new());
+            let user = User::fake(id, name, "hash", format!("{name}@example.com"), capabilities);
             Box::pin(async move { Ok(Some(user)) })
         });
-        repo.expect_clear_oidc_identity().returning(|_, _| Box::pin(async { Ok(()) }));
+        let fake = db.clone();
+        repo.expect_clear_oidc_identity().returning(move |_, id| {
+            fake.cleared_links.lock().unwrap().push(id);
+            Box::pin(async { Ok(()) })
+        });
         repo
     }
 
@@ -346,7 +381,7 @@ mod tests {
         async fn start(db: &Arc<FakeDb>) -> Self {
             let repository_service = default_repository_service_builder()
                 .session_repository(Arc::new(session_repository(db)))
-                .user_repository(Arc::new(user_repository()))
+                .user_repository(Arc::new(user_repository(db)))
                 .build()
                 .unwrap();
             let external = default_external_services_builder()
@@ -362,7 +397,7 @@ mod tests {
                 .route("/login/{id}", get(login))
                 .route("/whoami", get(whoami))
                 .route("/hold", get(hold_open))
-                .route("/clear/{id}", get(clear))
+                .merge(Router::new().register_server_functions().with_state(FullstackState::headless()))
                 .layer(Extension(pool.core_services.clone()))
                 .layer(Extension(hold.clone()))
                 .layer(
@@ -388,8 +423,23 @@ mod tests {
             self.send("/whoami", Some(cookie)).await.1
         }
 
+        /// Calls `admin_clear_user_sso` and returns its status and body.
+        async fn try_clear(&self, cookie: &str, user_id: UserId) -> (StatusCode, String) {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/users/clear-sso")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "token": UserToken::new(user_id).to_string() }).to_string()))
+                .unwrap();
+            let response = self.router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            (status, body_text(response.into_body()).await)
+        }
+
         async fn clear(&self, cookie: &str, user_id: UserId) {
-            self.send(&format!("/clear/{user_id}"), Some(cookie)).await;
+            let (status, body) = self.try_clear(cookie, user_id).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
         }
     }
 
@@ -409,8 +459,12 @@ mod tests {
             .find(|value| value.starts_with("session="))
             .expect("session cookie")
             .to_owned();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        (cookie, String::from_utf8(body.to_vec()).unwrap())
+        (cookie, body_text(response.into_body()).await)
+    }
+
+    async fn body_text(body: Body) -> String {
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
     }
 
     async fn login(auth_session: AuthSession, Path(user_id): Path<UserId>) {
@@ -429,10 +483,23 @@ mod tests {
         hold.release.notified().await;
     }
 
-    async fn clear(auth_session: AuthSession, Extension(core_services): Extension<Arc<CoreServices>>, Path(user_id): Path<UserId>) {
-        clear_sso_and_end_sessions(&core_services, auth_session.session.get_store(), user_id)
-            .await
-            .unwrap();
+    /// Starts a request that reads its session row before the first delete, but
+    /// only reaches memory, unsaved, just before the second. `load` is where it
+    /// stalls; it then stays open until `app.hold` is released.
+    async fn request_loading_across_first_delete(db: &FakeDb, app: &TestApp, load: &Arc<Hold>, cookie: &str) -> JoinHandle<(String, String)> {
+        let stalled = load.clone();
+        *db.after_load.lock().unwrap() = Some(Box::pin(async move {
+            stalled.entered.notify_one();
+            stalled.release.notified().await;
+        }));
+        let (stalled, hold) = (load.clone(), app.hold.clone());
+        *db.before_second_delete.lock().unwrap() = Some(Box::pin(async move {
+            stalled.release.notify_one();
+            hold.entered.notified().await;
+        }));
+        let request = tokio::spawn(send(app.router.clone(), "/hold".to_owned(), Some(cookie.to_owned())));
+        load.entered.notified().await;
+        request
     }
 
     #[tokio::test]
@@ -513,21 +580,8 @@ mod tests {
         // Restart, so that Bob's next request has to load his row.
         let app = TestApp::start(&db).await;
         assert_eq!(app.whoami(&alice).await, "alice");
-        // Bob's request reads his row, then stalls until the row is deleted. It
-        // is in memory, but not saved again, by the second delete.
         let load = Arc::new(Hold::default());
-        let stalled = load.clone();
-        *db.after_load.lock().unwrap() = Some(Box::pin(async move {
-            stalled.entered.notify_one();
-            stalled.release.notified().await;
-        }));
-        let (stalled, hold) = (load.clone(), app.hold.clone());
-        *db.before_second_delete.lock().unwrap() = Some(Box::pin(async move {
-            stalled.release.notify_one();
-            hold.entered.notified().await;
-        }));
-        let request = tokio::spawn(send(app.router.clone(), "/hold".to_owned(), Some(bob.clone())));
-        load.entered.notified().await;
+        let request = request_loading_across_first_delete(&db, &app, &load, &bob).await;
 
         app.clear(&alice, BOB).await;
         // Already released, unless there was no second delete.
@@ -537,5 +591,44 @@ mod tests {
 
         assert_eq!(app.whoami(&bob).await, "anonymous");
         assert_eq!(db.session_ids(BOB), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn failed_second_delete_still_evicts_first_sessions() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let bob = app.sign_in(BOB).await;
+        // Restart, so that Bob's next request has to load his row.
+        let app = TestApp::start(&db).await;
+        assert_eq!(app.whoami(&alice).await, "alice");
+        let load = Arc::new(Hold::default());
+        let request = request_loading_across_first_delete(&db, &app, &load, &bob).await;
+        *db.fail_second_delete.lock().unwrap() = true;
+
+        let (status, body) = app.try_clear(&alice, BOB).await;
+        app.hold.release.notify_one();
+        request.await.unwrap();
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("second delete failed"), "{body}");
+        assert_eq!(*db.cleared_links.lock().unwrap(), [BOB]);
+        assert_eq!(app.whoami(&bob).await, "anonymous");
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_clear_a_super_admin() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let carol = app.sign_in(CAROL).await;
+
+        let (status, body) = app.try_clear(&alice, CAROL).await;
+
+        assert_ne!(status, StatusCode::OK);
+        assert!(body.contains("Only Super Admin can edit a Super Admin user"), "{body}");
+        assert_eq!(*db.cleared_links.lock().unwrap(), Vec::<UserId>::new());
+        assert_eq!(db.session_ids(CAROL).len(), 1);
+        assert_eq!(app.whoami(&carol).await, "carol");
     }
 }

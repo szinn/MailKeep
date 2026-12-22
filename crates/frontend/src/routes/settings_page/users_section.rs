@@ -239,13 +239,9 @@ pub(crate) async fn admin_clear_user_sso(token: String) -> Result<(), ServerFnEr
 
     check_can_clear_sso(&actor.permissions, user.capabilities.contains(&Capability::SuperAdmin)).map_err(ServerFnError::new)?;
 
-    clear_sso_and_end_sessions(&core_services, auth_session.session.get_store(), user.id)
+    clear_sso_and_end_sessions(&core_services, auth_session.session.get_store(), &actor.username, &user)
         .await
-        .map_err(to_server_err)?;
-
-    tracing::info!(actor = %actor.username, target = %user.username, "Cleared SSO link");
-
-    Ok(())
+        .map_err(to_server_err)
 }
 
 /// Admins may clear an SSO link, but only a Super Admin may clear a Super
@@ -603,7 +599,8 @@ fn UserModal(
             tabindex: -1,
             onmounted: move |e| async move { let _ = e.set_focus(true).await; },
             onkeydown: move |e| {
-                if e.key() == Key::Escape {
+                // Closing mid-clear would cancel the redirect or refresh that follows it.
+                if e.key() == Key::Escape && !clearing_sso() {
                     on_close.call(());
                 }
             },
@@ -825,13 +822,13 @@ fn UserModal(
                     div { class: "flex justify-end gap-3 pt-2",
                         button {
                             class: "px-4 py-2 text-sm font-medium rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700",
-                            disabled: saving(),
+                            disabled: saving() || clearing_sso(),
                             onclick: move |_| on_close.call(()),
                             "Cancel"
                         }
                         button {
                             class: "px-4 py-2 text-sm font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50",
-                            disabled: saving(),
+                            disabled: saving() || clearing_sso(),
                             onclick: move |_| {
                                 let un = username().trim().to_string();
                                 let fn_ = full_name().trim().to_string();
