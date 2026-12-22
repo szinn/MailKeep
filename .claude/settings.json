@@ -79,7 +79,7 @@
       "mcp__issueboss__update_issue"
     ]
   },
-  "enableAllProjectMcpServers": true,
+  "enableAllProjectMcpServers": false,
   "enabledMcpjsonServers": ["github", "issueboss", "mermaid"],
   "hooks": {
     "SessionStart": [
