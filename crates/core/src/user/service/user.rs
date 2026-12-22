@@ -16,6 +16,12 @@ pub trait UserService: Send + Sync {
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, Error>;
     async fn find_by_token(&self, token: UserToken) -> Result<Option<User>, Error>;
     async fn find_by_username(&self, username: &str) -> Result<Option<User>, Error>;
+    /// Removes the user's SSO link and deletes their sessions, atomically.
+    ///
+    /// Returns the ids of the deleted sessions. The web session layer also
+    /// holds sessions in memory, so the caller must evict these ids from it;
+    /// otherwise those sessions stay signed in.
+    async fn clear_oidc_identity(&self, id: UserId) -> Result<Vec<String>, Error>;
 }
 
 pub(crate) struct UserServiceImpl {
@@ -65,15 +71,31 @@ impl UserService for UserServiceImpl {
         let username = username.to_owned();
         with_read_only_transaction!(self, user_repository, |tx| user_repository.find_by_username(tx, &username).await)
     }
+
+    async fn clear_oidc_identity(&self, id: UserId) -> Result<Vec<String>, Error> {
+        with_transaction!(self, user_repository, session_repository, |tx| {
+            user_repository.clear_oidc_identity(tx, id).await?;
+            session_repository.delete_by_user_id(tx, id).await
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, sync::Arc};
+    use std::{
+        any::Any,
+        collections::HashSet,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use super::{UserService, UserServiceImpl};
     use crate::{
         Error, RepositoryError,
+        auth::repository::MockSessionRepository,
+        repository::{MockRepository, Transaction},
         user::{NewUser, User, UserToken, repository::user::MockUserRepository},
     };
 
@@ -347,5 +369,116 @@ mod tests {
         let result = svc.find_by_username("alice").await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound))));
+    }
+
+    // ─── clear_oidc_identity ─────────────────────────────────────────────────
+
+    #[derive(Default)]
+    struct TxLog {
+        commits: AtomicUsize,
+        rollbacks: AtomicUsize,
+    }
+
+    struct RecordingTransaction(Arc<TxLog>);
+
+    #[async_trait::async_trait]
+    impl Transaction for RecordingTransaction {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        async fn commit(self: Box<Self>) -> Result<(), Error> {
+            self.0.commits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn rollback(self: Box<Self>) -> Result<(), Error> {
+            self.0.rollbacks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A service whose repository opens exactly one transaction, recording how
+    /// it ends in `log`.
+    fn create_service_for_clear(user_repo: MockUserRepository, session_repo: MockSessionRepository, log: &Arc<TxLog>) -> UserServiceImpl {
+        let log = log.clone();
+        let mut repository = MockRepository::new();
+        repository.expect_begin().times(1).returning(move || {
+            let tx = Box::new(RecordingTransaction(log.clone())) as Box<dyn Transaction>;
+            Box::pin(async move { Ok(tx) })
+        });
+        let repository_service = Arc::new(
+            crate::repository::testing::default_repository_service_builder()
+                .repository(Arc::new(repository))
+                .user_repository(Arc::new(user_repo))
+                .session_repository(Arc::new(session_repo))
+                .build()
+                .expect("all fields provided"),
+        );
+        UserServiceImpl::new(repository_service)
+    }
+
+    fn database_error() -> Error {
+        Error::RepositoryError(RepositoryError::Database("db error".into()))
+    }
+
+    #[tokio::test]
+    async fn test_clear_oidc_identity_returns_deleted_session_ids() {
+        let mut user_repo = MockUserRepository::new();
+        user_repo
+            .expect_clear_oidc_identity()
+            .withf(|_, id| *id == 7)
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .withf(|_, user_id| *user_id == 7)
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(vec!["sess-1".to_owned(), "sess-2".to_owned()]) }));
+        let log = Arc::new(TxLog::default());
+        let svc = create_service_for_clear(user_repo, session_repo, &log);
+
+        let result = svc.clear_oidc_identity(7).await;
+
+        assert_eq!(result.unwrap(), vec!["sess-1".to_owned(), "sess-2".to_owned()]);
+        assert_eq!(log.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(log.rollbacks.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_clear_oidc_identity_session_delete_error_rolls_back() {
+        let mut user_repo = MockUserRepository::new();
+        user_repo.expect_clear_oidc_identity().returning(|_, _| Box::pin(async { Ok(()) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .returning(|_, _| Box::pin(async { Err(database_error()) }));
+        let log = Arc::new(TxLog::default());
+        let svc = create_service_for_clear(user_repo, session_repo, &log);
+
+        let result = svc.clear_oidc_identity(7).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+        assert_eq!(log.commits.load(Ordering::SeqCst), 0);
+        assert_eq!(log.rollbacks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_clear_oidc_identity_link_clear_error_keeps_sessions() {
+        let mut user_repo = MockUserRepository::new();
+        user_repo
+            .expect_clear_oidc_identity()
+            .returning(|_, _| Box::pin(async { Err(database_error()) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo.expect_delete_by_user_id().times(0);
+        let log = Arc::new(TxLog::default());
+        let svc = create_service_for_clear(user_repo, session_repo, &log);
+
+        let result = svc.clear_oidc_identity(7).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+        assert_eq!(log.commits.load(Ordering::SeqCst), 0);
+        assert_eq!(log.rollbacks.load(Ordering::SeqCst), 1);
     }
 }

@@ -1,11 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
 use crate::{
-    Error,
-    auth::{NewSession, Session},
+    Error, RepositoryError,
+    auth::{NewSession, OidcLoginOutcome, Session},
     repository::RepositoryService,
     types::EmailAddress,
-    user::User,
+    user::{OidcIdentity, User, UserId},
     with_read_only_transaction, with_transaction,
 };
 
@@ -19,6 +19,8 @@ pub trait AuthService: Send + Sync {
     async fn delete_by_id(&self, id: &str) -> Result<(), Error>;
     async fn exists(&self, id: &str) -> Result<bool, Error>;
     async fn delete_by_expiry(&self) -> Result<Vec<String>, Error>;
+    /// Deletes all sessions owned by a user and returns their ids.
+    async fn delete_by_user_id(&self, user_id: UserId) -> Result<Vec<String>, Error>;
     async fn delete_all(&self) -> Result<(), Error>;
     async fn get_ids(&self) -> Result<Vec<String>, Error>;
     async fn is_valid_login(&self, username: &str, password: &str) -> Result<Option<User>, Error>;
@@ -27,6 +29,11 @@ pub trait AuthService: Send + Sync {
     /// completed IdP authentication, so timing-based account enumeration is
     /// not a concern at this stage.
     async fn is_valid_email(&self, email: &EmailAddress) -> Result<Option<User>, Error>;
+    /// Resolves an OIDC login to a MailKeep user. A user already linked to
+    /// `identity` is logged in regardless of `email`. Otherwise the user whose
+    /// email matches is linked on first use, provided they are not already
+    /// linked to a different identity.
+    async fn resolve_oidc_login(&self, identity: OidcIdentity, email: Option<EmailAddress>) -> Result<OidcLoginOutcome, Error>;
 }
 
 pub(crate) struct AuthServiceImpl {
@@ -68,6 +75,10 @@ impl AuthService for AuthServiceImpl {
         with_transaction!(self, session_repository, |tx| session_repository.delete_by_expiry(tx).await)
     }
 
+    async fn delete_by_user_id(&self, user_id: UserId) -> Result<Vec<String>, Error> {
+        with_transaction!(self, session_repository, |tx| session_repository.delete_by_user_id(tx, user_id).await)
+    }
+
     async fn delete_all(&self) -> Result<(), Error> {
         with_transaction!(self, session_repository, |tx| session_repository.delete_all(tx).await)
     }
@@ -79,6 +90,37 @@ impl AuthService for AuthServiceImpl {
     async fn is_valid_email(&self, email: &EmailAddress) -> Result<Option<User>, Error> {
         let email = email.clone();
         with_read_only_transaction!(self, user_repository, |tx| user_repository.find_by_email(tx, &email).await)
+    }
+
+    async fn resolve_oidc_login(&self, identity: OidcIdentity, email: Option<EmailAddress>) -> Result<OidcLoginOutcome, Error> {
+        with_transaction!(self, user_repository, |tx| {
+            if let Some(user) = user_repository.find_by_oidc_identity(tx, &identity).await? {
+                return Ok(OidcLoginOutcome::LoggedIn(user));
+            }
+            let Some(email) = email else {
+                return Ok(OidcLoginOutcome::MissingEmail);
+            };
+            let Some(user) = user_repository.find_by_email(tx, &email).await? else {
+                return Ok(OidcLoginOutcome::NoSuchUser);
+            };
+            if user.oidc_identity.is_some() {
+                return Ok(OidcLoginOutcome::AlreadyLinked(user));
+            }
+            if !user_repository.link_oidc_identity(tx, user.id, &identity).await? {
+                // A concurrent login may have linked this same identity to this
+                // same user.
+                return match user_repository.find_by_oidc_identity(tx, &identity).await? {
+                    Some(linked) if linked.id == user.id => Ok(OidcLoginOutcome::LoggedIn(linked)),
+                    _ => Ok(OidcLoginOutcome::AlreadyLinked(user)),
+                };
+            }
+            // Re-read so the returned user carries the bumped `version`.
+            let linked = user_repository
+                .find_by_id(tx, user.id)
+                .await?
+                .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
+            Ok(OidcLoginOutcome::Linked(linked))
+        })
     }
 
     async fn is_valid_login(&self, username: &str, password: &str) -> Result<Option<User>, Error> {
@@ -108,8 +150,8 @@ mod tests {
     use super::{AuthService, AuthServiceImpl};
     use crate::{
         Error, RepositoryError,
-        auth::{NewSession, Session, SessionBuilder, repository::MockSessionRepository},
-        user::repository::user::MockUserRepository,
+        auth::{NewSession, OidcLoginOutcome, Session, SessionBuilder, repository::MockSessionRepository},
+        user::{OidcIdentity, repository::user::MockUserRepository},
     };
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
@@ -318,6 +360,23 @@ mod tests {
         assert_eq!(result.unwrap(), Vec::<String>::new());
     }
 
+    // ─── delete_by_user_id ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_delete_by_user_id_passes_id_and_returns_deleted_ids() {
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .withf(|_, user_id| *user_id == 7)
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(vec!["sess-1".to_owned(), "sess-2".to_owned()]) }));
+        let svc = create_service(session_repo);
+
+        let result = svc.delete_by_user_id(7).await;
+
+        assert_eq!(result.unwrap(), vec!["sess-1".to_owned(), "sess-2".to_owned()]);
+    }
+
     // ─── delete_all ──────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -504,5 +563,193 @@ mod tests {
         let result = svc.is_valid_email(&email).await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+    }
+
+    // ─── resolve_oidc_login ──────────────────────────────────────────────────
+
+    fn oidc_identity(sub: &str) -> OidcIdentity {
+        OidcIdentity {
+            issuer: "https://idp.example.com".into(),
+            subject: sub.into(),
+        }
+    }
+
+    fn email(s: &str) -> crate::types::EmailAddress {
+        crate::types::EmailAddress::new(s).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oidc_login_linked_user_ignores_email() {
+        let mut user = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        user.oidc_identity = Some(oidc_identity("sub-1"));
+        let mut repo = MockUserRepository::new();
+        repo.expect_find_by_oidc_identity().times(1).returning(move |_, _| {
+            let user = user.clone();
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        repo.expect_find_by_email().times(0);
+        repo.expect_link_oidc_identity().times(0);
+        let svc = create_login_service(repo);
+
+        let result = svc
+            .resolve_oidc_login(oidc_identity("sub-1"), Some(email("changed@example.com")))
+            .await
+            .unwrap();
+
+        assert!(matches!(result, OidcLoginOutcome::LoggedIn(u) if u.id == 1));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oidc_login_linked_user_without_email() {
+        let user = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        let mut repo = MockUserRepository::new();
+        repo.expect_find_by_oidc_identity().returning(move |_, _| {
+            let user = user.clone();
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        let svc = create_login_service(repo);
+
+        let result = svc.resolve_oidc_login(oidc_identity("sub-1"), None).await.unwrap();
+
+        assert!(matches!(result, OidcLoginOutcome::LoggedIn(_)));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oidc_login_links_unlinked_user() {
+        let user = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        let mut repo = MockUserRepository::new();
+        repo.expect_find_by_oidc_identity().returning(|_, _| Box::pin(async { Ok(None) }));
+        repo.expect_find_by_email().returning(move |_, _| {
+            let user = user.clone();
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        let expected = oidc_identity("sub-1");
+        repo.expect_link_oidc_identity()
+            .withf(move |_, id, identity| *id == 1 && *identity == expected)
+            .times(1)
+            .returning(|_, _, _| Box::pin(async { Ok(true) }));
+        // The link bumps `version`, so the service must return the re-read row.
+        let mut linked = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        linked.version = 2;
+        linked.oidc_identity = Some(oidc_identity("sub-1"));
+        repo.expect_find_by_id().withf(|_, id| *id == 1).times(1).returning(move |_, _| {
+            let linked = linked.clone();
+            Box::pin(async move { Ok(Some(linked)) })
+        });
+        let svc = create_login_service(repo);
+
+        let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("alice@example.com"))).await.unwrap();
+
+        match result {
+            OidcLoginOutcome::Linked(u) => {
+                assert_eq!(u.oidc_identity, Some(oidc_identity("sub-1")));
+                assert_eq!(u.version, 2);
+            }
+            other => panic!("expected Linked, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oidc_login_rejects_user_linked_elsewhere() {
+        let mut user = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        user.oidc_identity = Some(oidc_identity("other"));
+        let mut repo = MockUserRepository::new();
+        repo.expect_find_by_oidc_identity().returning(|_, _| Box::pin(async { Ok(None) }));
+        repo.expect_find_by_email().returning(move |_, _| {
+            let user = user.clone();
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        repo.expect_link_oidc_identity().times(0);
+        let svc = create_login_service(repo);
+
+        let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("alice@example.com"))).await.unwrap();
+
+        assert!(matches!(result, OidcLoginOutcome::AlreadyLinked(_)));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oidc_login_same_identity_lost_race_logs_in() {
+        let user = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        let mut linked = user.clone();
+        linked.oidc_identity = Some(oidc_identity("sub-1"));
+        let mut repo = MockUserRepository::new();
+        let mut seq = mockall::Sequence::new();
+        repo.expect_find_by_oidc_identity()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _| Box::pin(async { Ok(None) }));
+        repo.expect_find_by_email().returning(move |_, _| {
+            let user = user.clone();
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        repo.expect_link_oidc_identity().returning(|_, _, _| Box::pin(async { Ok(false) }));
+        repo.expect_find_by_oidc_identity().times(1).in_sequence(&mut seq).returning(move |_, _| {
+            let linked = linked.clone();
+            Box::pin(async move { Ok(Some(linked)) })
+        });
+        let svc = create_login_service(repo);
+
+        let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("alice@example.com"))).await.unwrap();
+
+        assert!(matches!(result, OidcLoginOutcome::LoggedIn(u) if u.oidc_identity == Some(oidc_identity("sub-1"))));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oidc_login_lost_link_race_rejected() {
+        let user = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        let mut repo = MockUserRepository::new();
+        repo.expect_find_by_oidc_identity().returning(|_, _| Box::pin(async { Ok(None) }));
+        repo.expect_find_by_email().returning(move |_, _| {
+            let user = user.clone();
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        repo.expect_link_oidc_identity().returning(|_, _, _| Box::pin(async { Ok(false) }));
+        let svc = create_login_service(repo);
+
+        let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("alice@example.com"))).await.unwrap();
+
+        assert!(matches!(result, OidcLoginOutcome::AlreadyLinked(_)));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oidc_login_no_such_user() {
+        let mut repo = MockUserRepository::new();
+        repo.expect_find_by_oidc_identity().returning(|_, _| Box::pin(async { Ok(None) }));
+        repo.expect_find_by_email().returning(|_, _| Box::pin(async { Ok(None) }));
+        let svc = create_login_service(repo);
+
+        let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("ghost@example.com"))).await.unwrap();
+
+        assert!(matches!(result, OidcLoginOutcome::NoSuchUser));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oidc_login_missing_email() {
+        let mut repo = MockUserRepository::new();
+        repo.expect_find_by_oidc_identity().returning(|_, _| Box::pin(async { Ok(None) }));
+        repo.expect_find_by_email().times(0);
+        let svc = create_login_service(repo);
+
+        let result = svc.resolve_oidc_login(oidc_identity("sub-1"), None).await.unwrap();
+
+        assert!(matches!(result, OidcLoginOutcome::MissingEmail));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oidc_login_propagates_link_constraint_error() {
+        let user = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        let mut repo = MockUserRepository::new();
+        repo.expect_find_by_oidc_identity().returning(|_, _| Box::pin(async { Ok(None) }));
+        repo.expect_find_by_email().returning(move |_, _| {
+            let user = user.clone();
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        repo.expect_link_oidc_identity()
+            .returning(|_, _, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Constraint("dup".into()))) }));
+        let svc = create_login_service(repo);
+
+        let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("alice@example.com"))).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Constraint(_)))));
     }
 }
