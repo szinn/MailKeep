@@ -6,7 +6,7 @@ use crate::{
 };
 
 #[async_trait::async_trait]
-#[cfg_attr(test, mockall::automock)]
+#[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
 pub trait AccountRepository: Send + Sync {
     /// Insert a new account row. The caller (service) is responsible for
     /// generating the token, deriving `id` from it, and encrypting credentials

@@ -25,7 +25,7 @@ pub(crate) mod oidc;
 pub(crate) mod session_pool;
 
 pub(crate) use oidc::OidcClientCell;
-pub(crate) use session_pool::{AuthSession, BackendSessionPool};
+pub(crate) use session_pool::{AuthSession, BackendSessionPool, clear_sso_and_end_sessions};
 
 pub(crate) mod auth_user;
 pub(crate) mod events;
@@ -49,7 +49,7 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
         let core_services = self.core_services.clone();
         let backend_pool = BackendSessionPool::new(core_services.clone());
         let session_config = SessionConfig::default().with_lifetime(DEFAULT_EXPIRATION_DURATION);
-        let auth_config = AuthConfig::<UserId>::default();
+        let auth_config = AuthConfig::<UserId>::default().with_session_id(session_pool::USER_ID_SESSION_KEY);
 
         let x_request_id = HeaderName::from_static(REQUEST_ID_HEADER);
         let session_store = SessionStore::<BackendSessionPool>::new(Some(backend_pool.clone()), session_config).await?;

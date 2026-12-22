@@ -4,9 +4,11 @@ use mk_core::{CoreServices, types::Capability, user::NewUser};
 #[cfg(feature = "server")]
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
-    crate::server::AuthSession,
-    std::sync::Arc,
+    crate::server::{AuthSession, clear_sso_and_end_sessions},
+    std::{collections::HashSet, sync::Arc},
 };
+
+use crate::Route;
 
 // ---------------------------------------------------------------------------
 // DTOs
@@ -19,6 +21,7 @@ pub(crate) struct UserAdminRow {
     pub full_name: String,
     pub email: String,
     pub capabilities: Vec<String>,
+    pub sso_linked: bool,
 }
 
 impl UserAdminRow {
@@ -77,6 +80,7 @@ pub(crate) async fn list_users_admin() -> Result<Vec<UserAdminRow>, ServerFnErro
                 full_name: u.full_name,
                 email: u.email_address.as_str().to_string(),
                 capabilities: caps,
+                sso_linked: u.oidc_identity.is_some(),
             }
         })
         .collect())
@@ -105,8 +109,6 @@ pub(crate) async fn admin_create_user(
     password: String,
     capabilities: Vec<String>,
 ) -> Result<String, ServerFnError> {
-    use std::collections::HashSet;
-
     let actor = authenticated_user(&auth_session)?;
 
     if !actor.permissions.contains("SuperAdmin") && !actor.permissions.contains("Admin") {
@@ -155,8 +157,6 @@ pub(crate) async fn admin_update_user(
     password: Option<String>,
     capabilities: Vec<String>,
 ) -> Result<(), ServerFnError> {
-    use std::collections::HashSet;
-
     use mk_core::user::UserToken;
 
     let actor = authenticated_user(&auth_session)?;
@@ -210,6 +210,57 @@ pub(crate) async fn admin_update_user(
     core_services.user_service.update_user(user).await.map_err(to_server_err)?;
 
     Ok(())
+}
+
+/// Clears a user's SSO link and signs them out everywhere, including the
+/// caller when they clear their own link.
+#[post(
+    "/api/v1/admin/users/clear-sso",
+    auth_session: axum::Extension<AuthSession>,
+    core_services: axum::Extension<Arc<CoreServices>>
+)]
+pub(crate) async fn admin_clear_user_sso(token: String) -> Result<(), ServerFnError> {
+    use mk_core::user::UserToken;
+
+    let actor = authenticated_user(&auth_session)?;
+
+    // Turn away non-admins before the lookup, so they can't learn which users
+    // exist.
+    check_can_clear_sso(&actor.permissions, false).map_err(ServerFnError::new)?;
+
+    let user_token: UserToken = token.parse().map_err(|_| ServerFnError::new("Invalid user token"))?;
+
+    let user = core_services
+        .user_service
+        .find_by_token(user_token)
+        .await
+        .map_err(to_server_err)?
+        .ok_or_else(|| ServerFnError::new("User not found"))?;
+
+    check_can_clear_sso(&actor.permissions, user.capabilities.contains(&Capability::SuperAdmin)).map_err(ServerFnError::new)?;
+
+    clear_sso_and_end_sessions(&core_services, auth_session.session.get_store(), user.id)
+        .await
+        .map_err(to_server_err)?;
+
+    tracing::info!(actor = %actor.username, target = %user.username, "Cleared SSO link");
+
+    Ok(())
+}
+
+/// Admins may clear an SSO link, but only a Super Admin may clear a Super
+/// Admin's. The error is the message to show.
+#[cfg(feature = "server")]
+fn check_can_clear_sso(actor_permissions: &HashSet<String>, target_is_super_admin: bool) -> Result<(), &'static str> {
+    if actor_permissions.contains("SuperAdmin") {
+        Ok(())
+    } else if !actor_permissions.contains("Admin") {
+        Err("Insufficient permissions")
+    } else if target_is_super_admin {
+        Err("Only Super Admin can edit a Super Admin user")
+    } else {
+        Ok(())
+    }
 }
 
 #[post(
@@ -289,7 +340,6 @@ fn make_password() -> String {
 
 #[cfg(feature = "server")]
 fn parse_capabilities(capabilities: &[String]) -> Result<mk_core::types::Capabilities, ServerFnError> {
-    use std::collections::HashSet;
     let mut caps = HashSet::new();
     for s in capabilities {
         let cap = match s.as_str() {
@@ -440,6 +490,8 @@ pub(crate) fn UsersSection(is_super_admin: bool, current_user_token: String) -> 
                     modal_target.set(None);
                     *refresh.write() += 1;
                 },
+                // Reload the list in the background without closing the modal.
+                on_sso_cleared: move || *refresh.write() += 1,
             }
         }
 
@@ -517,7 +569,15 @@ impl RoleChoice {
 }
 
 #[component]
-fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool, on_close: EventHandler<()>, on_saved: EventHandler<()>) -> Element {
+fn UserModal(
+    editing: Option<UserAdminRow>,
+    is_self: bool,
+    is_super_admin: bool,
+    on_close: EventHandler<()>,
+    on_saved: EventHandler<()>,
+    on_sso_cleared: EventHandler<()>,
+) -> Element {
+    let navigator = use_navigator();
     let is_edit = editing.is_some();
 
     let initial_role = editing.as_ref().map_or(RoleChoice::User, |r| RoleChoice::from_caps(&r.capabilities));
@@ -526,11 +586,16 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
     let mut username = use_signal(|| editing.as_ref().map(|r| r.username.clone()).unwrap_or_default());
     let mut full_name = use_signal(|| editing.as_ref().map(|r| r.full_name.clone()).unwrap_or_default());
     let mut email = use_signal(|| editing.as_ref().map(|r| r.email.clone()).unwrap_or_default());
+    let stored_email = editing.as_ref().map(|r| r.email.clone()).unwrap_or_default();
     let mut password = use_signal(String::new);
     let mut role = use_signal(|| initial_role);
     let mut error_msg: Signal<Option<String>> = use_signal(|| None);
     let mut saving = use_signal(|| false);
     let mut generating = use_signal(|| false);
+    let mut confirm_clear_sso = use_signal(|| false);
+    let mut sso_linked = use_signal(|| editing.as_ref().is_some_and(|r| r.sso_linked));
+    let mut clearing_sso = use_signal(|| false);
+    let edit_token_for_sso = editing.as_ref().map(|r| r.token.clone());
 
     rsx! {
         div {
@@ -597,6 +662,72 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
                             value: email,
                             oninput: move |e| email.set(e.value()),
                             disabled: saving,
+                        }
+                    }
+
+                    // SSO link (edit mode only)
+                    if is_edit {
+                        div { class: "mb-4",
+                            label { class: "block text-sm font-medium text-gray-700 mb-1 dark:text-slate-300", "SSO" }
+                            if sso_linked() {
+                                div { class: "flex items-center justify-between gap-2",
+                                    p { class: "text-sm text-gray-700 dark:text-slate-300", "Linked via SSO" }
+                                    if !confirm_clear_sso() {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-3 py-1.5 text-sm font-medium text-red-600 border border-red-300 rounded-lg hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:border-red-700 dark:hover:bg-red-900/30",
+                                            disabled: saving() || clearing_sso(),
+                                            onclick: move |_| confirm_clear_sso.set(true),
+                                            "Clear link"
+                                        }
+                                    }
+                                }
+                                if confirm_clear_sso() {
+                                    div { class: "mt-2 p-3 bg-red-50 border border-red-200 rounded-lg dark:bg-red-900/30 dark:border-red-800",
+                                        p { class: "text-sm text-red-700 mb-2 dark:text-red-400",
+                                            "This signs them out everywhere. Their next SSO login will link whichever identity signs in with {stored_email}."
+                                        }
+                                        div { class: "flex gap-2",
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 text-sm font-medium text-red-600 border border-red-300 rounded-lg hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:border-red-700 dark:hover:bg-red-900/30",
+                                                disabled: saving() || clearing_sso(),
+                                                onclick: move |_| {
+                                                    let Some(tok) = edit_token_for_sso.clone() else { return; };
+                                                    error_msg.set(None);
+                                                    clearing_sso.set(true);
+                                                    spawn(async move {
+                                                        match admin_clear_user_sso(tok).await {
+                                                            // The caller's own session has just ended.
+                                                            Ok(()) if is_self => {
+                                                                navigator.push(Route::LandingPage { login_failed: None });
+                                                            }
+                                                            Ok(()) => {
+                                                                sso_linked.set(false);
+                                                                confirm_clear_sso.set(false);
+                                                                on_sso_cleared.call(());
+                                                            }
+                                                            Err(ServerFnError::ServerError { message, .. }) => error_msg.set(Some(message)),
+                                                            Err(e) => error_msg.set(Some(e.to_string())),
+                                                        }
+                                                        clearing_sso.set(false);
+                                                    });
+                                                },
+                                                "Confirm clear"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 text-sm font-medium text-gray-600 border border-gray-300 rounded-lg hover:bg-gray-50 disabled:opacity-50 dark:text-slate-300 dark:border-slate-600 dark:hover:bg-slate-700",
+                                                disabled: saving() || clearing_sso(),
+                                                onclick: move |_| confirm_clear_sso.set(false),
+                                                "Cancel"
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                p { class: "text-sm text-gray-500 dark:text-slate-400", "Not linked via SSO" }
+                            }
                         }
                     }
 
@@ -777,6 +908,30 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_can_clear_sso_covers_every_actor_and_target() {
+        const NOT_ADMIN: Result<(), &str> = Err("Insufficient permissions");
+        const NEEDS_SUPER: Result<(), &str> = Err("Only Super Admin can edit a Super Admin user");
+
+        // (actor permissions, result for an ordinary target, for a Super Admin)
+        let cases: [(&[&str], _, _); 4] = [
+            (&[], NOT_ADMIN, NOT_ADMIN),
+            (&["Admin"], Ok(()), NEEDS_SUPER),
+            (&["SuperAdmin"], Ok(()), Ok(())),
+            (&["Admin", "SuperAdmin"], Ok(()), Ok(())),
+        ];
+        for (permissions, ordinary, super_admin) in cases {
+            let actor: HashSet<String> = permissions.iter().map(ToString::to_string).collect();
+            assert_eq!(check_can_clear_sso(&actor, false), ordinary, "{permissions:?} clearing an ordinary user");
+            assert_eq!(check_can_clear_sso(&actor, true), super_admin, "{permissions:?} clearing a Super Admin");
         }
     }
 }

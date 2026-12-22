@@ -56,7 +56,7 @@ pub struct NewMessageAttachmentRow {
 }
 
 #[async_trait::async_trait]
-#[cfg_attr(test, mockall::automock)]
+#[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
 pub trait MessageRepository: Send + Sync {
     /// Look up a message by its raw-content hash, the archiver's identity key.
     /// Identical bytes are the same archived message regardless of Message-ID.
@@ -119,7 +119,7 @@ pub trait MessageRepository: Send + Sync {
 }
 
 #[async_trait::async_trait]
-#[cfg_attr(test, mockall::automock)]
+#[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
 pub trait MessageLocationRepository: Send + Sync {
     async fn find_by_message_and_folder(
         &self,
@@ -145,7 +145,7 @@ pub trait MessageLocationRepository: Send + Sync {
 }
 
 #[async_trait::async_trait]
-#[cfg_attr(test, mockall::automock)]
+#[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
 pub trait MessageAttachmentRepository: Send + Sync {
     async fn create_many(&self, transaction: &dyn Transaction, rows: Vec<NewMessageAttachmentRow>) -> Result<Vec<MessageAttachment>, Error>;
 

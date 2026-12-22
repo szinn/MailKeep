@@ -21,7 +21,7 @@ pub struct NewFolderRow {
 }
 
 #[async_trait::async_trait]
-#[cfg_attr(test, mockall::automock)]
+#[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
 pub trait FolderRepository: Send + Sync {
     async fn create_many(&self, transaction: &dyn Transaction, account_id: AccountId, folders: Vec<NewFolderRow>) -> Result<Vec<Folder>, Error>;
 
