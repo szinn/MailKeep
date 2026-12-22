@@ -27,6 +27,12 @@ use axum::{
     response::{IntoResponse, Redirect},
     routing::get,
 };
+use mk_core::{
+    Error, RepositoryError,
+    auth::OidcLoginOutcome,
+    types::EmailAddress,
+    user::{OidcIdentity, User},
+};
 use openidconnect::{
     AuthenticationFlow, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, Nonce,
     PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
@@ -311,9 +317,9 @@ async fn start_handler(Extension(cell): Extension<Arc<OidcClientCell>>) -> axum:
 
 /// Handles the OIDC callback. Validates state via lookup in the in-flight
 /// state store, exchanges code for tokens, validates the ID token, matches
-/// the email claim against a MailKeep user, and creates a session on success.
-/// All failures redirect to `/?login_failed=1` after logging the cause via
-/// `tracing::error!`.
+/// the `(iss, sub)` identity against a MailKeep user (linking an unlinked
+/// account by email on first SSO login), and creates a session on success.
+/// All failures redirect to `/?login_failed=1` after logging the cause.
 #[allow(
     clippy::too_many_lines,
     reason = "OIDC validation flow is sequential — splitting hides the security-sensitive ordering"
@@ -418,46 +424,81 @@ async fn callback_handler(
         "OIDC callback: ID token validated"
     );
 
-    // ── Extract email claim ───────────────────────────────────────────────
-    // email_verified is intentionally NOT checked — the admin controls MailKeep
-    // accounts.
-    let Some(email_claim) = claims.email() else {
-        tracing::error!(
-            sub = %claims.subject().as_str(),
-            "OIDC callback: ID token has no email claim — check IdP scope mapping (need `email` scope)"
-        );
+    // ── Resolve MailKeep user by (iss, sub) ───────────────────────────────
+    // The email claim is used only to link an unlinked account on first SSO
+    // login. `email_verified` is deliberately ignored because IdPs report it
+    // inconsistently (Kanidm always `true`, authentik >= 2025.10 defaults to
+    // `false`).
+    let identity = OidcIdentity {
+        issuer: claims.issuer().as_str().to_owned(),
+        subject: claims.subject().as_str().to_owned(),
+    };
+    let email = claims.email().and_then(|claim| match EmailAddress::new(claim.as_str()) {
+        Ok(e) => Some(e),
+        Err(e) => {
+            tracing::warn!(error = %e, email_claim = %claim.as_str(), "OIDC callback: email claim is malformed — ignoring");
+            None
+        }
+    });
+
+    let result = core_services.auth_service.resolve_oidc_login(identity.clone(), email.clone()).await;
+    let Some(user) = user_for_outcome(result, &identity, email.as_ref()) else {
         return failure_redirect();
-    };
-    tracing::info!(email_claim = %email_claim.as_str(), "OIDC callback: email claim extracted");
-
-    let email = match mk_core::types::EmailAddress::new(email_claim.as_str()) {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::error!(error = %e, email_claim = %email_claim.as_str(), "OIDC callback: email claim is malformed");
-            return failure_redirect();
-        }
-    };
-
-    // ── Look up MailKeep user ─────────────────────────────────────────────
-    let user = match core_services.auth_service.is_valid_email(&email).await {
-        Ok(Some(u)) => u,
-        Ok(None) => {
-            tracing::error!(
-                email = %email,
-                "OIDC callback: no MailKeep user with this email — check that a MailKeep user has this exact email_address (case-sensitive)"
-            );
-            return failure_redirect();
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "OIDC callback: user lookup failed");
-            return failure_redirect();
-        }
     };
 
     // ── Create session ────────────────────────────────────────────────────
     auth_session.login_user(user.id);
-    tracing::info!(username = %user.username, email = %email, "OIDC callback: login succeeded");
     Redirect::to("/").into_response()
+}
+
+/// Logs the result of resolving an OIDC login and returns the user to sign in,
+/// or `None` if the login is rejected.
+fn user_for_outcome(result: Result<OidcLoginOutcome, Error>, identity: &OidcIdentity, email: Option<&EmailAddress>) -> Option<User> {
+    let OidcIdentity { issuer: iss, subject: sub } = identity;
+    match result {
+        Ok(OidcLoginOutcome::LoggedIn(user)) => {
+            tracing::info!(username = %user.username, "OIDC callback: login succeeded");
+            Some(user)
+        }
+        Ok(OidcLoginOutcome::Linked(user)) => {
+            tracing::info!(username = %user.username, iss = %iss, sub = %sub, "OIDC callback: linked SSO identity to user");
+            Some(user)
+        }
+        Ok(OidcLoginOutcome::NoSuchUser) => {
+            tracing::error!(
+                email = ?email,
+                iss = %iss,
+                sub = %sub,
+                "OIDC callback: no MailKeep user with this email — check that a MailKeep user has this exact email_address (case-sensitive)"
+            );
+            None
+        }
+        Ok(OidcLoginOutcome::MissingEmail) => {
+            tracing::error!(
+                iss = %iss,
+                sub = %sub,
+                "OIDC callback: not linked and no usable email claim — need `email` scope"
+            );
+            None
+        }
+        Ok(OidcLoginOutcome::AlreadyLinked(user)) => {
+            tracing::warn!(
+                username = %user.username,
+                iss = %iss,
+                sub = %sub,
+                "OIDC callback: account is linked to a different SSO identity; an admin can clear it in Settings → Users"
+            );
+            None
+        }
+        Err(Error::RepositoryError(RepositoryError::Constraint(_))) => {
+            tracing::warn!(%iss, %sub, "OIDC callback: SSO identity is already linked to another MailKeep account");
+            None
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "OIDC callback: user lookup failed");
+            None
+        }
+    }
 }
 
 fn failure_redirect() -> axum::response::Response {
@@ -496,5 +537,65 @@ mod tests {
         let cell = OidcClientCell::new(config, "http://localhost:8080".to_string());
 
         assert!(cell.ensure_client().await.is_none());
+    }
+
+    // ─── user_for_outcome ────────────────────────────────────────────────────
+
+    fn user_for(result: Result<OidcLoginOutcome, Error>) -> Option<User> {
+        let identity = OidcIdentity {
+            issuer: "https://idp.example.com".to_string(),
+            subject: "sub-1".to_string(),
+        };
+        user_for_outcome(result, &identity, None)
+    }
+
+    fn alice() -> User {
+        User {
+            username: "alice".to_string(),
+            ..User::default()
+        }
+    }
+
+    #[test]
+    fn logged_in_returns_user() {
+        let user = alice();
+        let id = user.id;
+
+        assert_eq!(user_for(Ok(OidcLoginOutcome::LoggedIn(user))).map(|u| u.id), Some(id));
+    }
+
+    #[test]
+    fn linked_returns_user() {
+        let user = alice();
+        let id = user.id;
+
+        assert_eq!(user_for(Ok(OidcLoginOutcome::Linked(user))).map(|u| u.id), Some(id));
+    }
+
+    #[test]
+    fn no_such_user_returns_none() {
+        assert!(user_for(Ok(OidcLoginOutcome::NoSuchUser)).is_none());
+    }
+
+    #[test]
+    fn missing_email_returns_none() {
+        assert!(user_for(Ok(OidcLoginOutcome::MissingEmail)).is_none());
+    }
+
+    #[test]
+    fn already_linked_returns_none() {
+        assert!(user_for(Ok(OidcLoginOutcome::AlreadyLinked(alice()))).is_none());
+    }
+
+    #[test]
+    fn constraint_error_returns_none() {
+        let error = Error::RepositoryError(RepositoryError::Constraint("duplicate identity".to_string()));
+
+        assert!(user_for(Err(error)).is_none());
+    }
+
+    #[test]
+    fn other_error_returns_none() {
+        assert!(user_for(Err(Error::Infrastructure("boom".to_string()))).is_none());
     }
 }
