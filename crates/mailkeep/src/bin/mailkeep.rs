@@ -13,8 +13,12 @@ fn main() {
 }
 
 #[cfg(feature = "server")]
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    mailkeep::runtime::run(run_command(), mailkeep::runtime::EXIT_LIMIT)
+}
+
+#[cfg(feature = "server")]
+async fn run_command() -> anyhow::Result<()> {
     use anyhow::Context;
     use mailkeep::{
         commands::{CommandLine, Commands},
