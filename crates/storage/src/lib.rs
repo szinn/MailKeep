@@ -262,6 +262,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_an_unknown_raw_account_succeeds_while_the_root_exists() {
+        let dir = TempDir::new().unwrap();
+        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+
+        storage.raw_storage_service.delete_account(ACCOUNT_A).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_attachment_account_succeeds_while_the_root_exists() {
+        let dir = TempDir::new().unwrap();
+        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+
+        storage.attachment_storage_service.delete_account(ACCOUNT_A).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_raw_account_fails_when_the_root_is_missing() {
+        let dir = TempDir::new().unwrap();
+        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let root = dir.path().join("raw");
+        fs::remove_dir_all(&root).await.unwrap();
+
+        let err = storage.raw_storage_service.delete_account(ACCOUNT_A).await.unwrap_err();
+
+        assert!(matches!(err, Error::StorageUnavailable(_)), "{err}");
+        assert!(err.to_string().contains(&root.display().to_string()), "{err}");
+        assert!(!root.exists(), "the root must not be recreated");
+    }
+
+    #[tokio::test]
+    async fn deleting_an_attachment_account_fails_when_the_root_is_missing() {
+        let dir = TempDir::new().unwrap();
+        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let root = dir.path().join("attachments");
+        fs::remove_dir_all(&root).await.unwrap();
+
+        let err = storage.attachment_storage_service.delete_account(ACCOUNT_A).await.unwrap_err();
+
+        assert!(matches!(err, Error::StorageUnavailable(_)), "{err}");
+        assert!(err.to_string().contains(&root.display().to_string()), "{err}");
+        assert!(!root.exists(), "the root must not be recreated");
+    }
+
+    #[tokio::test]
     async fn two_accounts_with_identical_plaintext_have_independent_blobs() {
         let dir = TempDir::new().unwrap();
         let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();

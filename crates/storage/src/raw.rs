@@ -12,7 +12,7 @@ use tokio::fs;
 
 use crate::{
     atomic::atomic_write_all,
-    path::{account_root, blob_path},
+    path::{blob_path, remove_account_root},
 };
 
 pub(crate) struct FilesystemRawStorage {
@@ -61,11 +61,6 @@ impl RawStorageService for FilesystemRawStorage {
     }
 
     async fn delete_account(&self, account_id: AccountId) -> Result<(), Error> {
-        let dir = account_root(&self.root, account_id);
-        match fs::remove_dir_all(&dir).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::Infrastructure(e.to_string())),
-        }
+        remove_account_root(&self.root, account_id).await
     }
 }

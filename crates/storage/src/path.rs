@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use mk_core::{account::AccountId, types::ContentHash};
+use mk_core::{Error, account::AccountId, types::ContentHash};
+use tokio::fs;
 
 /// Build the per-account shard path for a given content hash:
 /// `<root>/<account_id>/<ab>/<cd>/<hex>.bin`.
@@ -12,6 +13,23 @@ pub(crate) fn blob_path(root: &Path, account_id: AccountId, hash: &ContentHash) 
 /// Build the per-account root directory: `<root>/<account_id>`.
 pub(crate) fn account_root(root: &Path, account_id: AccountId) -> PathBuf {
     root.join(account_id.to_string())
+}
+
+/// Remove everything under `<root>/<account_id>`.
+///
+/// An account with nothing stored is a success, but only while `root` itself
+/// still exists. Without it (e.g. the volume is gone) the account's files can't
+/// be shown to be removed, so this returns `Error::StorageUnavailable`.
+pub(crate) async fn remove_account_root(root: &Path, account_id: AccountId) -> Result<(), Error> {
+    match fs::remove_dir_all(account_root(root, account_id)).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::try_exists(root).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::StorageUnavailable(format!("storage directory {} is missing", root.display()))),
+            Err(e) => Err(Error::StorageUnavailable(format!("checking storage directory {}: {e}", root.display()))),
+        },
+        Err(e) => Err(Error::Infrastructure(e.to_string())),
+    }
 }
 
 #[cfg(test)]
