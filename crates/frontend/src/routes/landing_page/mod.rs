@@ -17,6 +17,9 @@ use crate::{
     components::{LoginForm, RegisterAdminForm, TemporaryCredentials},
 };
 
+/// Refusal for credentials that don't work, whatever the reason.
+const INVALID_LOGIN: &str = "Invalid username or password";
+
 /// Returns the SSO sign-in button label, or `None` if SSO is not configured
 /// or is currently unavailable (e.g. the IdP is unreachable). Attempts OIDC
 /// discovery on demand via [`OidcClientCell::ensure_client`] if it hasn't
@@ -71,7 +74,7 @@ pub(crate) async fn perform_login(username: String, password: String) -> Result<
         .is_valid_login(&username, &password)
         .await
         .map_err(to_server_err)?
-        .ok_or_else(|| ServerFnError::new("Invalid username or password"))?;
+        .ok_or_else(|| ServerFnError::new(INVALID_LOGIN))?;
 
     if user.change_password_on_login {
         return Ok(LoginOutcome::MustChangePassword);
@@ -122,7 +125,7 @@ async fn change_initial_password(username: String, current_password: String, new
         .await
         .map_err(to_server_err)?
         .filter(|user| user.change_password_on_login)
-        .ok_or_else(|| ServerFnError::new("Invalid username or password"))?;
+        .ok_or_else(|| ServerFnError::new(INVALID_LOGIN))?;
 
     if new_password.trim().is_empty() {
         return Err(ServerFnError::new("Password must not be empty"));
@@ -158,7 +161,10 @@ pub(crate) fn LandingPage(login_failed: Option<u8>) -> Element {
     let has_users = use_server_future(has_any_user)?;
     let mut must_change: Signal<Option<TemporaryCredentials>> = use_signal(|| None);
 
-    let initial_error = login_failed.map(|_| "Sign-in failed. Please try again.".to_string());
+    // Why the forced change sent the user back to the login form.
+    let mut rejected: Signal<Option<String>> = use_signal(|| None);
+
+    let initial_error = rejected().or_else(|| login_failed.map(|_| "Sign-in failed. Please try again.".to_string()));
 
     let show_bootstrap = matches!(has_users(), Some(Ok(false)));
 
@@ -171,21 +177,32 @@ pub(crate) fn LandingPage(login_failed: Option<u8>) -> Element {
                         must_change.set(None);
                         navigator.replace(Route::HomePage {});
                     },
+                    on_rejected: move |message| {
+                        rejected.set(Some(message));
+                        must_change.set(None);
+                    },
                 }
             } else if show_bootstrap {
                 RegisterAdminForm {}
             } else {
                 LoginForm {
                     initial_error,
-                    on_must_change: move |credentials| must_change.set(Some(credentials)),
+                    on_must_change: move |credentials| {
+                        rejected.set(None);
+                        must_change.set(Some(credentials));
+                    },
                 }
             }
         }
     }
 }
 
+/// Asks for a new password to replace the temporary one in `credentials`.
+///
+/// `on_rejected` gets the message to show when `credentials` no longer work,
+/// for example after another reset. Retrying here can't succeed.
 #[component]
-fn ChangeInitialPasswordForm(credentials: TemporaryCredentials, on_done: EventHandler<()>) -> Element {
+fn ChangeInitialPasswordForm(credentials: TemporaryCredentials, on_done: EventHandler<()>, on_rejected: EventHandler<String>) -> Element {
     let mut new_password = use_signal(String::new);
     let mut confirm = use_signal(String::new);
     let mut error_msg: Signal<Option<String>> = use_signal(|| None);
@@ -242,6 +259,13 @@ fn ChangeInitialPasswordForm(credentials: TemporaryCredentials, on_done: EventHa
                         spawn(async move {
                             match change_initial_password(username, password, np).await {
                                 Ok(()) => on_done.call(()),
+                                Err(ServerFnError::ServerError { message, .. }) if message == INVALID_LOGIN => {
+                                    on_rejected.call(message);
+                                }
+                                Err(ServerFnError::ServerError { message, .. }) => {
+                                    error_msg.set(Some(message));
+                                    saving.set(false);
+                                }
                                 Err(e) => {
                                     error_msg.set(Some(e.to_string()));
                                     saving.set(false);

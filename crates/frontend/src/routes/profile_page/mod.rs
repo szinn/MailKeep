@@ -111,6 +111,9 @@ async fn change_password(current: String, new_password: String) -> Result<(), Se
     if !existing.check_password(&current) {
         return Err(ServerFnError::new("Current password is incorrect"));
     }
+    if existing.change_password_on_login && new_password == current {
+        return Err(ServerFnError::new("New password must be different from the temporary password"));
+    }
 
     let new_hash = User::encrypt_password(&new_password).map_err(to_server_err)?;
 
@@ -328,6 +331,7 @@ fn ProfileSectionContent() -> Element {
                                 spawn(async move {
                                     match change_password(cur, new).await {
                                         Ok(()) => close_pw_modal(),
+                                        Err(ServerFnError::ServerError { message, .. }) => pw_error.set(Some(message)),
                                         Err(e) => pw_error.set(Some(e.to_string())),
                                     }
                                     pw_saving.set(false);

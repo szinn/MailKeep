@@ -1054,6 +1054,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn profile_change_cannot_keep_a_temporary_password() {
+        // `try_change_password` always asks for `NEW_PASSWORD`.
+        let hash = User::encrypt_password(NEW_PASSWORD).unwrap();
+        for pending in [true, false] {
+            let db = Arc::new(FakeDb::default());
+            db.edit_user(BOB, |user| {
+                user.password_hash = hash.clone();
+                user.change_password_on_login = pending;
+            });
+            let app = TestApp::start(&db).await;
+            let bob = app.sign_in(BOB).await;
+
+            let (status, body) = app.try_change_password(&bob, NEW_PASSWORD).await;
+
+            if pending {
+                assert_ne!(status, StatusCode::OK);
+                assert!(body.contains("New password must be different from the temporary password"), "{body}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            assert_eq!(db.user(BOB).unwrap().change_password_on_login, pending);
+            assert_eq!(app.whoami(&bob).await, "bob");
+        }
+    }
+
+    #[tokio::test]
     async fn setting_your_own_password_in_settings_keeps_the_current_session() {
         let token = UserToken::new(CAROL).to_string();
         // Parsing drops the top bit of the first digit, so this is also
