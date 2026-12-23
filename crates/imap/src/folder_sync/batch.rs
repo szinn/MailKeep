@@ -153,7 +153,7 @@ impl Pass<'_> {
                 match saved {
                     Ok(()) => self.position = reached,
                     // Its account may have been deleted, which is why it stops.
-                    Err(e) if matches!(failure.error, Error::Cancelled) => {
+                    Err(e) if matches!(failure.error, Error::Cancelled | Error::AccountRowNotFound) => {
                         tracing::debug!(account = %context.account_label, folder = %folder.path, error = %e, "could not save the sync position of a stopped sync");
                     }
                     Err(e) => tracing::warn!(account = %context.account_label, folder = %folder.path, error = %e, "could not save the sync position"),
@@ -682,6 +682,40 @@ mod tests {
         assert_eq!(archive.unreadable_uids(), [101]);
         assert_eq!(archive.unreadable()[0].attempts, 1);
         assert_eq!(fetched(&server), ["100"]);
+    }
+
+    // --- A deleted account ---
+
+    /// Neither the server nor the message is to blame.
+    #[tokio::test]
+    async fn deleting_the_account_leaves_what_is_known_about_messages_as_it_was() {
+        // A new message that the connection closed on once.
+        let (server, archive, mut memory) = (archive_server(), TestArchive::default(), SyncMemory::default());
+        server.script(close_at(100));
+        for _ in 0..2 {
+            sync(&server, &archive, &mut memory).await.unwrap_err();
+        }
+        server.script(|_, _| None);
+        archive.delete_account_during(100);
+
+        let failure = sync(&server, &archive, &mut memory).await.unwrap_err();
+
+        assert!(matches!(failure.error, Error::AccountRowNotFound), "{failure:?}");
+        assert_eq!(failure.connection, ConnectionState::Unread);
+        assert_eq!(memory.closed_on, [((1, 1, 100), 1)].into());
+        assert_eq!((archive.unreadable(), archive.position(1)), (vec![], 99));
+
+        // A recorded message that is due.
+        let (archive, now) = (TestArchive::default(), Utc::now());
+        archive.set_position(1, 1, 400);
+        archive.add_unreadable(1, 1, 100, now - hours(2)).await;
+        let before = archive.unreadable();
+        archive.delete_account_during(100);
+
+        let failure = sync_from(&server, &archive, 400, now).await.unwrap_err();
+
+        assert!(matches!(failure.error, Error::AccountRowNotFound), "{failure:?}");
+        assert_eq!((archive.unreadable(), archive.saved()), (before, vec![]));
     }
 
     // --- Silence ---

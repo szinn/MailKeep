@@ -115,6 +115,13 @@ async fn unless_crashed(context: &SyncContext, work: impl Future<Output = Result
     Err(Error::Infrastructure("the sync crashed and will be tried again".into()).into())
 }
 
+/// Not a warning: this is normal when an account is deleted while its mail is
+/// arriving. The task keeps trying until it is stopped, by the account's
+/// cleanup or by the regular check for accounts that are gone.
+fn log_account_gone(context: &SyncContext) {
+    tracing::info!(account = %context.account_label, "account is no longer in the database");
+}
+
 /// Connects, unless or until the sync is cancelled.
 async fn connect_unless_cancelled<T, C, F>(connect: &C, context: &SyncContext) -> Result<Session<T>, Error>
 where
@@ -188,7 +195,11 @@ where
         Err(PassFailure { error, progressed }) => {
             let wait = retries.failed(progressed);
             let failures = retries.failures;
-            tracing::warn!(account = %context.account_label, failures, %error, "poll pass failed");
+            if matches!(error, Error::AccountRowNotFound) {
+                log_account_gone(context);
+            } else {
+                tracing::warn!(account = %context.account_label, failures, %error, "poll pass failed");
+            }
             context.status.failed(&error, failures).await;
             Some(wait)
         }
@@ -258,7 +269,11 @@ where
         Err(PassFailure { error, progressed }) => {
             let wait = retries.failed(progressed);
             let failures = retries.failures;
-            tracing::warn!(account = %context.account_label, failures, folder = %folder.path, %error, "IDLE connection failed");
+            if matches!(error, Error::AccountRowNotFound) {
+                log_account_gone(context);
+            } else {
+                tracing::warn!(account = %context.account_label, failures, folder = %folder.path, %error, "IDLE connection failed");
+            }
             context.status.failed(&error, failures).await;
             Some(wait)
         }
@@ -363,7 +378,7 @@ async fn idle_on<T: Transport>(
 /// server refusing connections isn't asked once per folder.
 ///
 /// If cancelled, the pass ends with [`Error::Cancelled`], whatever failed
-/// before.
+/// before. It also ends at once if the account is gone.
 async fn sync_all<T, C, F>(connect: C, context: &SyncContext, folders: &[FolderConfig], memory: &mut SyncMemory) -> Result<(), PassFailure>
 where
     T: Transport,
@@ -401,7 +416,7 @@ where
                     session = Some(current);
                 }
                 match failure.error {
-                    Error::Cancelled => return Err(Error::Cancelled.into()),
+                    e @ (Error::Cancelled | Error::AccountRowNotFound) => return Err(e.into()),
                     // Gone from the server: nothing is wrong with the account.
                     Error::FolderNotFound(path) => {
                         tracing::warn!(account, folder = %path, "folder no longer exists on server; skipping");
@@ -840,6 +855,36 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::NotFound);
         assert!(!server.take_commands().iter().any(|command| command == "SELECT \"Archive\""));
         assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (false, true, true));
+    }
+
+    /// The task itself is stopped soon after, by the cleanup or by the
+    /// 30-second check.
+    #[tokio::test]
+    async fn an_account_deleted_during_a_pass_ends_it_quietly() {
+        for idle in [false, true] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            archive.delete_account_during(3);
+            let folders = [folder(1, "Archive"), folder(2, "Drafts")];
+            let (context, mut memory, mut retries) = (archive.context(), SyncMemory::default(), Retries::default());
+            let (logs, _guard) = Logs::capture();
+
+            let wait = if idle {
+                in_time(idle_pass(|| server.connect(), &context, &folders[0], &mut memory, &mut retries)).await
+            } else {
+                in_time(poll_pass(|| server.connect(), &context, &folders, POLL_INTERVAL, &mut memory, &mut retries)).await
+            };
+
+            assert_eq!(wait, Some(backoff_delay(1)), "in case the account comes back");
+            assert_eq!(archive.begun(), [1, 2, 3]);
+            assert_eq!(archive.stored(1), [1, 2]);
+            assert_eq!((archive.saved(), archive.unreadable()), (vec![], vec![]));
+            assert_eq!(server.connections(), 1);
+            let commands = server.take_commands();
+            assert!(!commands.iter().any(|command| command == "SELECT \"Drafts\""), "{commands:?}");
+            assert_eq!(logs.with("WARN"), [] as [String; 0]);
+            assert_eq!(logs.with("ERROR"), [] as [String; 0]);
+            assert_eq!(logs.with("INFO account is no longer in the database").len(), 1);
+        }
     }
 
     // --- Cancelling ---

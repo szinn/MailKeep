@@ -585,6 +585,9 @@ struct Records {
     fails_to_read_folders: bool,
     fails_to_delete_locations: bool,
     fails_to_store: Option<u32>,
+    /// The message during whose save the account is deleted.
+    deletes_account_during: Option<u32>,
+    account_deleted: bool,
     panics_on: Option<u32>,
     unreadable: Vec<UnreadableMessage>,
     /// Makes changes to the unreadable messages fail.
@@ -596,6 +599,12 @@ struct Records {
 }
 
 impl Records {
+    /// Whether a folder has no row. Deleting an account deletes those of its
+    /// folders.
+    fn is_gone(&self, folder: FolderId) -> bool {
+        self.account_deleted || self.removed.contains(&folder)
+    }
+
     fn check_can_record(&self) -> Result<(), Error> {
         if self.fails_to_record {
             return Err(Error::Infrastructure("database is locked".into()));
@@ -615,6 +624,11 @@ impl TestArchive {
     /// Makes storing message `uid` fail.
     pub(crate) fn fail_to_store(&self, uid: Option<u32>) {
         self.0.lock().unwrap().fails_to_store = uid;
+    }
+
+    /// Deletes the account while message `uid` is being saved.
+    pub(crate) fn delete_account_during(&self, uid: u32) {
+        self.0.lock().unwrap().deletes_account_during = Some(uid);
     }
 
     /// Makes storing message `uid` panic, with [`PANIC_TEXT`] in the message.
@@ -752,7 +766,7 @@ impl TestArchive {
         let records = self.0.clone();
         folders.expect_record_sync_progress().returning(move |folder, uidvalidity, uid, synced_at| {
             let mut records = records.lock().unwrap();
-            if records.removed.contains(&folder) {
+            if records.is_gone(folder) {
                 return Err(Error::RepositoryError(RepositoryError::NotFound));
             }
             records.changes.push("position");
@@ -777,7 +791,7 @@ impl TestArchive {
             row.uidvalidity(saved.map(|(uidvalidity, _)| uidvalidity))
                 .last_uid(saved.map_or(0, |(_, uid)| uid));
             row.needs_check(records.needs_check.contains(&id));
-            Ok((!records.removed.contains(&id)).then(|| row.build().unwrap()))
+            Ok((!records.is_gone(id)).then(|| row.build().unwrap()))
         });
         let records = self.0.clone();
         folders.expect_set_needs_check().returning(move |folder, needs_check| {
@@ -840,6 +854,10 @@ impl IngestService for TestArchive {
         let mut records = self.0.lock().unwrap();
         if records.fails_to_store == Some(request.uid) {
             return Err(Error::Infrastructure("disk full".into()));
+        }
+        records.account_deleted |= records.deletes_account_during == Some(request.uid);
+        if records.account_deleted {
+            return Err(Error::AccountRowNotFound);
         }
         records.stored.push((request.folder_id, request.uid));
         records.last_body = request.raw_bytes.clone();

@@ -68,6 +68,11 @@ pub enum Error {
     #[error("Not found: folder \"{0}\" is no longer in the database")]
     FolderRowNotFound(String),
 
+    /// An account's row is gone from our database, as when it was deleted while
+    /// it was being synced, or an older copy of the database was restored.
+    #[error("Not found: the account is no longer in the database")]
+    AccountRowNotFound,
+
     /// The work was told to stop before it was done. Not a failure: it says
     /// nothing about the server, a message or the account.
     #[error("Cancelled")]
@@ -111,7 +116,7 @@ impl Error {
             | Self::Unimplemented(_)
             | Self::Cancelled => ErrorKind::Internal,
             Self::StorageUnavailable(_) => ErrorKind::ServiceUnavailable,
-            Self::BlobNotFound { .. } | Self::FolderNotFound(_) | Self::FolderRowNotFound(_) => ErrorKind::NotFound,
+            Self::BlobNotFound { .. } | Self::FolderNotFound(_) | Self::FolderRowNotFound(_) | Self::AccountRowNotFound => ErrorKind::NotFound,
             Self::RepositoryError(e) => e.kind(),
             Self::FrontendError(_) => ErrorKind::Internal,
             #[cfg(any(test, feature = "test-support"))]

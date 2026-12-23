@@ -101,7 +101,7 @@ impl CoreServices {
         let message_service: Arc<dyn MessageService> = Arc::new(MessageServiceImpl::new(repository_service.clone()));
         let stats_service: Arc<dyn StatsService> = Arc::new(StatsServiceImpl::new(repository_service.clone()));
         let unreadable_message_service: Arc<dyn UnreadableMessageService> = Arc::new(UnreadableMessageServiceImpl::new(repository_service.clone()));
-        let ingest_service = create_ingest_service(raw_storage_service.clone(), job_service.clone());
+        let ingest_service = create_ingest_service(raw_storage_service.clone(), repository_service.clone(), wake_notify.clone());
 
         let account_service: Arc<dyn AccountService> = Arc::new(AccountServiceImpl::new(
             repository_service.clone(),

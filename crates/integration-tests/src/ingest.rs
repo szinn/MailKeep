@@ -8,6 +8,7 @@ use std::{sync::Arc, time::Duration};
 use bytes::Bytes;
 use chrono::Utc;
 use mk_core::{
+    Error,
     account::{AccountId, CreateAccountParams},
     create_core_subsystem,
     folder::{Folder, NewFolderRequest, SpecialUse},
@@ -466,4 +467,32 @@ async fn missing_from_uses_sentinel() {
 
     handle.abort();
     let _ = handle.await;
+}
+
+// ─── Test 6: an account that is gone ────────────────────────────────────────
+
+/// A parse job would be taken as proof that the account was deleted.
+#[tokio::test]
+async fn mail_for_an_account_that_is_gone_gets_no_job() {
+    let ctx = setup_fs().await;
+    let user = make_user(&ctx).await;
+    let account_id = make_account(&ctx, user.id).await;
+    let folder = make_folder(&ctx, account_id, "INBOX", Some(SpecialUse::Inbox)).await;
+    let request = |uid| IngestRequest {
+        account_id,
+        folder_id: folder.id,
+        uid,
+        uidvalidity: 1000,
+        internal_date: Utc::now(),
+        flags: MessageFlags::default(),
+        raw_bytes: Bytes::from_static(SIMPLE_ATTACHMENT),
+    };
+    ctx.services.ingest_service.ingest_raw(request(1)).await.unwrap();
+    ctx.services.account_service.delete_account(user.id, account_id).await.unwrap();
+
+    let error = ctx.services.ingest_service.ingest_raw(request(2)).await.unwrap_err();
+
+    assert!(matches!(error, Error::AccountRowNotFound), "{error:?}");
+    let parse_jobs = ctx.services.job_service.count_pending_by_type("parse_message").await.unwrap();
+    assert_eq!(parse_jobs, 1, "only the one from before");
 }
