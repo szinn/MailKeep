@@ -260,6 +260,7 @@ mod tests {
             last_uid: Set(0),
             last_synced_at: Set(last_synced.map(|s| ts(s).into())),
             last_error: Set(None),
+            needs_check: Set(false),
             created_at: Set(ts(1).into()),
             updated_at: Set(ts(1).into()),
         }

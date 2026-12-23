@@ -157,6 +157,10 @@ mod tests {
             unimplemented!("not needed in this test")
         }
 
+        async fn list_uids_in_folder(&self, _folder_id: FolderId, _uidvalidity: u32) -> Result<Vec<u32>, Error> {
+            unimplemented!("not needed in this test")
+        }
+
         async fn get_message_for_account(
             &self,
             _account_id: AccountId,

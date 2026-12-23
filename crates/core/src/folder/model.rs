@@ -33,6 +33,10 @@ pub struct Folder {
     pub last_synced_at: Option<DateTime<Utc>>,
     #[builder(default = "None")]
     pub last_error: Option<String>,
+    /// Whether to look for mail that an earlier version skipped, after the
+    /// folder's next complete sync.
+    #[builder(default = "false")]
+    pub needs_check: bool,
     #[builder(default = "Utc::now()")]
     pub created_at: DateTime<Utc>,
     #[builder(default = "Utc::now()")]

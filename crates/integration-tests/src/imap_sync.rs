@@ -556,6 +556,54 @@ async fn uidvalidity_rollover_drops_locations_and_reingests() {
     let _ = core.await;
 }
 
+// ─── Mail skipped by earlier versions
+// ──────────────────────────────────────
+
+/// A folder as an earlier version could leave it: the position is past all
+/// three messages, but none of them is in the archive.
+#[tokio::test]
+#[ignore = "needs a docker/colima daemon — run via `just imap-integration-tests`"]
+async fn mail_skipped_by_earlier_versions_is_fetched() {
+    let gm = Greenmail::start().await;
+    let mut control = Control::connect(&gm).await.unwrap();
+    for i in 0..3 {
+        control.append("INBOX", &format!("skipped message {i}")).await.unwrap();
+    }
+    let uidvalidity = control.select_uidvalidity("INBOX").await.unwrap();
+    let _ = control.logout().await;
+
+    let ctx = setup_pipeline().await;
+    let user = make_user(&ctx).await;
+    let account_id = make_account(&ctx, user.id, gm.server()).await;
+    let inbox = make_inbox(&ctx, account_id, false).await;
+    let folder_service = &ctx.services.folder_service;
+    folder_service.record_sync_progress(inbox.id, uidvalidity, 3, Some(Utc::now())).await.unwrap();
+    folder_service.set_needs_check(inbox.id, true).await.unwrap();
+
+    let core = run_core(&ctx);
+    let adapter = make_adapter(&ctx, Duration::from_secs(1));
+    adapter.start_account(account_id, params_for(gm.server(), &[&inbox])).await.unwrap();
+
+    let msgs = wait_for_messages(&ctx.repos, account_id, 3, ACCOUNT_TIMEOUT).await;
+    for msg in &msgs {
+        assert!(location_exists(&ctx.repos, msg.id, inbox.id).await, "message {} located in INBOX", msg.id);
+    }
+    let deadline = tokio::time::Instant::now() + ACCOUNT_TIMEOUT;
+    let row = loop {
+        let row = folder_row(&ctx.repos, account_id, inbox.id).await;
+        if !row.needs_check {
+            break row;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the check never finished");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!((row.uidvalidity, row.last_uid), (Some(uidvalidity), 3), "the position doesn't move");
+
+    adapter.stop_account(account_id).await.unwrap();
+    core.abort();
+    let _ = core.await;
+}
+
 // ─── Scenario 4: graceful shutdown
 // ────────────────────────────────────────────
 

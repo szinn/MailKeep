@@ -63,6 +63,11 @@ pub enum Error {
     #[error("mailbox not found on server: {0}")]
     FolderNotFound(String),
 
+    /// A folder's row is gone from our database, as when its account was
+    /// deleted while it was being synced. Holds the folder's path.
+    #[error("Not found: folder \"{0}\" is no longer in the database")]
+    FolderRowNotFound(String),
+
     #[error("Frontend error: {0}")]
     FrontendError(String),
 
@@ -100,7 +105,7 @@ impl Error {
             | Self::CredentialsDeserialize(_)
             | Self::Unimplemented(_) => ErrorKind::Internal,
             Self::StorageUnavailable(_) => ErrorKind::ServiceUnavailable,
-            Self::BlobNotFound { .. } | Self::FolderNotFound(_) => ErrorKind::NotFound,
+            Self::BlobNotFound { .. } | Self::FolderNotFound(_) | Self::FolderRowNotFound(_) => ErrorKind::NotFound,
             Self::RepositoryError(e) => e.kind(),
             Self::FrontendError(_) => ErrorKind::Internal,
             #[cfg(any(test, feature = "test-support"))]

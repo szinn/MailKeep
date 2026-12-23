@@ -130,6 +130,10 @@ pub trait MessageLocationRepository: Send + Sync {
 
     async fn upsert(&self, transaction: &dyn Transaction, new: NewMessageLocationRow) -> Result<MessageLocation, Error>;
 
+    /// The UIDs of the messages located in a folder under `uidvalidity`, in no
+    /// particular order.
+    async fn list_uids(&self, transaction: &dyn Transaction, folder_id: FolderId, uidvalidity: u32) -> Result<Vec<u32>, Error>;
+
     /// Returns the number of rows deleted.
     async fn delete_by_folder_id(&self, transaction: &dyn Transaction, folder_id: FolderId) -> Result<u64, Error>;
 

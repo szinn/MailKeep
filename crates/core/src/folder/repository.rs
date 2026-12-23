@@ -52,5 +52,7 @@ pub trait FolderRepository: Send + Sync {
         last_synced_at: Option<DateTime<Utc>>,
     ) -> Result<(), Error>;
 
+    async fn update_needs_check(&self, transaction: &dyn Transaction, folder_id: FolderId, needs_check: bool) -> Result<(), Error>;
+
     async fn delete_by_id(&self, transaction: &dyn Transaction, folder_id: FolderId) -> Result<(), Error>;
 }

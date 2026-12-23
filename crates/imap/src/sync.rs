@@ -409,8 +409,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use mk_core::ErrorKind;
+
     use super::*;
-    use crate::test_server::{Command, Folders, Reply, TestArchive, TestServer, folder, in_time, message};
+    use crate::test_server::{Reply, TestArchive, TestServer, folder, hang_up_after, in_time};
 
     #[test]
     fn backoff_delay_follows_5s_doubling_with_300s_cap() {
@@ -627,6 +629,24 @@ mod tests {
         assert_eq!(archive.position(1), 400);
     }
 
+    /// There is no old UIDVALIDITY to compare with, so nothing is reset.
+    #[tokio::test]
+    async fn a_first_pass_saves_the_servers_uidvalidity() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+        server.script(|_, command| {
+            let select = command.text.starts_with("SELECT");
+            select.then(|| Reply::tagged("* OK [UIDVALIDITY 7] valid\r\n* OK [UIDNEXT 6] next\r\n", "OK selected"))
+        });
+        assert_eq!(archive.row(1), None);
+
+        Polling::new(&server, &archive).pass().await.unwrap();
+
+        // The batch, and the end of the pass.
+        assert_eq!(archive.take_changes(), ["position", "position"]);
+        assert_eq!(archive.row(1), Some((7, 5)));
+        assert_eq!(archive.stored(1), [1, 2, 3, 4, 5]);
+    }
+
     #[tokio::test]
     async fn a_uidvalidity_change_resets_the_folder_only_once() {
         let (server, archive) = (TestServer::new([("Archive", 1..=400)]), TestArchive::default());
@@ -643,7 +663,7 @@ mod tests {
             ["position", "locations", "position", "position", "position", "position", "position"]
         );
         assert_eq!(archive.stored_log(), uids(1..=400));
-        assert_eq!(archive.row(1), (1, 400));
+        assert_eq!(archive.row(1), Some((1, 400)));
     }
 
     /// The new UIDVALIDITY is already saved, so the next pass sees no change.
@@ -656,7 +676,7 @@ mod tests {
             archive.fail_to_delete_locations(true);
             let mut polling = Polling::new(&server, &archive);
             assert_eq!(polling.pass().await.unwrap_err().to_string(), "Infrastructure error: database is locked");
-            assert_eq!(archive.row(1), (1, 0));
+            assert_eq!(archive.row(1), Some((1, 0)));
             archive.fail_to_delete_locations(false);
             if restart {
                 polling = Polling::new(&server, &archive);
@@ -665,7 +685,7 @@ mod tests {
             polling.pass().await.unwrap();
 
             assert_eq!(archive.stored_log(), uids(1..=400));
-            assert_eq!(archive.row(1), (1, 400));
+            assert_eq!(archive.row(1), Some((1, 400)));
         }
     }
 
@@ -683,26 +703,6 @@ mod tests {
 
         assert_eq!(archive.stored_log(), uids(1..=600));
         assert_eq!(archive.unreadable(), []);
-    }
-
-    /// A script that closes each connection when asked for more than `limit`
-    /// messages in total, after sending that many.
-    fn hang_up_after(limit: usize) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send {
-        let (mut connection, mut left) = (0, 0);
-        move |folders, command| {
-            if command.connection != connection {
-                (connection, left) = (command.connection, limit);
-            }
-            if !command.is_fetch() {
-                return None;
-            }
-            let asked: Vec<u32> = folders[&command.folder].range(command.uids.clone()).copied().collect();
-            if asked.len() <= left {
-                left -= asked.len();
-                return None;
-            }
-            Some(Reply::close(asked.into_iter().take(left).map(message).collect::<String>()))
-        }
     }
 
     #[tokio::test]
@@ -756,6 +756,30 @@ mod tests {
         assert_eq!(archive.stored_log(), uids(1..=400));
     }
 
+    #[tokio::test]
+    async fn polling_and_idle_both_look_for_skipped_mail() {
+        for idle in [false, true] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+            archive.set_position(1, 1, 5);
+            archive.add_locations(1, 1, [1, 2, 4, 5]);
+            archive.set_needs_check(1);
+
+            if idle {
+                server.script(|_, command| (command.text == "IDLE").then(|| Reply::close("")));
+                let session = server.connect().await.unwrap();
+                let (context, cancel) = (archive.context(), CancellationToken::new());
+                let (folder, mut memory, mut failures) = (folder(1, "Archive"), SyncMemory::default(), 0);
+                let result = in_time(idle_on(session, &context, &folder, &mut memory, &mut failures, &cancel)).await;
+                assert!(result.err().unwrap().to_string().contains("IDLE"));
+            } else {
+                Polling::new(&server, &archive).pass().await.unwrap();
+            }
+
+            assert_eq!(archive.stored_log(), [3]);
+            assert!(!archive.needs_check(1));
+        }
+    }
+
     /// Starting at 0 or at an old position would download mail again.
     #[tokio::test]
     async fn a_position_that_cannot_be_read_fails_the_pass() {
@@ -777,7 +801,8 @@ mod tests {
 
         let error = pass(&server, &archive).await.unwrap_err();
 
-        assert_eq!(error.to_string(), "Not found");
+        assert_eq!(error.to_string(), "Not found: folder \"Archive\" is no longer in the database");
+        assert_eq!(error.kind(), ErrorKind::NotFound);
         assert!(!server.take_commands().iter().any(|command| command == "SELECT \"Archive\""));
         assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (false, true, true));
     }

@@ -33,6 +33,9 @@ pub trait FolderService: Send + Sync {
     /// only a complete pass counts as synced.
     async fn record_sync_progress(&self, folder_id: FolderId, uidvalidity: u32, last_uid: u32, last_synced_at: Option<DateTime<Utc>>) -> Result<(), Error>;
 
+    /// Set [`Folder::needs_check`].
+    async fn set_needs_check(&self, folder_id: FolderId, needs_check: bool) -> Result<(), Error>;
+
     async fn delete_folder(&self, folder_id: FolderId) -> Result<(), Error>;
 
     /// Per-account `max(folders.last_synced_at)` for the given accounts,
@@ -98,6 +101,12 @@ impl FolderService for FolderServiceImpl {
     async fn record_sync_progress(&self, folder_id: FolderId, uidvalidity: u32, last_uid: u32, last_synced_at: Option<DateTime<Utc>>) -> Result<(), Error> {
         with_transaction!(self, folder_repository, |tx| folder_repository
             .update_sync_state(tx, folder_id, uidvalidity, last_uid, last_synced_at)
+            .await)
+    }
+
+    async fn set_needs_check(&self, folder_id: FolderId, needs_check: bool) -> Result<(), Error> {
+        with_transaction!(self, folder_repository, |tx| folder_repository
+            .update_needs_check(tx, folder_id, needs_check)
             .await)
     }
 
@@ -252,6 +261,18 @@ mod tests {
 
         let svc = setup_with_folder_repo(repo);
         svc.set_enabled(7, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_needs_check_delegates_to_repo() {
+        let mut repo = MockFolderRepository::new();
+        repo.expect_update_needs_check()
+            .withf(|_tx, folder_id, needs_check| *folder_id == 7 && !*needs_check)
+            .times(1)
+            .returning(|_, _, _| Box::pin(async { Ok(()) }));
+
+        let svc = setup_with_folder_repo(repo);
+        svc.set_needs_check(7, false).await.unwrap();
     }
 
     #[tokio::test]

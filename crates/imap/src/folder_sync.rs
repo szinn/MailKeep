@@ -2,6 +2,7 @@
 //! may move.
 
 mod batch;
+mod skipped;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -15,7 +16,7 @@ use async_imap::{
 };
 use chrono::{DateTime, Utc};
 use mk_core::{
-    Error, RepositoryError,
+    Error,
     account::AccountId,
     folder::{FolderId, FolderService},
     imap::{FolderConfig, SyncState, SyncStatus},
@@ -25,11 +26,11 @@ use mk_core::{
 };
 use tokio::sync::Mutex;
 
-use self::batch::{Batch, FIRST_UNCHECKED, Fetch, Pass, position_after};
+use self::{
+    batch::{FIRST_UNCHECKED, Pass},
+    skipped::fetch_skipped,
+};
 use crate::commands::{self, CommandError, Transport};
-
-/// Most messages fetched, and then saved, together.
-const FETCH_BATCH: usize = 200;
 
 /// What a sync needs besides a connection and a folder.
 pub(crate) struct SyncContext {
@@ -59,6 +60,20 @@ pub(crate) struct SyncMemory {
     /// How often a message didn't arrive as a check that the server sends mail,
     /// by UID. Only decides which are tried first, never what is recorded.
     failed_checks: HashMap<(FolderId, u32, u32), u32>,
+    /// The folders still to be checked for skipped mail.
+    skipped_mail: HashMap<(FolderId, u32), SkippedMail>,
+}
+
+/// What a check for skipped mail has done so far. It starts again after a
+/// restart.
+#[derive(Debug, Default)]
+struct SkippedMail {
+    /// The UIDs of all messages stored since the task started, including new
+    /// ones. Those without a location look skipped, and would otherwise be
+    /// fetched again whenever the check is interrupted.
+    stored: BTreeSet<u32>,
+    /// How many messages the check itself has fetched.
+    fetched: usize,
 }
 
 impl SyncMemory {
@@ -119,18 +134,22 @@ fn connection_after(error: &CommandError) -> ConnectionState {
 
 /// SELECT a folder, check UIDVALIDITY, list the UIDs above the saved position,
 /// then fetch and store them in batches, saving the position after each. Then
-/// try again a few of the messages that couldn't be downloaded before.
+/// try again a few of the messages that couldn't be downloaded before. Last,
+/// look for mail that an earlier version skipped, if that is still to be done
+/// (see [`fetch_skipped`]).
 ///
 /// The position is read from the database here, so that every pass continues
 /// where the last one stopped. If it can't be read, or the folder's row is
 /// gone, the pass fails before anything is asked of the server.
 ///
 /// Returns the state of the connection. It isn't `Ready` if it closed on a
-/// message that was tried again, which doesn't fail the pass.
+/// message that was tried again, which doesn't fail the pass. The check for
+/// skipped mail then waits for the next pass.
 ///
 /// The saved position never passes a message that wasn't stored, recorded as
-/// unreadable or confirmed gone (see [`position_after`]). `last_synced_at` is
-/// updated only when everything listed is accounted for.
+/// unreadable or confirmed gone (see [`batch::position_after`]).
+/// `last_synced_at` is updated only when everything listed is accounted for,
+/// and doesn't depend on the check for skipped mail.
 pub(crate) async fn sync_folder<T: Transport>(
     session: &mut Session<T>,
     context: &SyncContext,
@@ -139,7 +158,7 @@ pub(crate) async fn sync_folder<T: Transport>(
 ) -> Result<ConnectionState, SyncFailure> {
     let account = context.account_label.as_str();
     let saved = context.folders.get_folder(context.account_id, folder.id).await?;
-    let saved = saved.ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
+    let saved = saved.ok_or_else(|| Error::FolderRowNotFound(folder.path.clone()))?;
     let selected = match commands::select(session, &folder.path).await {
         Ok(selected) => selected,
         Err(refusal @ CommandError::Refused(_)) => return Err(refused_select(session, &folder.path, &refusal).await),
@@ -161,6 +180,10 @@ pub(crate) async fn sync_folder<T: Transport>(
     }
     let start = position;
     memory.failed_checks.retain(|(id, validity, _), _| *id != folder.id || *validity == uidvalidity);
+    memory.skipped_mail.retain(|(id, validity), _| *id != folder.id || *validity == uidvalidity);
+    if saved.needs_check {
+        memory.skipped_mail.entry((folder.id, uidvalidity)).or_default();
+    }
     let records = current_records(context, folder.id, uidvalidity).await?;
 
     context.status.lock().await.state = SyncState::Syncing;
@@ -168,6 +191,11 @@ pub(crate) async fn sync_folder<T: Transport>(
     // Nothing above `uidnext - 1` exists yet. Without UIDNEXT, list to the end.
     let first = position.saturating_add(1);
     let last = selected.uidnext.map(|next| next.saturating_sub(1));
+    if let Some(uidnext) = selected.uidnext
+        && uidnext < first
+    {
+        tracing::warn!(account, folder = %folder.path, uidnext, last_uid = position, "the server's UIDNEXT is below mail that was already seen");
+    }
     let listed: Vec<u32> = if last.is_some_and(|last| last < first) {
         vec![]
     } else {
@@ -189,6 +217,7 @@ pub(crate) async fn sync_folder<T: Transport>(
         memory,
         start,
         position,
+        moves_position: true,
         listed: &listed,
         unreadable: records.iter().map(|record| record.uid).collect(),
         downloaded: false,
@@ -197,51 +226,18 @@ pub(crate) async fn sync_folder<T: Transport>(
         good_check: None,
         max_unchecked: FIRST_UNCHECKED,
     };
-    let mut stored = 0;
-    let mut rest = listed.as_slice();
-    while let Some(next) = rest.first() {
-        // Everything in a batch is fetched the same way. A range can't include
-        // a message that is to be skipped or asked for alone.
-        let how = pass.how_to_fetch(*next);
-        let size = rest.iter().take(FETCH_BATCH).take_while(|uid| pass.how_to_fetch(**uid) == how).count();
-        let (uids, later) = rest.split_at(size);
-        rest = later;
-
-        let mut batch = Batch::new(&mut pass, uids);
-        let result = batch.fetch(session, how).await;
-        stored += batch.stored.len();
-        let reached = position_after(batch.pass.position, uids, &batch.accounted);
-
-        // Save what is safe even if the batch failed.
-        let saved = if reached > pass.position {
-            context.folders.record_sync_progress(folder.id, uidvalidity, reached, None).await
-        } else {
-            Ok(())
-        };
-        if let Err(failure) = result {
-            if let Err(e) = saved {
-                tracing::warn!(account, folder = %folder.path, error = %e, "could not save the sync position");
-            }
-            if failure.connection == ConnectionState::Closed && how == Fetch::Together {
-                pass.memory.one_at_a_time.insert((folder.id, uidvalidity), uids[0]..=uids[size - 1]);
-            }
-            return Err(failure);
-        }
-        saved?;
-        pass.position = reached;
-    }
-
+    let mut stored = pass.fetch_listed(session).await?;
     let (arrived, connection) = pass.try_again(session, records).await?;
     stored += arrived;
     let position = pass.position;
 
     // The pass is complete, even if it found nothing new: `last_synced_at` says
     // when the folder was last known to be current, not when mail last arrived.
-    let saved = context
+    let recorded = context
         .folders
         .record_sync_progress(folder.id, uidvalidity, position, Some((context.clock)()))
         .await;
-    saved.map_err(|error| SyncFailure { error, connection })?;
+    recorded.map_err(|error| SyncFailure { error, connection })?;
     if stored == 0 {
         tracing::debug!(account, folder = %folder.path, last_uid = position, "folder sync: no new messages");
     } else {
@@ -253,6 +249,10 @@ pub(crate) async fn sync_folder<T: Transport>(
             last_uid_to = position,
             "folder sync: new messages"
         );
+    }
+
+    if saved.needs_check && connection == ConnectionState::Ready {
+        fetch_skipped(session, pass).await?;
     }
     Ok(connection)
 }
@@ -347,7 +347,7 @@ async fn handle_uidvalidity_change(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_server::{Command, Folders, Reply, Saved, TestArchive, TestServer, TestSession, folder, in_time, message};
+    use crate::test_server::{Command, Folders, Logs, Reply, Saved, TestArchive, TestServer, TestSession, folder, in_time, message};
 
     pub(super) const REFUSED: &str = "NO [UNAVAILABLE] refused";
     pub(super) const REFUSED_ERROR: &str = "Infrastructure error: the server refused to send mail from \"Archive\": [UNAVAILABLE] refused";
@@ -359,7 +359,7 @@ mod tests {
     pub(super) async fn sync_with(session: &mut TestSession, archive: &TestArchive, position: u32, memory: &mut SyncMemory) -> Result<(u32, u32), SyncFailure> {
         sync_at(session, archive, position, memory)
             .await
-            .map(|_| (archive.position(1), archive.row(1).0))
+            .map(|_| (archive.position(1), archive.row(1).unwrap().0))
     }
 
     pub(super) async fn sync_at(
@@ -1116,6 +1116,24 @@ mod tests {
         };
         assert_eq!(archive.saved(), [reset]);
         assert!(server.take_commands().iter().any(|command| command.starts_with("UID FETCH 1:200 ")));
+    }
+
+    /// The server lost some mail, or gave out its UIDs again. The next message
+    /// may then get a UID below the position, so there must be a trace of it.
+    #[tokio::test]
+    async fn a_uidnext_below_the_position_is_logged() {
+        for (position, warnings) in [(400, 0), (401, 1)] {
+            let (server, archive) = (archive_server(), TestArchive::default());
+            let (logs, _guard) = Logs::capture();
+            let mut session = server.connect().await.unwrap();
+
+            let result = sync_with(&mut session, &archive, position, &mut SyncMemory::default()).await;
+
+            assert_eq!(result.unwrap(), (position, 1), "nothing else changes");
+            assert_eq!(server.take_commands(), ["SELECT \"Archive\""]);
+            assert_eq!(logs.with("WARN").len(), warnings);
+            assert_eq!(logs.with("UIDNEXT").len(), warnings);
+        }
     }
 
     // --- SELECT ---

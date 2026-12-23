@@ -110,6 +110,23 @@ impl MessageLocationRepository for MessageLocationRepositoryAdapter {
         }
     }
 
+    async fn list_uids(&self, transaction: &dyn Transaction, folder_id: FolderId, uidvalidity: u32) -> Result<Vec<u32>, Error> {
+        if folder_id == 0 {
+            return Err(Error::InvalidId(folder_id));
+        }
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+        let uids: Vec<i64> = prelude::MessageLocations::find()
+            .select_only()
+            .column(message_locations::Column::Uid)
+            .filter(message_locations::Column::FolderId.eq(folder_id as i64))
+            .filter(message_locations::Column::Uidvalidity.eq(i64::from(uidvalidity)))
+            .into_tuple()
+            .all(transaction)
+            .await
+            .map_err(handle_dberr)?;
+        Ok(uids.into_iter().map(|uid| uid as u32).collect())
+    }
+
     async fn delete_by_folder_id(&self, transaction: &dyn Transaction, folder_id: FolderId) -> Result<u64, Error> {
         if folder_id == 0 {
             return Err(Error::InvalidId(folder_id));
@@ -310,6 +327,34 @@ mod tests {
         assert!(second.version > first_version, "upsert must bump version");
         assert_eq!(second.uid, 99);
         assert_eq!(second.flags, new_flags);
+    }
+
+    #[tokio::test]
+    async fn list_uids_leaves_out_other_folders_and_uidvalidities() {
+        let svc = setup().await;
+        let user_id = make_user(&svc, "alice", "alice@example.com").await;
+        let account_id = make_account(&svc, user_id, "example.com").await;
+        let folder_a = make_folder(&svc, account_id, "INBOX").await;
+        let folder_b = make_folder(&svc, account_id, "Other").await;
+        let mut messages = vec![];
+        for n in 1..=4 {
+            messages.push(make_message(&svc, account_id, &format!("<m{n}@x.com>")).await);
+        }
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.message_location_repository();
+        let row = |message: usize, folder_id, uid| loc_row(messages[message], folder_id, uid, MessageFlags::default());
+        let outdated = NewMessageLocationRow {
+            uidvalidity: 99,
+            ..row(2, folder_a, 8)
+        };
+        for new in [row(0, folder_a, 5), row(1, folder_a, 4_000_000_000), outdated, row(3, folder_b, 9)] {
+            repo.upsert(&*tx, new).await.unwrap();
+        }
+
+        let mut uids = repo.list_uids(&*tx, folder_a, 100).await.unwrap();
+
+        uids.sort_unstable();
+        assert_eq!(uids, [5, 4_000_000_000]);
     }
 
     #[tokio::test]

@@ -26,6 +26,12 @@ use mk_core::{
     unreadable::{UnreadableMessage, UnreadableMessageService, retry_delay},
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tracing::{
+    Event, Metadata, Subscriber,
+    field::{Field, Visit},
+    span::{Attributes, Id, Record},
+    subscriber::DefaultGuard,
+};
 
 use crate::{folder_sync::SyncContext, sync::initial_status};
 
@@ -120,6 +126,26 @@ pub(crate) fn message(uid: u32) -> String {
         "* {uid} FETCH (UID {uid} FLAGS (\\Seen) INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" BODY[] {{{}}}\r\n{body})\r\n",
         body.len()
     )
+}
+
+/// A script that closes each connection when asked for more than `limit`
+/// messages in total, after sending that many.
+pub(crate) fn hang_up_after(limit: usize) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send {
+    let (mut connection, mut left) = (0, 0);
+    move |folders, command| {
+        if command.connection != connection {
+            (connection, left) = (command.connection, limit);
+        }
+        if !command.is_fetch() {
+            return None;
+        }
+        let asked: Vec<u32> = folders[&command.folder].range(command.uids.clone()).copied().collect();
+        if asked.len() <= left {
+            left -= asked.len();
+            return None;
+        }
+        Some(Reply::close(asked.into_iter().take(left).map(message).collect::<String>()))
+    }
 }
 
 struct State {
@@ -279,8 +305,16 @@ struct Records {
     stored: Vec<(FolderId, u32)>,
     saved: Vec<Saved>,
     /// The UIDVALIDITY and position in each folder's row. A folder that isn't
-    /// here starts at 0, under the server's UIDVALIDITY.
+    /// here is new: it has no UIDVALIDITY yet, and starts at 0.
     positions: HashMap<FolderId, (u32, u32)>,
+    /// Folders to be checked for skipped mail.
+    needs_check: BTreeSet<FolderId>,
+    /// Makes changing `needs_check` fail.
+    fails_to_finish_check: bool,
+    /// The folder, UIDVALIDITY and UID of each message location.
+    locations: BTreeSet<(FolderId, u32, u32)>,
+    /// Keeps stored messages from getting a location.
+    parses_nothing: bool,
     /// Folders without a row.
     removed: BTreeSet<FolderId>,
     fails_to_read_folders: bool,
@@ -324,9 +358,35 @@ impl TestArchive {
         self.0.lock().unwrap().positions.insert(folder, (uidvalidity, uid));
     }
 
-    /// The UIDVALIDITY and position in a folder's row.
-    pub(crate) fn row(&self, folder: FolderId) -> (u32, u32) {
-        self.0.lock().unwrap().positions.get(&folder).copied().unwrap_or((1, 0))
+    /// The UIDVALIDITY and position in a folder's row, once they are saved.
+    pub(crate) fn row(&self, folder: FolderId) -> Option<(u32, u32)> {
+        self.0.lock().unwrap().positions.get(&folder).copied()
+    }
+
+    /// Marks a folder as one that an earlier version synced.
+    pub(crate) fn set_needs_check(&self, folder: FolderId) {
+        self.0.lock().unwrap().needs_check.insert(folder);
+    }
+
+    pub(crate) fn needs_check(&self, folder: FolderId) -> bool {
+        self.0.lock().unwrap().needs_check.contains(&folder)
+    }
+
+    /// Makes saving that a folder has been checked fail.
+    pub(crate) fn fail_to_finish_check(&self, fails: bool) {
+        self.0.lock().unwrap().fails_to_finish_check = fails;
+    }
+
+    /// Adds locations for messages that an earlier sync stored.
+    pub(crate) fn add_locations(&self, folder: FolderId, uidvalidity: u32, uids: impl IntoIterator<Item = u32>) {
+        let locations = uids.into_iter().map(|uid| (folder, uidvalidity, uid));
+        self.0.lock().unwrap().locations.extend(locations);
+    }
+
+    /// Keeps messages stored from now on without a location, like second
+    /// copies and those that aren't parsed.
+    pub(crate) fn parse_nothing(&self) {
+        self.0.lock().unwrap().parses_nothing = true;
     }
 
     /// Deletes a folder's row.
@@ -409,15 +469,27 @@ impl TestArchive {
         });
         let archive = self.clone();
         folders.expect_get_folder().returning(move |account_id, id| {
-            let (uidvalidity, last_uid) = archive.row(id);
+            let saved = archive.row(id);
             let records = archive.0.lock().unwrap();
             if records.fails_to_read_folders {
                 return Err(Error::Infrastructure("database is locked".into()));
             }
             let mut row = FolderBuilder::default();
             row.id(id).version(1).token(FolderToken::new(id)).account_id(account_id).path(String::new());
-            row.uidvalidity(Some(uidvalidity)).last_uid(last_uid);
+            row.uidvalidity(saved.map(|(uidvalidity, _)| uidvalidity))
+                .last_uid(saved.map_or(0, |(_, uid)| uid));
+            row.needs_check(records.needs_check.contains(&id));
             Ok((!records.removed.contains(&id)).then(|| row.build().unwrap()))
+        });
+        let records = self.0.clone();
+        folders.expect_set_needs_check().returning(move |folder, needs_check| {
+            let mut records = records.lock().unwrap();
+            if records.fails_to_finish_check {
+                return Err(Error::Infrastructure("database is locked".into()));
+            }
+            assert!(!needs_check, "a sync only finishes checks");
+            records.needs_check.remove(&folder);
+            Ok(())
         });
         let clock = self.0.clone();
         SyncContext {
@@ -450,6 +522,9 @@ impl IngestService for TestArchive {
             return Err(Error::Infrastructure("disk full".into()));
         }
         records.stored.push((request.folder_id, request.uid));
+        if !records.parses_nothing {
+            records.locations.insert((request.folder_id, request.uidvalidity, request.uid));
+        }
         Ok(IngestResult {
             content_hash: ContentHash::compute(&request.raw_bytes),
             job_id: 1,
@@ -459,13 +534,23 @@ impl IngestService for TestArchive {
 
 #[async_trait]
 impl MessageService for TestArchive {
-    async fn delete_locations_for_folder(&self, _folder_id: FolderId) -> Result<u64, Error> {
+    async fn delete_locations_for_folder(&self, folder_id: FolderId) -> Result<u64, Error> {
         let mut records = self.0.lock().unwrap();
         if records.fails_to_delete_locations {
             return Err(Error::Infrastructure("database is locked".into()));
         }
         records.changes.push("locations");
+        records.locations.retain(|(folder, ..)| *folder != folder_id);
         Ok(0)
+    }
+
+    async fn list_uids_in_folder(&self, folder_id: FolderId, uidvalidity: u32) -> Result<Vec<u32>, Error> {
+        let records = self.0.lock().unwrap();
+        let located = records
+            .locations
+            .iter()
+            .filter(|(folder, validity, _)| (*folder, *validity) == (folder_id, uidvalidity));
+        Ok(located.map(|(.., uid)| *uid).collect())
     }
 
     async fn record_parsed_message(
@@ -555,4 +640,59 @@ impl UnreadableMessageService for TestArchive {
     async fn count_by_account(&self, _account_ids: &[AccountId]) -> Result<HashMap<AccountId, u64>, Error> {
         unimplemented!()
     }
+}
+
+/// The log lines of this crate, such as `WARN could not reconnect folder=Sent`,
+/// written while the guard from [`Logs::capture`] exists.
+#[derive(Clone, Default)]
+pub(crate) struct Logs(Arc<Mutex<Vec<String>>>);
+
+impl Logs {
+    pub(crate) fn capture() -> (Self, DefaultGuard) {
+        let logs = Self::default();
+        let guard = tracing::subscriber::set_default(logs.clone());
+        (logs, guard)
+    }
+
+    /// The lines that contain `text`, so far.
+    pub(crate) fn with(&self, text: &str) -> Vec<String> {
+        self.0.lock().unwrap().iter().filter(|line| line.contains(text)).cloned().collect()
+    }
+}
+
+struct Line(String);
+
+impl Visit for Line {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            write!(self.0, " {value:?}").unwrap();
+        } else {
+            write!(self.0, " {}={value:?}", field.name()).unwrap();
+        }
+    }
+}
+
+impl Subscriber for Logs {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.target().starts_with("mk_imap")
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        let mut line = Line(event.metadata().level().to_string());
+        event.record(&mut line);
+        self.0.lock().unwrap().push(line.0);
+    }
+
+    // Spans aren't captured.
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
 }

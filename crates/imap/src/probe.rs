@@ -62,6 +62,10 @@ impl FolderService for NopFolderService {
         unimplemented!("{PANIC_MSG}")
     }
 
+    async fn set_needs_check(&self, _folder_id: FolderId, _needs_check: bool) -> Result<(), Error> {
+        unimplemented!("{PANIC_MSG}")
+    }
+
     async fn delete_folder(&self, _folder_id: FolderId) -> Result<(), Error> {
         unimplemented!("{PANIC_MSG}")
     }
@@ -89,6 +93,10 @@ impl MessageService for NopMessageService {
     }
 
     async fn delete_locations_for_folder(&self, _folder_id: FolderId) -> Result<u64, Error> {
+        unimplemented!("{PANIC_MSG}")
+    }
+
+    async fn list_uids_in_folder(&self, _folder_id: FolderId, _uidvalidity: u32) -> Result<Vec<u32>, Error> {
         unimplemented!("{PANIC_MSG}")
     }
 

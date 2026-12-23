@@ -35,6 +35,7 @@ impl From<folders::Model> for Folder {
             last_uid: model.last_uid as u32,
             last_synced_at: model.last_synced_at.map(|d| d.with_timezone(&Utc)),
             last_error: model.last_error,
+            needs_check: model.needs_check,
             created_at: model.created_at.with_timezone(&Utc),
             updated_at: model.updated_at.with_timezone(&Utc),
         }
@@ -83,6 +84,7 @@ impl FolderRepository for FolderRepositoryAdapter {
                 last_uid: Set(0),
                 last_synced_at: Set(None),
                 last_error: Set(None),
+                needs_check: Set(false),
                 created_at: Set(now.into()),
                 updated_at: Set(now.into()),
             };
@@ -232,6 +234,23 @@ impl FolderRepository for FolderRepositoryAdapter {
         if let Some(at) = last_synced_at {
             updater.last_synced_at = Set(Some(at.into()));
         }
+        updater.update(transaction).await.map_err(handle_dberr)?;
+        Ok(())
+    }
+
+    async fn update_needs_check(&self, transaction: &dyn Transaction, folder_id: FolderId, needs_check: bool) -> Result<(), Error> {
+        if folder_id == 0 {
+            return Err(Error::InvalidId(folder_id));
+        }
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+        let existing = prelude::Folders::find_by_id(folder_id as i64)
+            .one(transaction)
+            .await
+            .map_err(handle_dberr)?
+            .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
+
+        let mut updater: folders::ActiveModel = existing.into();
+        updater.needs_check = Set(needs_check);
         updater.update(transaction).await.map_err(handle_dberr)?;
         Ok(())
     }
@@ -514,6 +533,31 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(fetched.idle_enabled);
+    }
+
+    #[tokio::test]
+    async fn update_needs_check_bumps_version() {
+        let svc = setup().await;
+        let user_id = make_user(&svc, "alice", "alice@example.com").await;
+        let account_id = make_account(&svc, user_id, "example.com").await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.folder_repository();
+        let created = repo
+            .create_many(&*tx, account_id, vec![new_row(account_id, "INBOX", Some(SpecialUse::Inbox), true)])
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(!created.needs_check, "nothing was skipped in a new folder");
+
+        for (needs_check, version) in [(true, created.version + 1), (false, created.version + 2)] {
+            repo.update_needs_check(&*tx, created.id, needs_check).await.unwrap();
+
+            let fetched = repo.find_by_id_for_account(&*tx, account_id, created.id).await.unwrap().unwrap();
+            assert_eq!((fetched.needs_check, fetched.version), (needs_check, version));
+        }
+
+        let missing = repo.update_needs_check(&*tx, created.id + 1, false).await;
+        assert!(matches!(missing, Err(Error::RepositoryError(RepositoryError::NotFound))));
     }
 
     #[tokio::test]

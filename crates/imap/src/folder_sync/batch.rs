@@ -9,6 +9,9 @@ use mk_core::{Error, folder::FolderId, imap::FolderConfig, ingest::IngestRequest
 use super::{ConnectionState, SyncContext, SyncFailure, SyncMemory};
 use crate::commands::{self, CommandError, Transport};
 
+/// Most messages fetched, and then saved, together.
+const FETCH_BATCH: usize = 200;
+
 /// Most messages tried as the check that the server still sends mail. More than
 /// one, since an archived message may itself have become unreadable.
 const CHECK_MESSAGES: usize = 3;
@@ -30,11 +33,11 @@ const RETRIES_PER_PASS: usize = 10;
 
 /// How to get a run of messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Fetch {
+enum Fetch {
     /// In one range.
     Together,
     Alone,
-    /// Not now: they are recorded as unreadable.
+    /// Not now: they are recorded as unreadable, or already archived.
     Skip,
 }
 
@@ -46,7 +49,7 @@ pub(super) fn position_after(position: u32, uids: &[u32], accounted: &BTreeSet<u
     uids.iter().take_while(|uid| accounted.contains(uid)).last().copied().unwrap_or(position)
 }
 
-/// One pass over the selected folder.
+/// One pass over the selected folder, for new mail or for skipped mail.
 pub(super) struct Pass<'a> {
     pub(super) context: &'a SyncContext,
     pub(super) folder: &'a FolderConfig,
@@ -56,7 +59,10 @@ pub(super) struct Pass<'a> {
     pub(super) start: u32,
     /// The last saved position.
     pub(super) position: u32,
-    /// The new messages, ascending.
+    /// Whether the position follows the listed messages. Not when looking for
+    /// skipped mail, which is all below it.
+    pub(super) moves_position: bool,
+    /// The messages to go through, ascending.
     pub(super) listed: &'a [u32],
     /// The UIDs recorded as unreadable.
     pub(super) unreadable: BTreeSet<u32>,
@@ -64,7 +70,8 @@ pub(super) struct Pass<'a> {
     /// on this connection.
     pub(super) downloaded: bool,
     /// Messages known to be in the archive: those stored in this pass, and
-    /// older ones once [`Batch::find_archived`] has looked them up.
+    /// older ones once they have been looked up. They aren't fetched, except to
+    /// check that the server sends mail.
     pub(super) archived: BTreeSet<u32>,
     /// Archived messages up to this UID haven't been looked up yet.
     pub(super) not_looked_up: u32,
@@ -75,8 +82,8 @@ pub(super) struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    pub(super) fn how_to_fetch(&self, uid: u32) -> Fetch {
-        if self.unreadable.contains(&uid) {
+    fn how_to_fetch(&self, uid: u32) -> Fetch {
+        if self.unreadable.contains(&uid) || self.archived.contains(&uid) {
             Fetch::Skip
         } else if self.memory.asks_alone(self.folder.id, self.uidvalidity, uid) {
             Fetch::Alone
@@ -105,6 +112,56 @@ impl Pass<'_> {
         self.memory.closed_on.remove(&key);
         self.memory.failed_checks.remove(&key);
         self.downloaded = true;
+    }
+
+    /// Fetches the listed messages in batches, and saves the position after
+    /// each if it moves. Returns how many were stored.
+    pub(super) async fn fetch_listed<T: Transport>(&mut self, session: &mut Session<T>) -> Result<usize, SyncFailure> {
+        let Pass {
+            context,
+            folder,
+            uidvalidity,
+            listed: mut rest,
+            ..
+        } = *self;
+        let mut stored = 0;
+        while let Some(next) = rest.first() {
+            // Everything in a batch is fetched the same way. A range can't
+            // include a message that is to be skipped or asked for alone.
+            let how = self.how_to_fetch(*next);
+            let size = rest.iter().take(FETCH_BATCH).take_while(|uid| self.how_to_fetch(**uid) == how).count();
+            let (uids, later) = rest.split_at(size);
+            rest = later;
+
+            let mut batch = Batch::new(self, uids);
+            let result = batch.fetch(session, how).await;
+            stored += batch.stored.len();
+            let accounted = batch.accounted;
+            let reached = if self.moves_position {
+                position_after(self.position, uids, &accounted)
+            } else {
+                self.position
+            };
+
+            // Save what is safe even if the batch failed.
+            let saved = if reached > self.position {
+                context.folders.record_sync_progress(folder.id, uidvalidity, reached, None).await
+            } else {
+                Ok(())
+            };
+            if let Err(failure) = result {
+                if let Err(e) = saved {
+                    tracing::warn!(account = %context.account_label, folder = %folder.path, error = %e, "could not save the sync position");
+                }
+                if failure.connection == ConnectionState::Closed && how == Fetch::Together {
+                    self.memory.one_at_a_time.insert((folder.id, uidvalidity), uids[0]..=uids[size - 1]);
+                }
+                return Err(failure);
+            }
+            saved?;
+            self.position = reached;
+        }
+        Ok(stored)
     }
 
     /// Asks again for the recorded messages that are due, the longest overdue
@@ -156,21 +213,21 @@ impl Pass<'_> {
 }
 
 /// Messages listed by the server that are fetched and saved together.
-pub(super) struct Batch<'p, 'a> {
-    pub(super) pass: &'p mut Pass<'a>,
+struct Batch<'p, 'a> {
+    pass: &'p mut Pass<'a>,
     /// Ascending.
     uids: &'p [u32],
     /// The UIDs the position may move past: stored, recorded as unreadable, or
     /// confirmed gone from the server.
-    pub(super) accounted: BTreeSet<u32>,
-    pub(super) stored: BTreeSet<u32>,
+    accounted: BTreeSet<u32>,
+    stored: BTreeSet<u32>,
     /// Messages that failed alone since the last one arrived. They may be
     /// unreadable, or the server may have stopped sending mail.
     refused: Vec<(u32, SyncFailure)>,
 }
 
 impl<'p, 'a> Batch<'p, 'a> {
-    pub(super) fn new(pass: &'p mut Pass<'a>, uids: &'p [u32]) -> Self {
+    fn new(pass: &'p mut Pass<'a>, uids: &'p [u32]) -> Self {
         Self {
             pass,
             uids,
@@ -181,7 +238,7 @@ impl<'p, 'a> Batch<'p, 'a> {
     }
 
     /// Accounts for every message in the batch, or fails.
-    pub(super) async fn fetch<T: Transport>(&mut self, session: &mut Session<T>, how: Fetch) -> Result<(), SyncFailure> {
+    async fn fetch<T: Transport>(&mut self, session: &mut Session<T>, how: Fetch) -> Result<(), SyncFailure> {
         match how {
             Fetch::Skip => {
                 self.accounted.extend(self.uids);
@@ -440,6 +497,9 @@ impl<'p, 'a> Batch<'p, 'a> {
             self.refused.retain(|(refused, _)| *refused != uid);
             self.pass.arrived(uid);
             self.pass.archived.insert(uid);
+            if let Some(check) = self.pass.memory.skipped_mail.get_mut(&(folder.id, self.pass.uidvalidity)) {
+                check.stored.insert(uid);
+            }
             context.status.lock().await.messages_ingested_session += 1;
             tracing::debug!(account = %context.account_label, folder = %folder.path, uid, "ingested message");
         }

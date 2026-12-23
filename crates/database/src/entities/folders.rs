@@ -22,6 +22,7 @@ pub struct Model {
     pub last_uid: i64,
     pub last_synced_at: Option<DateTimeWithTimeZone>,
     pub last_error: Option<String>,
+    pub needs_check: bool,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

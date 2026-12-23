@@ -31,6 +31,12 @@ pub trait MessageService: Send + Sync {
 
     async fn delete_locations_for_folder(&self, folder_id: FolderId) -> Result<u64, Error>;
 
+    /// The UIDs of the messages known to be in a folder under `uidvalidity`, in
+    /// no particular order. Not every archived message has one: it is missing
+    /// for a second copy in the same folder, and for a message that couldn't be
+    /// parsed or is still waiting for it.
+    async fn list_uids_in_folder(&self, folder_id: FolderId, uidvalidity: u32) -> Result<Vec<u32>, Error>;
+
     async fn get_message_for_account(&self, account_id: AccountId, message_id: MessageId) -> Result<Option<Message>, Error>;
 
     async fn list_messages_for_account(&self, account_id: AccountId, limit: u32, offset: u32) -> Result<Vec<Message>, Error>;
@@ -150,6 +156,12 @@ impl MessageService for MessageServiceImpl {
     async fn delete_locations_for_folder(&self, folder_id: FolderId) -> Result<u64, Error> {
         with_transaction!(self, message_location_repository, |tx| message_location_repository
             .delete_by_folder_id(tx, folder_id)
+            .await)
+    }
+
+    async fn list_uids_in_folder(&self, folder_id: FolderId, uidvalidity: u32) -> Result<Vec<u32>, Error> {
+        with_read_only_transaction!(self, message_location_repository, |tx| message_location_repository
+            .list_uids(tx, folder_id, uidvalidity)
             .await)
     }
 
@@ -598,6 +610,19 @@ mod tests {
         let svc = setup_message_service(MockMessageRepository::new(), location_repo, MockMessageAttachmentRepository::new());
         let count = svc.delete_locations_for_folder(42).await.unwrap();
         assert_eq!(count, 7);
+    }
+
+    #[tokio::test]
+    async fn list_uids_in_folder_delegates() {
+        let mut location_repo = MockMessageLocationRepository::new();
+        location_repo
+            .expect_list_uids()
+            .withf(|_, folder_id, uidvalidity| *folder_id == 42 && *uidvalidity == 7)
+            .times(1)
+            .returning(|_, _, _| Box::pin(async { Ok(vec![3, 1]) }));
+
+        let svc = setup_message_service(MockMessageRepository::new(), location_repo, MockMessageAttachmentRepository::new());
+        assert_eq!(svc.list_uids_in_folder(42, 7).await.unwrap(), [3, 1]);
     }
 
     #[tokio::test]
