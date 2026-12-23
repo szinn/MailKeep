@@ -538,6 +538,34 @@ mod tests {
         .await;
     }
 
+    /// Somebody between the client and the server could add it, since nothing
+    /// is encrypted yet. The client must not take it for an answer of the
+    /// server.
+    #[tokio::test]
+    async fn plaintext_after_the_answer_to_starttls_never_reaches_the_encrypted_session() {
+        in_time(async {
+            let server = TestServer::new([]);
+            server.inject_after_starttls("* BYE injected\r\n");
+            let config = server.listen(TlsMode::StartTls).await;
+            let attempt = Attempt::new(&config, Limits::default());
+
+            // It has arrived by then, so it could be read.
+            let mut plain = Client::new(attempt.open_tcp().await.unwrap());
+            attempt.read_greeting(&mut plain).await.unwrap();
+            attempt.ask_for_tls(&mut plain).await.unwrap();
+            let next = read_answer(&mut plain, |_| ()).await;
+            assert_eq!(next.unwrap_err(), "the server closed the connection: injected");
+
+            let tcp = attempt.open_tcp().await.unwrap();
+            let mut encrypted = attempt.start_tls(tcp, any_server_config()).await.unwrap();
+            encrypted.get_mut().write_all(b"T2 NOOP\r\n").await.unwrap();
+            encrypted.get_mut().flush().await.unwrap();
+            let is_t2 = read_answer(&mut encrypted, |answer| matches!(answer, Response::Done { tag, .. } if tag.0 == "T2")).await;
+            assert_eq!(is_t2, Ok(true));
+        })
+        .await;
+    }
+
     // --- Signing in ---
 
     async fn sign_in(server: &TestServer) -> Result<(), Error> {

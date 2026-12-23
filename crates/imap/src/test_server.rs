@@ -254,6 +254,7 @@ struct State {
     script: Script,
     login: LoginScript,
     sends_uidnext: bool,
+    after_starttls: &'static str,
     commands: Vec<String>,
     connections: usize,
     max_connections: usize,
@@ -269,6 +270,7 @@ impl TestServer {
             script: Box::new(|_, _| None),
             login: Box::new(|| Reply::tagged("", "OK")),
             sends_uidnext: true,
+            after_starttls: "",
             commands: vec![],
             connections: 0,
             max_connections: usize::MAX,
@@ -285,6 +287,12 @@ impl TestServer {
 
     pub(crate) fn omit_uidnext(&self) {
         self.0.lock().unwrap().sends_uidnext = false;
+    }
+
+    /// Sends `plaintext` along with the `OK` to `STARTTLS`, as an attacker
+    /// between the client and the server could.
+    pub(crate) fn inject_after_starttls(&self, plaintext: &'static str) {
+        self.0.lock().unwrap().after_starttls = plaintext;
     }
 
     /// Refuses connections after the first `max`.
@@ -351,7 +359,9 @@ impl TestServer {
             let mut line = String::new();
             plain.read_line(&mut line).await.unwrap();
             let tag = line.strip_suffix(" STARTTLS\r\n").unwrap();
-            plain.write_all(format!("{tag} OK begin\r\n").as_bytes()).await.unwrap();
+            let injected = self.0.lock().unwrap().after_starttls;
+            // In one piece, so that the client reads it all at once.
+            plain.write_all(format!("{tag} OK begin\r\n{injected}").as_bytes()).await.unwrap();
             stream = plain.into_inner();
         }
         // The client may give up at any time.
@@ -575,6 +585,7 @@ struct Records {
     fails_to_read_folders: bool,
     fails_to_delete_locations: bool,
     fails_to_store: Option<u32>,
+    panics_on: Option<u32>,
     unreadable: Vec<UnreadableMessage>,
     /// Makes changes to the unreadable messages fail.
     fails_to_record: bool,
@@ -593,6 +604,9 @@ impl Records {
     }
 }
 
+/// Stands for mail or a password that ended up in the message of a panic.
+pub(crate) const PANIC_TEXT: &str = "hunter2";
+
 /// Stands in for storage and the database.
 #[derive(Clone, Default)]
 pub(crate) struct TestArchive(Arc<Mutex<Records>>);
@@ -601,6 +615,11 @@ impl TestArchive {
     /// Makes storing message `uid` fail.
     pub(crate) fn fail_to_store(&self, uid: Option<u32>) {
         self.0.lock().unwrap().fails_to_store = uid;
+    }
+
+    /// Makes storing message `uid` panic, with [`PANIC_TEXT`] in the message.
+    pub(crate) fn panic_on(&self, uid: Option<u32>) {
+        self.0.lock().unwrap().panics_on = uid;
     }
 
     /// Cancels `cancel` while message `uid` is being saved. The save then takes
@@ -801,11 +820,16 @@ pub(crate) fn folder(id: FolderId, path: &str) -> FolderConfig {
 #[async_trait]
 impl IngestService for TestArchive {
     async fn ingest_raw(&self, request: IngestRequest) -> Result<IngestResult, Error> {
-        let (cancel, saves_for) = {
+        let (cancel, saves_for, panics) = {
             let mut records = self.0.lock().unwrap();
             records.begun.push(request.uid);
-            (records.cancels_during.take_if(|(uid, _)| *uid == request.uid), records.saves_for)
+            (
+                records.cancels_during.take_if(|(uid, _)| *uid == request.uid),
+                records.saves_for,
+                records.panics_on == Some(request.uid),
+            )
         };
+        assert!(!panics, "can't store message {}: {PANIC_TEXT}", request.uid);
         if !saves_for.is_zero() {
             tokio::time::sleep(saves_for).await;
         }

@@ -541,9 +541,10 @@ impl<'p, 'a> Batch<'p, 'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::RangeInclusive;
+    use std::{ops::RangeInclusive, panic::AssertUnwindSafe};
 
     use chrono::{DateTime, Utc};
+    use futures::FutureExt;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -584,6 +585,50 @@ mod tests {
             sync(&server, &archive, &mut memory).await.unwrap();
             assert_complete(&archive);
         }
+    }
+
+    // --- Crashing ---
+
+    /// The pass is cut off while a message is being stored. That is neither the
+    /// server's doing nor the message's, so what is known about either stays as
+    /// it was, in memory and in the database.
+    #[tokio::test]
+    async fn a_crash_leaves_what_is_known_about_messages_as_it_was() {
+        let crash = async |server: &TestServer, archive: &TestArchive, memory: &mut SyncMemory| {
+            AssertUnwindSafe(sync(server, archive, memory)).catch_unwind().await.unwrap_err();
+        };
+        let now = Utc::now();
+
+        // The connection closed on message 100 before, and the server is
+        // checked before asking for it again.
+        let (server, archive, mut memory) = (archive_server(), TestArchive::default(), SyncMemory::default());
+        server.script(close_at(100));
+        for _ in 0..2 {
+            sync(&server, &archive, &mut memory).await.unwrap_err();
+        }
+        server.script(|_, _| None);
+        archive.panic_on(Some(100));
+        for _ in 0..3 {
+            crash(&server, &archive, &mut memory).await;
+            assert_eq!(memory.closed_on, [((1, 1, 100), 1)].into());
+            assert!(memory.failed_checks.is_empty());
+            assert_eq!(archive.unreadable(), []);
+            assert_eq!(archive.position(1), 99);
+        }
+        archive.panic_on(None);
+        sync(&server, &archive, &mut memory).await.unwrap();
+        assert_complete(&archive);
+
+        // A message recorded as unreadable is due.
+        let (archive, mut memory) = (TestArchive::default(), SyncMemory::default());
+        archive.set_position(1, 1, 400);
+        archive.add_unreadable(1, 1, 100, now - hours(2)).await;
+        let before = archive.unreadable();
+        archive.panic_on(Some(100));
+        let mut session = server.connect().await.unwrap();
+        let pass = AssertUnwindSafe(sync_at(&mut session, &archive, 400, &mut memory)).catch_unwind();
+        pass.await.unwrap_err();
+        assert_eq!(archive.unreadable(), before);
     }
 
     /// Message 1 was left out twice, which means nothing until the check that

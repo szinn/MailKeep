@@ -15,10 +15,15 @@
 //! from a message being saved. The connection is just dropped, except that a
 //! parked IDLE sends `DONE` and logs out. It is no failure: it ends the task
 //! without a warning, a retry or a change of status.
+//!
+//! A panic in a pass is one more failure of that pass ([`unless_crashed`]).
+//! Nothing would restart a task that it ended, or say that the account's mail
+//! no longer arrives.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{io, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use async_imap::Session;
+use futures::FutureExt;
 use mk_core::{
     Error,
     imap::{FolderConfig, ImapCredentials, ImapServerConfig},
@@ -87,6 +92,29 @@ impl From<Error> for PassFailure {
     }
 }
 
+/// Does the work of a pass, and turns a panic in it into a failure. If the sync
+/// was cancelled by then, that wins.
+///
+/// The work must open its own connection, which is then gone. What it borrows
+/// outlives the panic: every change to [`SyncMemory`] and [`Retries`] is a
+/// single step made after a command or a save has ended, so a panic during one
+/// only leaves out what comes after it. That is as if the message in question
+/// had not been tried, or not been stored, and it is asked for again.
+async fn unless_crashed(context: &SyncContext, work: impl Future<Output = Result<(), PassFailure>>) -> Result<(), PassFailure> {
+    let panic = match AssertUnwindSafe(work).catch_unwind().await {
+        Ok(result) => return result,
+        Err(panic) => panic,
+    };
+    // A message that was put together while running is a `String`, and may
+    // contain mail or a password. This one was fixed when the code was built.
+    let message = panic.downcast_ref::<&'static str>().copied().unwrap_or("(left out, since it may be private)");
+    tracing::error!(account = %context.account_label, panic = message, "the sync crashed");
+    if context.cancel.is_cancelled() {
+        return Err(Error::Cancelled.into());
+    }
+    Err(Error::Infrastructure("the sync crashed and will be tried again".into()).into())
+}
+
 /// Connects, unless or until the sync is cancelled.
 async fn connect_unless_cancelled<T, C, F>(connect: &C, context: &SyncContext) -> Result<Session<T>, Error>
 where
@@ -150,7 +178,7 @@ where
     F: Future<Output = Result<Session<T>, Error>> + Send,
 {
     context.status.connecting().await;
-    match sync_all(connect, context, folders, memory).await {
+    match unless_crashed(context, sync_all(connect, context, folders, memory)).await {
         Ok(()) => {
             retries.completed();
             context.status.completed().await;
@@ -219,11 +247,12 @@ where
     F: Future<Output = Result<Session<SilenceLimit<T>>, Error>> + Send,
 {
     context.status.connecting().await;
-    let outcome = match connect_unless_cancelled(&connect, context).await {
-        Ok(session) => idle_on(session, context, folder, memory, retries).await,
-        Err(e) => Err(e.into()),
+    let connection = async {
+        let session = connect_unless_cancelled(&connect, context).await?;
+        idle_on(session, context, folder, memory, retries).await
     };
-    match outcome {
+    // Boxed because it is large.
+    match unless_crashed(context, Box::pin(connection)).await {
         Ok(()) => Some(backoff_delay(0)),
         Err(PassFailure { error: Error::Cancelled, .. }) => None,
         Err(PassFailure { error, progressed }) => {
@@ -415,8 +444,8 @@ mod tests {
     use crate::{
         status::account_status,
         test_server::{
-            Command, Folders, Logs, Reply, TestArchive, TestServer, TestSession, any_server_config, cancel_when_idle, folder, hang_up_after, in_paused_time,
-            in_time, message, stall_on,
+            Command, Folders, Logs, PANIC_TEXT, Reply, TestArchive, TestServer, TestSession, any_server_config, cancel_when_idle, folder, hang_up_after,
+            in_paused_time, in_time, message, stall_on,
         },
     };
 
@@ -1162,6 +1191,76 @@ mod tests {
 
         assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (false, true, true));
         assert_eq!(server.connections(), 2);
+    }
+
+    // --- Crashing ---
+
+    const CRASHED: &str = "Infrastructure error: the sync crashed and will be tried again";
+
+    /// async-imap can't cope with a `BAD` without a text here.
+    #[tokio::test]
+    async fn a_crash_on_the_answer_to_idle_does_not_stop_the_mail() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+        server.script(|folders, command| {
+            deliver(folders, command, "Archive");
+            (command.text == "IDLE").then(|| Reply::tagged("", "BAD"))
+        });
+        let mut task = Task::new(true, &server, &archive, &["Archive"]);
+        let (logs, _guard) = Logs::capture();
+
+        for n in 1..=3 {
+            // Each sync before it was complete.
+            assert_eq!(task.pass().await, (5, SyncState::Idle));
+
+            let status = account_status(std::slice::from_ref(&task.context.status)).await;
+            assert_eq!(status.last_error.as_deref(), Some(CRASHED));
+            assert_eq!(archive.stored_log(), uids(1..=5 + u32::try_from(n).unwrap()));
+            assert_eq!(server.connections(), n, "the connection isn't used again");
+            assert_eq!(logs.with("ERROR").len(), n);
+        }
+        // The text is always the same, so it can't contain anything secret.
+        assert!(logs.with("ERROR")[0].contains("called `Option::unwrap()` on a `None` value"));
+    }
+
+    #[tokio::test]
+    async fn a_task_that_crashes_reports_an_error_and_recovers() {
+        for idle in [false, true] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+            server.script(|_, command| (command.text == "IDLE").then(|| Reply::close("")));
+            archive.panic_on(Some(3));
+            let mut task = Task::new(idle, &server, &archive, &["Archive"]);
+            let (logs, _guard) = Logs::capture();
+
+            task.assert_stuck().await;
+
+            let status = account_status(std::slice::from_ref(&task.context.status)).await;
+            assert_eq!(status.last_error.as_deref(), Some(CRASHED));
+            assert_eq!((archive.position(1), server.connections()), (0, 9));
+            assert_eq!(archive.unreadable(), []);
+            assert_eq!(logs.with("ERROR").len(), 9);
+            assert_eq!(logs.with(PANIC_TEXT), [] as [String; 0]);
+
+            archive.panic_on(None);
+            let (_, state) = task.pass().await;
+
+            assert_eq!(state, SyncState::Idle);
+            assert_eq!((archive.stored(1), archive.position(1)), (uids(1..=5), 5));
+        }
+    }
+
+    /// Otherwise it would count as a failure.
+    #[tokio::test]
+    async fn cancelling_wins_over_a_crash_at_the_same_moment() {
+        for idle in [false, true] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            let context = archive.context();
+
+            let connect = || async {
+                context.cancel.cancel();
+                panic!("simulated")
+            };
+            cancelled_pass(idle, &server, &context, connect).await;
+        }
     }
 
     // --- Mail that arrives during the check for skipped mail ---

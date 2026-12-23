@@ -4723,6 +4723,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "futures",
  "mk-core",
  "rustls",
  "secrecy",
