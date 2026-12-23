@@ -61,7 +61,7 @@ pub(crate) async fn clear_sso_and_end_sessions(
     user: &User,
 ) -> Result<(), Error> {
     let first_ids = core_services.user_service.clear_oidc_identity(user.id).await?;
-    tracing::info!(actor = %actor, target = %user.username, "Cleared SSO link");
+    tracing::info!(actor = %actor, target = %user.username, user_id = user.id, "Cleared SSO link");
     end_remaining_sessions(core_services, session_store, user.id, &first_ids).await
 }
 
@@ -77,7 +77,7 @@ pub(crate) async fn delete_user_and_end_sessions(
     user: &User,
 ) -> Result<(), Error> {
     let first_ids = core_services.user_service.delete_user(user.id).await?;
-    tracing::info!(actor = %actor, target = %user.username, "Deleted user");
+    tracing::info!(actor = %actor, target = %user.username, user_id = user.id, "Deleted user");
     // A failure has already been logged.
     let _ = end_remaining_sessions(core_services, session_store, user.id, &first_ids).await;
     Ok(())

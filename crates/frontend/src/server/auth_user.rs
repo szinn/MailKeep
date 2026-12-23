@@ -31,7 +31,10 @@ impl Authentication<Self, UserId, BackendSessionPool> for AuthUser {
         let Some(pool) = pool else {
             return Ok(Self::default());
         };
-        let user = pool.core_services.user_service.find_by_id(userid).await?;
+        // The library discards this error and carries on without a user.
+        let user = pool.core_services.user_service.find_by_id(userid).await.inspect_err(|e| {
+            tracing::warn!(error = %e, user_id = userid, "User lookup failed, so the request is treated as signed out");
+        })?;
         match user {
             Some(user) => Ok(Self {
                 id: userid,

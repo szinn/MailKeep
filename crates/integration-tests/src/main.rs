@@ -16,6 +16,9 @@ mod ingest;
 #[cfg(feature = "sqlite")]
 mod search;
 
+#[cfg(feature = "sqlite")]
+mod user_delete;
+
 #[cfg(feature = "greenmail")]
 mod greenmail;
 
