@@ -1,6 +1,6 @@
 use std::{fmt::Debug, sync::Arc};
 
-use axum_session::{DatabaseError, DatabasePool, SessionStore};
+use axum_session::{DatabaseError, DatabasePool, SessionConfig, SessionStore};
 use axum_session_auth::{AuthConfig, HasPermission};
 use chrono::DateTime;
 use mk_core::{
@@ -9,8 +9,12 @@ use mk_core::{
     types::Capability,
     user::{User, UserId},
 };
+use time::Duration;
 
 use crate::server::AuthUser;
+
+/// How long a session lasts without being used.
+const SESSION_LIFETIME: Duration = Duration::days(7);
 
 /// Session data key holding the signed-in user's id. `auth_config` sets it,
 /// and `session_user_id` reads it back.
@@ -31,6 +35,25 @@ impl Debug for BackendSessionPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BackendSessionPool").finish()
     }
+}
+
+/// Returns whether browsers may send the session cookie only over HTTPS, which
+/// is the case when `base_url` is an HTTPS address.
+pub(crate) fn is_cookie_https_only(base_url: &str) -> bool {
+    base_url
+        .trim()
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+}
+
+/// Configuration for the session layer of a server whose public address is
+/// `base_url`.
+pub(crate) fn session_config(base_url: &str) -> SessionConfig {
+    // Don't add `with_prefix_with_host`: axum_session 0.23.1 then writes the
+    // cookie under one name and reads it under another, so no sign-in sticks.
+    SessionConfig::default()
+        .with_lifetime(SESSION_LIFETIME)
+        .with_secure(is_cookie_https_only(base_url))
 }
 
 /// Configuration for the authentication layer.
@@ -271,9 +294,10 @@ mod tests {
         body::Body,
         extract::{Extension, Path},
         http::{HeaderMap, Method, Request, StatusCode, header},
+        response::Response,
         routing::get,
     };
-    use axum_session::{SessionConfig, SessionLayer};
+    use axum_session::SessionLayer;
     use axum_session_auth::{AuthSessionLayer, Authentication};
     use dioxus::server::{DioxusRouterExt, FullstackState};
     use futures::future::BoxFuture;
@@ -290,6 +314,7 @@ mod tests {
     use tower::{ServiceBuilder, ServiceExt};
 
     use super::*;
+    use crate::FrontendConfig;
 
     // ─── session_user_id ─────────────────────────────────────────────────────
 
@@ -560,9 +585,14 @@ mod tests {
     }
 
     impl TestApp {
-        /// Starts a server over `db`, with nothing in the session layer's
-        /// memory yet.
+        /// Starts a server over `db` with the default `base_url`, and with
+        /// nothing in the session layer's memory yet.
         async fn start(db: &Arc<FakeDb>) -> Self {
+            Self::start_at(db, &FrontendConfig::default().base_url).await
+        }
+
+        /// Like `start`, with a chosen `base_url`.
+        async fn start_at(db: &Arc<FakeDb>, base_url: &str) -> Self {
             let repository_service = default_repository_service_builder()
                 .session_repository(Arc::new(session_repository(db)))
                 .user_repository(Arc::new(user_repository(db)))
@@ -574,7 +604,7 @@ mod tests {
                 .build()
                 .unwrap();
             let pool = BackendSessionPool::new(create_services(external).unwrap());
-            let store = SessionStore::new(Some(pool.clone()), SessionConfig::default()).await.unwrap();
+            let store = SessionStore::new(Some(pool.clone()), session_config(base_url)).await.unwrap();
             let hold = Arc::new(Hold::default());
 
             let router = Router::new()
@@ -617,17 +647,20 @@ mod tests {
         /// Calls a server function, from a new browser if there is no cookie,
         /// and returns its status, body and session cookie.
         async fn call_from(&self, path: &str, cookie: Option<&str>, args: serde_json::Value) -> (StatusCode, String, String) {
-            let mut request = Request::builder()
-                .method(Method::POST)
-                .uri(path)
-                .header(header::CONTENT_TYPE, "application/json");
-            if let Some(cookie) = cookie {
-                request = request.header(header::COOKIE, cookie);
-            }
-            let response = self.router.clone().oneshot(request.body(Body::from(args.to_string())).unwrap()).await.unwrap();
+            let response = self.request(Method::POST, path, cookie, args).await;
             let status = response.status();
             let cookie = session_cookie(response.headers());
             (status, body_text(response.into_body()).await, cookie)
+        }
+
+        /// Sends a request with a JSON body, from a new browser if there is no
+        /// cookie.
+        async fn request(&self, method: Method, path: &str, cookie: Option<&str>, args: serde_json::Value) -> Response {
+            let mut request = Request::builder().method(method).uri(path).header(header::CONTENT_TYPE, "application/json");
+            if let Some(cookie) = cookie {
+                request = request.header(header::COOKIE, cookie);
+            }
+            self.router.clone().oneshot(request.body(Body::from(args.to_string())).unwrap()).await.unwrap()
         }
 
         /// Calls `perform_login` from a new browser and returns its status,
@@ -1733,6 +1766,88 @@ mod tests {
 
         let (status, body, _) = app.try_forced_change(None, "bob", NEW_PASSWORD, OTHER_PASSWORD).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    // ─── session_config ──────────────────────────────────────────────────────
+
+    /// Asserts that a response sets the `session` and `store` cookies, with
+    /// `Secure` only if expected and all their other attributes either way.
+    fn assert_cookie_attributes(response: &Response, secure: bool, context: &str) {
+        let mut names = Vec::new();
+        for value in response.headers().get_all(header::SET_COOKIE) {
+            let mut parts = value.to_str().unwrap().split("; ");
+            let (name, _) = parts.next().unwrap().split_once('=').unwrap();
+            let attributes: Vec<_> = parts.collect();
+            for attribute in ["HttpOnly", "SameSite=Lax", "Path=/"] {
+                assert!(attributes.contains(&attribute), "{context}: {name} has no {attribute}: {attributes:?}");
+            }
+            assert_eq!(attributes.contains(&"Secure"), secure, "{context}: {name}: {attributes:?}");
+            names.push(name);
+        }
+        names.sort_unstable();
+        assert_eq!(names, ["session", "store"], "{context}");
+    }
+
+    /// Asserts whether the cookies of a server at `base_url` are `Secure`, on
+    /// an anonymous response, a sign-in and a sign-out.
+    async fn assert_cookies_secure(base_url: &str, secure: bool) {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start_at(&db, base_url).await;
+
+        let response = app.request(Method::GET, "/whoami", None, serde_json::json!({})).await;
+        assert_cookie_attributes(&response, secure, "anonymous");
+
+        let args = serde_json::json!({ "username": "bob", "password": PASSWORD });
+        let response = app.request(Method::POST, "/api/v1/auth/login", None, args).await;
+        assert_cookie_attributes(&response, secure, "sign-in");
+        let signed_in = session_cookie(response.headers());
+        assert_eq!(app.whoami(&signed_in).await, "bob");
+
+        let response = app.request(Method::PUT, "/api/v1/logout", Some(&signed_in), serde_json::json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_cookie_attributes(&response, secure, "sign-out");
+        assert_eq!(app.whoami(&session_cookie(response.headers())).await, "anonymous");
+    }
+
+    #[tokio::test]
+    async fn cookies_are_secure_over_https() {
+        assert_cookies_secure("https://mailkeep.example.com", true).await;
+    }
+
+    #[tokio::test]
+    async fn cookies_are_not_secure_over_http() {
+        assert_cookies_secure("http://mailkeep.example.com", false).await;
+        assert_cookies_secure(&FrontendConfig::default().base_url, false).await;
+    }
+
+    #[tokio::test]
+    async fn only_an_https_scheme_makes_cookies_secure() {
+        for (base_url, secure) in [
+            ("HTTPS://mailkeep.example.com", true),
+            ("  https://mailkeep.example.com  ", true),
+            ("", false),
+            ("mailkeep.example.com", false),
+            ("https.example.com", false),
+            ("http://https.example.com", false),
+            ("http://example.com/?next=https://example.com", false),
+        ] {
+            let app = TestApp::start_at(&Arc::new(FakeDb::default()), base_url).await;
+            let response = app.request(Method::GET, "/whoami", None, serde_json::json!({})).await;
+            assert_cookie_attributes(&response, secure, &format!("{base_url:?}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn session_started_over_http_continues_over_https() {
+        let db = Arc::new(FakeDb::default());
+        let bob = TestApp::start_at(&db, "http://mailkeep.example.com").await.sign_in(BOB).await;
+        let app = TestApp::start_at(&db, "https://mailkeep.example.com").await;
+
+        let response = app.request(Method::GET, "/whoami", Some(&bob), serde_json::json!({})).await;
+
+        assert_cookie_attributes(&response, true, "upgrade");
+        assert_eq!(session_cookie(response.headers()), bob);
+        assert_eq!(body_text(response.into_body()).await, "bob");
     }
 
     // ─── auth_config ─────────────────────────────────────────────────────────

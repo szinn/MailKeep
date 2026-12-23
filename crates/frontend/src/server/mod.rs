@@ -5,11 +5,10 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderName, Request},
 };
-use axum_session::{SessionConfig, SessionLayer, SessionStore};
+use axum_session::{SessionLayer, SessionStore};
 use axum_session_auth::AuthSessionLayer;
 use dioxus::server::DioxusRouterExt;
 use mk_core::{CoreServices, user::UserId};
-use time::Duration;
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemHandle};
 use tower::ServiceBuilder;
 use tower_http::{
@@ -33,7 +32,6 @@ pub(crate) mod events;
 pub(crate) use auth_user::AuthUser;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
-const DEFAULT_EXPIRATION_DURATION: Duration = Duration::days(7);
 const MAX_REQUEST_BODY_SIZE: usize = 70 * 1024 * 1024; // 70 MiB
 
 pub struct FrontendSubsystem {
@@ -48,7 +46,12 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
 
         let core_services = self.core_services.clone();
         let backend_pool = BackendSessionPool::new(core_services.clone());
-        let session_config = SessionConfig::default().with_lifetime(DEFAULT_EXPIRATION_DURATION);
+        let session_config = session_pool::session_config(&self.config.base_url);
+        if session_pool::is_cookie_https_only(&self.config.base_url) {
+            tracing::info!("Session cookie is HTTPS-only, so signing in works only over HTTPS");
+        } else {
+            tracing::info!("Session cookie is not HTTPS-only, because the base URL is not an HTTPS address");
+        }
 
         let x_request_id = HeaderName::from_static(REQUEST_ID_HEADER);
         let session_store = SessionStore::<BackendSessionPool>::new(Some(backend_pool.clone()), session_config).await?;

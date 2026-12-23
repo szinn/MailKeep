@@ -21,7 +21,8 @@ pub struct FrontendConfig {
     /// Environment variable: `MAILKEEP__FRONTEND__LISTEN_PORT`
     pub listen_port: u16,
 
-    /// Base URL where the application is running.
+    /// Base URL where the application is running. If it is an HTTPS address,
+    /// signing in works only over HTTPS.
     /// e.g. https://mailkeep.example.com
     /// Environment variable: `MAILKEEP__FRONTEND__BASE_URL`
     pub base_url: String,
