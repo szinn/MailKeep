@@ -165,8 +165,8 @@ pub(crate) async fn admin_create_user(
     Ok(user.token.to_string())
 }
 
-/// Updates a user. A new password signs them out everywhere, except from the
-/// caller's current session when they set their own.
+/// Updates a user. A new password signs them out everywhere, except that a
+/// caller who sets their own keeps the current session under a new ID.
 #[post(
     "/api/v1/admin/users/update",
     auth_session: axum::Extension<AuthSession>,
@@ -230,6 +230,10 @@ pub(crate) async fn admin_update_user(
         change_password_and_end_sessions(&core_services, auth_session.session.get_store(), &actor.username, user, keep_session.as_deref())
             .await
             .map_err(to_server_err)?;
+        if keep_session.is_some() {
+            // A copy of the old session cookie stops working.
+            auth_session.session.renew();
+        }
     } else {
         core_services.user_service.update_user(user).await.map_err(to_server_err)?;
     }

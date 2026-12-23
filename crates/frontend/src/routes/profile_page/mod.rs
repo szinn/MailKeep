@@ -87,8 +87,8 @@ async fn update_profile(full_name: String, email: String) -> Result<(), ServerFn
     Ok(())
 }
 
-/// Changes the caller's password, completing any pending forced change, and
-/// ends their other sessions.
+/// Changes the caller's password, completing any pending forced change, ends
+/// their other sessions and gives the current one a new ID.
 #[post(
     "/api/v1/profile/change-password",
     auth_session: axum::Extension<AuthSession>,
@@ -129,7 +129,11 @@ async fn change_password(current: String, new_password: String) -> Result<(), Se
         Some(&auth_session.session.get_session_id()),
     )
     .await
-    .map_err(to_server_err)
+    .map_err(to_server_err)?;
+
+    // A copy of the old session cookie stops working.
+    auth_session.session.renew();
+    Ok(())
 }
 
 #[component]

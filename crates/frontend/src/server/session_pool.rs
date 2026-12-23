@@ -96,6 +96,9 @@ pub(crate) async fn delete_user_and_end_sessions(
 /// again with the old password can't work. Without it, as when an admin sets
 /// the password, a failure to finish ending the sessions is returned so that
 /// the admin can save again.
+///
+/// The kept session still has its old ID, so the caller must renew it once
+/// this returns `Ok`, or a copy of its cookie stays signed in.
 pub(crate) async fn change_password_and_end_sessions(
     core_services: &CoreServices,
     session_store: &SessionStore<BackendSessionPool>,
@@ -123,6 +126,12 @@ pub(crate) async fn change_password_and_end_sessions(
 /// One race remains: a login or request that reads its state before the first
 /// pass and saves it after the second can leave a live session. The library
 /// has no hook to prevent this.
+///
+/// Renewing `keep_session` afterwards has the same race: a request that loads
+/// or saves the old ID while the session moves to the new one can leave the old
+/// ID signed in, or can be the one that is given the new ID. More often, a
+/// request that overlaps the renewal only answers with the old cookie. If that
+/// reaches the browser last, the user has to sign in again.
 async fn end_remaining_sessions(
     core_services: &CoreServices,
     session_store: &SessionStore<BackendSessionPool>,
@@ -652,8 +661,8 @@ mod tests {
         }
 
         /// Calls `admin_update_user` with the given role and returns its
-        /// status and body.
-        async fn try_admin_update(&self, cookie: &str, token: &str, role: &[&str], password: Option<&str>) -> (StatusCode, String) {
+        /// status, body and session cookie.
+        async fn try_admin_update(&self, cookie: &str, token: &str, role: &[&str], password: Option<&str>) -> (StatusCode, String, String) {
             let args = serde_json::json!({
                 "token": token,
                 "full_name": "New Name",
@@ -661,19 +670,20 @@ mod tests {
                 "password": password,
                 "capabilities": role,
             });
-            self.call("/api/v1/admin/users/update", cookie, args).await
+            self.call_from("/api/v1/admin/users/update", Some(cookie), args).await
         }
 
         /// Sets Bob's password as an admin and returns the status and body.
         async fn try_reset_bob(&self, cookie: &str) -> (StatusCode, String) {
-            self.try_admin_update(cookie, &UserToken::new(BOB).to_string(), &[], Some(NEW_PASSWORD)).await
+            let (status, body, _) = self.try_admin_update(cookie, &UserToken::new(BOB).to_string(), &[], Some(NEW_PASSWORD)).await;
+            (status, body)
         }
 
-        /// Calls the profile page's `change_password` and returns its status
-        /// and body.
-        async fn try_change_password(&self, cookie: &str, current: &str) -> (StatusCode, String) {
+        /// Calls the profile page's `change_password` and returns its status,
+        /// body and session cookie.
+        async fn try_change_password(&self, cookie: &str, current: &str) -> (StatusCode, String, String) {
             let args = serde_json::json!({ "current": current, "new_password": NEW_PASSWORD });
-            self.call("/api/v1/profile/change-password", cookie, args).await
+            self.call_from("/api/v1/profile/change-password", Some(cookie), args).await
         }
 
         /// Sends a request that writes its session row, from memory if the
@@ -1027,7 +1037,7 @@ mod tests {
             let bob_laptop = app.sign_in(BOB).await;
             let bob_phone = app.sign_in(BOB).await;
 
-            let (status, body) = app.try_admin_update(&alice, &UserToken::new(BOB).to_string(), &[], password).await;
+            let (status, body, _) = app.try_admin_update(&alice, &UserToken::new(BOB).to_string(), &[], password).await;
 
             assert_eq!(status, StatusCode::OK, "{body}");
             let bob = db.user(BOB).unwrap();
@@ -1049,7 +1059,7 @@ mod tests {
         let bob_laptop = app.sign_in(BOB).await;
         let bob_phone = app.sign_in(BOB).await;
 
-        let (status, body) = app.try_change_password(&bob_laptop, PASSWORD).await;
+        let (status, body, bob_laptop) = app.try_change_password(&bob_laptop, PASSWORD).await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
         let bob = db.user(BOB).unwrap();
@@ -1077,7 +1087,7 @@ mod tests {
         let bob_laptop = app.sign_in(BOB).await;
         *db.late_save.lock().unwrap() = Some(row);
 
-        let (status, body) = app.try_change_password(&bob_laptop, PASSWORD).await;
+        let (status, body, bob_laptop) = app.try_change_password(&bob_laptop, PASSWORD).await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(db.session_ids(BOB).len(), 1);
@@ -1092,7 +1102,7 @@ mod tests {
         let bob_laptop = app.sign_in(BOB).await;
         let bob_phone = app.sign_in(BOB).await;
 
-        let (status, body) = app.try_change_password(&bob_laptop, "wrong password").await;
+        let (status, body, _) = app.try_change_password(&bob_laptop, "wrong password").await;
 
         assert_ne!(status, StatusCode::OK);
         assert!(body.contains("Current password is incorrect"), "{body}");
@@ -1115,7 +1125,7 @@ mod tests {
             let app = TestApp::start(&db).await;
             let bob = app.sign_in(BOB).await;
 
-            let (status, body) = app.try_change_password(&bob, NEW_PASSWORD).await;
+            let (status, body, bob) = app.try_change_password(&bob, NEW_PASSWORD).await;
 
             if pending {
                 assert_ne!(status, StatusCode::OK);
@@ -1136,7 +1146,7 @@ mod tests {
             let carol_laptop = app.sign_in(CAROL).await;
             let carol_phone = app.sign_in(CAROL).await;
 
-            let (status, body) = app.try_admin_update(&carol_laptop, &token, &["SuperAdmin"], Some(NEW_PASSWORD)).await;
+            let (status, body, carol_laptop) = app.try_admin_update(&carol_laptop, &token, &["SuperAdmin"], Some(NEW_PASSWORD)).await;
 
             assert_eq!(status, StatusCode::OK, "{body}");
             let carol = db.user(CAROL).unwrap();
@@ -1177,13 +1187,138 @@ mod tests {
         let bob_phone = app.sign_in(BOB).await;
         *db.fail_second_delete.lock().unwrap() = true;
 
-        let (status, body) = app.try_change_password(&bob_laptop, PASSWORD).await;
+        let (status, body, bob_laptop) = app.try_change_password(&bob_laptop, PASSWORD).await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(*db.deletes.lock().unwrap(), 2);
         assert!(db.user(BOB).unwrap().check_password(NEW_PASSWORD));
         assert_eq!(app.whoami(&bob_phone).await, "anonymous");
         assert_eq!(app.whoami(&bob_laptop).await, "bob");
+    }
+
+    // ─── session renewal after a password change ─────────────────────────────
+
+    /// Asserts that a user's session moved from the cookie `old` to `new`, and
+    /// that `old` can't bring it back.
+    async fn assert_session_renewed(db: &Arc<FakeDb>, app: &TestApp, user_id: UserId, old: &str, new: &str) {
+        let username = db.user(user_id).unwrap().username;
+        let new_id = new.strip_prefix("session=").unwrap();
+        assert_ne!(new, old);
+        assert_eq!(db.session_ids(user_id), [new_id]);
+        // Saving first, while a session left in memory could still be written
+        // back.
+        app.save(old).await;
+        assert_eq!(db.session_ids(user_id), [new_id]);
+        assert_eq!(app.whoami(old).await, "anonymous");
+        assert_eq!(app.whoami(new).await, username);
+        // The same holds for what is in the database.
+        let app = TestApp::start(db).await;
+        assert_eq!(app.whoami(old).await, "anonymous");
+        assert_eq!(app.whoami(new).await, username);
+    }
+
+    #[tokio::test]
+    async fn profile_change_renews_the_session() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let old = app.sign_in(BOB).await;
+
+        let (status, body, new) = app.try_change_password(&old, PASSWORD).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_session_renewed(&db, &app, BOB, &old, &new).await;
+    }
+
+    #[tokio::test]
+    async fn setting_your_own_password_in_settings_renews_the_session() {
+        for (user_id, role) in [(CAROL, "SuperAdmin"), (ALICE, "Admin")] {
+            for token in token_spellings(user_id) {
+                let db = Arc::new(FakeDb::default());
+                let app = TestApp::start(&db).await;
+                let old = app.sign_in(user_id).await;
+
+                let (status, body, new) = app.try_admin_update(&old, &token, &[role], Some(NEW_PASSWORD)).await;
+
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_session_renewed(&db, &app, user_id, &old, &new).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resetting_someone_else_does_not_renew_the_admins_session() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+
+        let (status, body, after) = app.try_admin_update(&alice, &UserToken::new(BOB).to_string(), &[], Some(NEW_PASSWORD)).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(after, alice);
+        assert_eq!(app.whoami(&alice).await, "alice");
+    }
+
+    #[tokio::test]
+    async fn failed_change_does_not_renew_the_session() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let bob = app.sign_in(BOB).await;
+        let carol = app.sign_in(CAROL).await;
+
+        let (status, _, after) = app.try_change_password(&bob, "wrong password").await;
+        assert_ne!(status, StatusCode::OK);
+        assert_eq!(after, bob);
+
+        // These get as far as saving, which fails because the user has changed.
+        *db.promote_before_save.lock().unwrap() = Some(BOB);
+        let (status, body, after) = app.try_change_password(&bob, PASSWORD).await;
+        assert_refused((status, body), "Conflict Error");
+        assert_eq!(after, bob);
+
+        *db.promote_before_save.lock().unwrap() = Some(CAROL);
+        let token = UserToken::new(CAROL).to_string();
+        let (status, body, after) = app.try_admin_update(&carol, &token, &["SuperAdmin"], Some(NEW_PASSWORD)).await;
+        assert_refused((status, body), "Conflict Error");
+        assert_eq!(after, carol);
+
+        // The next response would show a renewal that was only delayed.
+        assert_eq!(app.send("/whoami", Some(&bob)).await, (bob, "bob".to_owned()));
+        assert_eq!(app.send("/whoami", Some(&carol)).await, (carol, "carol".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn request_in_progress_does_not_revive_the_renewed_session() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let old = app.sign_in(BOB).await;
+        let request = tokio::spawn(send(app.router.clone(), "/hold".to_owned(), Some(old.clone())));
+        app.hold.entered.notified().await;
+
+        let (status, body, new) = app.try_change_password(&old, PASSWORD).await;
+        app.hold.release.notify_one();
+        let (late_cookie, _) = request.await.unwrap();
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // An accepted limitation: if this response reaches the browser after
+        // the new cookie, it replaces it and the user has to sign in again.
+        assert_eq!(late_cookie, old);
+        assert_session_renewed(&db, &app, BOB, &old, &new).await;
+    }
+
+    #[tokio::test]
+    async fn new_request_with_the_old_cookie_is_anonymous() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let old = app.sign_in(BOB).await;
+        let (status, body, new) = app.try_change_password(&old, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (cookie, user) = app.send("/whoami", Some(&old)).await;
+
+        assert_eq!(user, "anonymous");
+        // It isn't handed the new session.
+        assert_ne!(cookie, new);
+        assert_eq!(app.send("/whoami", Some(&new)).await, (new, "bob".to_owned()));
     }
 
     // ─── who may act on whom ─────────────────────────────────────────────────
@@ -1195,9 +1330,9 @@ mod tests {
         let alice = app.sign_in(ALICE).await;
         let dave = app.sign_in(DAVE).await;
 
-        let result = app.try_admin_update(&alice, &UserToken::new(DAVE).to_string(), &[], Some(NEW_PASSWORD)).await;
+        let (status, body, _) = app.try_admin_update(&alice, &UserToken::new(DAVE).to_string(), &[], Some(NEW_PASSWORD)).await;
 
-        assert_refused(result, "Only Super Admin can edit an Admin user");
+        assert_refused((status, body), "Only Super Admin can edit an Admin user");
         assert_nothing_changed(&db);
         assert_eq!(app.whoami(&dave).await, "dave");
     }
@@ -1211,8 +1346,8 @@ mod tests {
 
         for token in token_spellings(DAVE) {
             for role in [&["Admin"][..], &[]] {
-                let result = app.try_admin_update(&alice, &token, role, None).await;
-                assert_refused(result, "Only Super Admin can edit an Admin user");
+                let (status, body, _) = app.try_admin_update(&alice, &token, role, None).await;
+                assert_refused((status, body), "Only Super Admin can edit an Admin user");
             }
         }
         assert_refused(app.try_clear(&alice, DAVE).await, "Only Super Admin can edit an Admin user");
@@ -1230,8 +1365,8 @@ mod tests {
         let carol = app.sign_in(CAROL).await;
 
         for role in [&["SuperAdmin"][..], &[]] {
-            let result = app.try_admin_update(&alice, &UserToken::new(CAROL).to_string(), role, Some(NEW_PASSWORD)).await;
-            assert_refused(result, "Only Super Admin can edit a Super Admin user");
+            let (status, body, _) = app.try_admin_update(&alice, &UserToken::new(CAROL).to_string(), role, Some(NEW_PASSWORD)).await;
+            assert_refused((status, body), "Only Super Admin can edit a Super Admin user");
         }
 
         assert_nothing_changed(&db);
@@ -1245,7 +1380,7 @@ mod tests {
         let carol = app.sign_in(CAROL).await;
         let dave_token = UserToken::new(DAVE).to_string();
 
-        let (status, body) = app.try_admin_update(&carol, &dave_token, &["Admin"], None).await;
+        let (status, body, _) = app.try_admin_update(&carol, &dave_token, &["Admin"], None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let dave = db.user(DAVE).unwrap();
         assert_eq!(dave.full_name, "New Name");
@@ -1254,13 +1389,13 @@ mod tests {
         app.clear(&carol, DAVE).await;
         assert_eq!(*db.cleared_links.lock().unwrap(), [DAVE]);
 
-        let (status, body) = app.try_admin_update(&carol, &dave_token, &[], Some(NEW_PASSWORD)).await;
+        let (status, body, _) = app.try_admin_update(&carol, &dave_token, &[], Some(NEW_PASSWORD)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let dave = db.user(DAVE).unwrap();
         assert!(dave.capabilities.is_empty());
         assert!(dave.check_password(NEW_PASSWORD));
 
-        let (status, body) = app.try_admin_update(&carol, &dave_token, &["Admin"], None).await;
+        let (status, body, _) = app.try_admin_update(&carol, &dave_token, &["Admin"], None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let (status, body) = app.try_delete(&carol, DAVE).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1273,9 +1408,9 @@ mod tests {
         let app = TestApp::start(&db).await;
         let alice = app.sign_in(ALICE).await;
 
-        let result = app.try_admin_update(&alice, &UserToken::new(BOB).to_string(), &["Admin"], None).await;
+        let (status, body, _) = app.try_admin_update(&alice, &UserToken::new(BOB).to_string(), &["Admin"], None).await;
 
-        assert_refused(result, "Only Super Admin can assign Admin role");
+        assert_refused((status, body), "Only Super Admin can assign Admin role");
         assert_nothing_changed(&db);
     }
 
@@ -1287,8 +1422,8 @@ mod tests {
         for (caller, target) in [(ALICE, BOB), (ALICE, ALICE), (CAROL, BOB), (CAROL, DAVE)] {
             let cookie = app.sign_in(caller).await;
             let token = UserToken::new(target).to_string();
-            let result = app.try_admin_update(&cookie, &token, &["Admin", "SuperAdmin"], Some(NEW_PASSWORD)).await;
-            assert_refused(result, "Cannot assign Super Admin role");
+            let (status, body, _) = app.try_admin_update(&cookie, &token, &["Admin", "SuperAdmin"], Some(NEW_PASSWORD)).await;
+            assert_refused((status, body), "Cannot assign Super Admin role");
         }
 
         assert_nothing_changed(&db);
@@ -1302,8 +1437,8 @@ mod tests {
         for (caller, target) in [(ALICE, BOB), (CAROL, DAVE)] {
             let cookie = app.sign_in(caller).await;
             let token = UserToken::new(target).to_string();
-            let result = app.try_admin_update(&cookie, &token, &["Owner"], Some(NEW_PASSWORD)).await;
-            assert_refused(result, "Unknown capability: Owner");
+            let (status, body, _) = app.try_admin_update(&cookie, &token, &["Owner"], Some(NEW_PASSWORD)).await;
+            assert_refused((status, body), "Unknown capability: Owner");
         }
 
         assert_nothing_changed(&db);
@@ -1318,9 +1453,9 @@ mod tests {
             let bob_phone = app.sign_in(BOB).await;
             *db.promote_before_save.lock().unwrap() = Some(BOB);
 
-            let result = app.try_admin_update(&alice, &UserToken::new(BOB).to_string(), &[], password).await;
+            let (status, body, _) = app.try_admin_update(&alice, &UserToken::new(BOB).to_string(), &[], password).await;
 
-            assert_refused(result, "Conflict Error");
+            assert_refused((status, body), "Conflict Error");
             let bob = db.user(BOB).unwrap();
             // Only the promotion was saved.
             assert_eq!(bob.version, 1);
@@ -1341,7 +1476,7 @@ mod tests {
             let alice_laptop = app.sign_in(ALICE).await;
             let alice_phone = app.sign_in(ALICE).await;
 
-            let (status, body) = app.try_admin_update(&alice_laptop, &token, &["Admin"], Some(NEW_PASSWORD)).await;
+            let (status, body, alice_laptop) = app.try_admin_update(&alice_laptop, &token, &["Admin"], Some(NEW_PASSWORD)).await;
 
             assert_eq!(status, StatusCode::OK, "{body}");
             let alice = db.user(ALICE).unwrap();
@@ -1361,8 +1496,8 @@ mod tests {
         let alice = app.sign_in(ALICE).await;
 
         for token in token_spellings(ALICE) {
-            let result = app.try_admin_update(&alice, &token, &[], None).await;
-            assert_refused(result, "Only Super Admin can remove Admin role");
+            let (status, body, _) = app.try_admin_update(&alice, &token, &[], None).await;
+            assert_refused((status, body), "Only Super Admin can remove Admin role");
         }
 
         assert_nothing_changed(&db);
@@ -1394,8 +1529,8 @@ mod tests {
         // `FakeDb::user` panics if the unknown user is looked up.
         for user_id in [UNKNOWN, ALICE, BOB] {
             let token = UserToken::new(user_id).to_string();
-            let update = app.try_admin_update(&bob, &token, &[], Some(NEW_PASSWORD)).await;
-            assert_refused(update, "Insufficient permissions");
+            let (status, body, _) = app.try_admin_update(&bob, &token, &[], Some(NEW_PASSWORD)).await;
+            assert_refused((status, body), "Insufficient permissions");
             assert_refused(app.try_clear(&bob, user_id).await, "Insufficient permissions");
             assert_refused(app.try_delete(&bob, user_id).await, "Insufficient permissions");
         }
