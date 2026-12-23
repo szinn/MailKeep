@@ -26,7 +26,8 @@ use crate::{
 /// `reconcile_statuses` maps each enabled account's live `SyncState` to a
 /// persisted `AccountStatus`, stops any account that is still tracked but
 /// disabled or deleted (the teardown backstop), and starts any that is enabled
-/// but not tracked. Call it only once `start_all_enabled` has returned.
+/// and has enabled folders, but isn't tracked. Call it only once
+/// `start_all_enabled` has returned.
 ///
 /// After `stop_all` has begun, every start fails with [`Error::Cancelled`].
 ///
@@ -103,8 +104,8 @@ impl ImapAccountServiceImpl {
     }
 
     /// Starts an account that was listed as enabled, unless it is running or
-    /// being started by now. Used at startup and by every 30-second check, so a
-    /// failure that repeats is only one warning.
+    /// being started by now, or has no enabled folders. Used at startup and by
+    /// every 30-second check, so a failure that repeats is only one warning.
     async fn start_if_not_running(&self, listed: &Account) {
         let starts = self.starts_of(listed.id);
         let Ok(mut warned) = starts.try_lock() else {
@@ -112,16 +113,26 @@ impl ImapAccountServiceImpl {
         };
         let start = async {
             if self.port.tracked_accounts().await.contains(&listed.id) {
-                return Ok(());
+                return Ok(true);
             }
-            self.start_one(&self.load_enabled_account(listed.id).await?).await
+            let account = self.load_enabled_account(listed.id).await?;
+            let folders = self.folders_to_sync(&account).await?;
+            // An account that was just created gets its folders a moment later.
+            // Started now, it would be running with nothing to sync, and no
+            // check would start it again.
+            if folders.is_empty() {
+                return Ok(false);
+            }
+            self.start_one(&account, folders).await?;
+            Ok(true)
         };
         let started = tokio::time::timeout(self.start_limit, start)
             .await
             .unwrap_or_else(|_| Err(Error::Infrastructure("starting the sync took too long".into())));
         let account = listed.log_label();
         match started {
-            Ok(()) => warned.clear(),
+            Ok(true) => warned.clear(),
+            Ok(false) => tracing::debug!(%account, "did not start account sync: no folder is enabled"),
             // Disabled or deleted since it was listed, or shutting down.
             Err(e @ (Error::Validation(_) | Error::Cancelled)) => tracing::debug!(%account, reason = %e, "did not start account sync"),
             Err(e) if warned.insert(e.to_string()) => tracing::warn!(%account, error = %e, "failed to start account sync"),
@@ -176,28 +187,76 @@ impl ImapAccountServiceImpl {
         }
     }
 
-    /// Decrypt the account's credentials, build connection params, and drive
-    /// the port. On success the account is marked `Syncing`; on port
-    /// failure it is marked `Error` (best-effort) and the original error
-    /// propagates. If the account was disabled or deleted meanwhile, its sync
-    /// is stopped again, since its own stop may have come too early to find it.
-    /// The caller holds the account's lock in `starts`.
-    async fn start_one(&self, account: &Account) -> Result<(), Error> {
-        let folders = self.folder_service.list_enabled_folders(account.id).await?;
-        let plaintext = self.cipher_service.decrypt(account.id, &account.credentials)?;
+    /// The account's enabled folders. If they can't be read, the account is
+    /// marked `Error`.
+    async fn folders_to_sync(&self, account: &Account) -> Result<Vec<FolderConfig>, Error> {
+        const UNREADABLE: &str = "MailKeep couldn't read this account's folders from its database and will try again";
+
+        match self.folder_service.list_enabled_folders(account.id).await {
+            Ok(folders) => Ok(folders.iter().map(Self::folder_config).collect()),
+            Err(e) => {
+                self.save_failed_start(account, UNREADABLE.into()).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Decrypts the account's password. If that fails, the account is marked
+    /// `Error`.
+    async fn password_of(&self, account: &Account) -> Result<SecretString, Error> {
+        const UNDECRYPTABLE: &str = "MailKeep can't decrypt this account's password; its encryption secret may have changed";
+        const UNREADABLE: &str = "MailKeep can't read this account's saved password";
+
+        let plaintext = match self.cipher_service.decrypt(account.id, &account.credentials) {
+            Ok(plaintext) => plaintext,
+            Err(e) => {
+                self.save_failed_start(account, UNDECRYPTABLE.into()).await;
+                return Err(e);
+            }
+        };
         // Credentials are stored JSON-serialized (see
         // `AccountServiceImpl::encrypt_password`), so deserialize the
         // `Credentials` enum rather than treating the plaintext as a raw
         // password.
-        let Credentials::Password(password) = serde_json::from_slice::<Credentials>(&plaintext).map_err(|e| Error::CredentialsDeserialize(e.to_string()))?;
+        match serde_json::from_slice(&plaintext) {
+            Ok(Credentials::Password(password)) => Ok(SecretString::from(password)),
+            // Its description may quote what it found, and so the password.
+            Err(_) => {
+                self.save_failed_start(account, UNREADABLE.into()).await;
+                Err(Error::CredentialsDeserialize("not in the expected format".into()))
+            }
+        }
+    }
+
+    /// Marks an account that couldn't be started as `Error`, unless it already
+    /// says the same, since every 30-second check tries again. Best-effort: the
+    /// caller reports the failure itself. Does nothing if the account was
+    /// disabled or deleted meanwhile.
+    async fn save_failed_start(&self, account: &Account, text: String) {
+        if account.status == AccountStatus::Error && account.last_error.as_ref() == Some(&text) {
+            return;
+        }
+        let saved = self.account_service.set_status(account.id, AccountStatus::Error, Some(text.clone())).await;
+        if matches!(saved, Ok(true)) {
+            tracing::info!(account = %account.log_label(), status = ?AccountStatus::Error, last_error = %text, "account status changed");
+        }
+    }
+
+    /// Decrypt the account's credentials, build connection params, and drive
+    /// the port. On success the account is marked `Syncing`; on failure it is
+    /// marked `Error` and the original error propagates. If the account was
+    /// disabled or deleted meanwhile, its sync is stopped again, since its own
+    /// stop may have come too early to find it. The caller holds the account's
+    /// lock in `starts`.
+    async fn start_one(&self, account: &Account, folders: Vec<FolderConfig>) -> Result<(), Error> {
         let creds = ImapCredentials {
             username: account.username.clone(),
-            password: SecretString::from(password),
+            password: self.password_of(account).await?,
         };
         let params = ImapConnectionParams {
             server: account.server.clone(),
             credentials: creds,
-            folders: folders.iter().map(Self::folder_config).collect(),
+            folders,
             account_label: account.log_label(),
         };
         match self.port.start_account(account.id, params).await {
@@ -212,12 +271,7 @@ impl ImapAccountServiceImpl {
             // Shutting down, which says nothing about the account.
             Err(Error::Cancelled) => Err(Error::Cancelled),
             Err(e) => {
-                // Best-effort: record the failure; do not mask the original
-                // error.
-                let saved = self.account_service.set_status(account.id, AccountStatus::Error, Some(e.to_string())).await;
-                if matches!(saved, Ok(true)) {
-                    tracing::info!(account = %account.log_label(), status = ?AccountStatus::Error, last_error = %e, "account status changed");
-                }
+                self.save_failed_start(account, e.to_string()).await;
                 Err(e)
             }
         }
@@ -236,9 +290,12 @@ impl ImapAccountService for ImapAccountServiceImpl {
 
     async fn start_account(&self, account_id: AccountId) -> Result<(), Error> {
         let starts = self.starts_of(account_id);
-        let _turn = starts.lock().await;
+        let mut warned = starts.lock().await;
         let account = self.load_enabled_account(account_id).await?;
-        self.start_one(&account).await
+        let folders = self.folders_to_sync(&account).await?;
+        self.start_one(&account, folders).await?;
+        warned.clear();
+        Ok(())
     }
 
     async fn stop_account(&self, account_id: AccountId) -> Result<(), Error> {
@@ -349,6 +406,7 @@ mod tests {
     use super::*;
     use crate::{
         account::{AccountBuilder, AccountToken, MockAccountService},
+        crypto::Ciphertext,
         folder::{FolderBuilder, FolderId, FolderToken, MockFolderService},
         imap::{model::TlsMode, port::MockImapPort},
         types::EmailAddress,
@@ -910,10 +968,17 @@ mod tests {
 
     type Hook = Box<dyn FnOnce(&Enabled) + Send>;
 
+    type Save = (AccountId, AccountStatus, Option<String>);
+
     /// The enabled accounts, which can change during a test.
     #[derive(Default)]
     struct Enabled {
         rows: Mutex<Vec<Account>>,
+        /// The statuses that were saved, in order.
+        saves: Mutex<Vec<Save>>,
+        /// Each account's enabled folders. They can't be read if this is
+        /// `None`.
+        folders: Mutex<Option<Vec<&'static str>>>,
         /// Run once, just before or after the accounts are next listed.
         before_list: Mutex<Option<Hook>>,
         after_list: Mutex<Option<Hook>>,
@@ -922,6 +987,7 @@ mod tests {
     impl Enabled {
         fn new(ids: &[AccountId]) -> Arc<Self> {
             let enabled = Self::default();
+            enabled.set_folders(Some(&["INBOX"]));
             for id in ids {
                 enabled.enable(*id);
             }
@@ -938,6 +1004,30 @@ mod tests {
                 status: AccountStatus::Syncing,
                 ..row
             });
+        }
+
+        fn set_folders(&self, folders: Option<&[&'static str]>) {
+            *self.folders.lock().unwrap() = folders.map(<[_]>::to_vec);
+        }
+
+        /// Changes an account's password as it is stored, and nothing else.
+        fn set_credentials(&self, id: AccountId, credentials: Ciphertext) {
+            self.rows.lock().unwrap().iter_mut().find(|row| row.id == id).unwrap().credentials = credentials;
+        }
+
+        fn save(&self, id: AccountId, status: AccountStatus, text: Option<String>) -> bool {
+            let mut rows = self.rows.lock().unwrap();
+            let Some(row) = rows.iter_mut().find(|row| row.id == id) else {
+                return false;
+            };
+            (row.status, row.last_error) = (status, text.clone());
+            self.saves.lock().unwrap().push((id, status, text));
+            true
+        }
+
+        /// The statuses saved since the last call.
+        fn take_saves(&self) -> Vec<Save> {
+            std::mem::take(&mut *self.saves.lock().unwrap())
         }
 
         fn disable(&self, id: AccountId) {
@@ -958,18 +1048,21 @@ mod tests {
         }
     }
 
-    /// A service on `port` for these accounts, each with one folder.
+    /// A service on `port` for these accounts.
     fn restarting_service(port: &Arc<FakePort>, enabled: &Arc<Enabled>) -> ImapAccountServiceImpl {
         let mut accounts = MockAccountService::new();
         let listed = enabled.clone();
         accounts.expect_list_enabled().returning(move || Ok(listed.list()));
         let saved = enabled.clone();
-        accounts.expect_set_status().returning(move |id, status, _| {
-            assert_eq!(status, AccountStatus::Syncing);
-            Ok(saved.rows.lock().unwrap().iter().any(|row| row.id == id))
-        });
+        accounts.expect_set_status().returning(move |id, status, text| Ok(saved.save(id, status, text)));
         let mut folders = MockFolderService::new();
-        folders.expect_list_enabled_folders().returning(|aid| Ok(vec![folder(1, aid, "INBOX", true)]));
+        let listed = enabled.clone();
+        folders
+            .expect_list_enabled_folders()
+            .returning(move |aid| match &*listed.folders.lock().unwrap() {
+                Some(paths) => Ok((1..).zip(paths).map(|(id, path)| folder(id, aid, path, true)).collect()),
+                None => Err(Error::Infrastructure("database is locked".into())),
+            });
         ImapAccountServiceImpl::new(port.clone(), Arc::new(accounts), Arc::new(folders), cipher())
     }
 
@@ -1198,9 +1291,117 @@ mod tests {
         enabled.enable(1);
         svc.reconcile_statuses().await.unwrap();
         svc.stop_account(1).await.unwrap();
+        enabled.set(undecryptable.clone());
+        svc.reconcile_statuses().await.unwrap();
+        assert_eq!(logs.failed_starts(), [WARN]);
+
+        // The same if the user started it.
+        enabled.enable(1);
+        svc.start_account(1).await.unwrap();
+        svc.stop_account(1).await.unwrap();
         enabled.set(undecryptable);
         svc.reconcile_statuses().await.unwrap();
         assert_eq!(logs.failed_starts(), [WARN]);
+    }
+
+    /// Otherwise it goes on showing what it last did, such as "Idle". Saving it
+    /// in every check would write the row every 30 seconds.
+    #[tokio::test]
+    async fn an_account_that_cannot_start_says_why_until_it_can() {
+        const PASSWORD: &str = "hunter2";
+        let enabled = Enabled::new(&[1]);
+        let svc = restarting_service(&FakePort::new([], &[], 1), &enabled);
+        let good = account(1, &cipher(), PASSWORD).credentials;
+        // Encrypted for another account, and not quite what is expected.
+        let undecryptable = account(9, &cipher(), PASSWORD).credentials;
+        let unparsable = cipher().encrypt(1, format!("\"{PASSWORD}\"").as_bytes());
+
+        let shows = async |text: &str| {
+            svc.start_all_enabled().await.unwrap();
+            assert_eq!(enabled.take_saves(), [(1, AccountStatus::Error, Some(text.to_string()))]);
+            for _ in 0..2 {
+                svc.reconcile_statuses().await.unwrap();
+            }
+            let error = svc.start_account(1).await.unwrap_err();
+            assert!(!error.to_string().contains(PASSWORD), "{error}");
+            assert_eq!(enabled.take_saves(), [], "nothing has changed");
+        };
+
+        enabled.set_folders(None);
+        enabled.set_credentials(1, undecryptable);
+        shows("MailKeep couldn't read this account's folders from its database and will try again").await;
+        enabled.set_folders(Some(&["INBOX"]));
+        shows("MailKeep can't decrypt this account's password; its encryption secret may have changed").await;
+        enabled.set_credentials(1, unparsable);
+        shows("MailKeep can't read this account's saved password").await;
+
+        enabled.set_credentials(1, good);
+        svc.reconcile_statuses().await.unwrap();
+        assert_eq!(enabled.take_saves(), [(1, AccountStatus::Syncing, None)]);
+    }
+
+    /// Its start had already read that it was enabled.
+    #[tokio::test]
+    async fn an_account_disabled_before_its_start_fails_gets_no_error() {
+        let enabled = Enabled::new(&[1]);
+        enabled.set_folders(None);
+        *enabled.after_list.lock().unwrap() = Some(Box::new(|enabled| enabled.disable(1)));
+        let svc = restarting_service(&FakePort::new([], &[], 1), &enabled);
+        let (logs, _guard) = Logs::capture();
+
+        svc.start_account(1).await.unwrap_err();
+
+        assert_eq!(enabled.take_saves(), []);
+        assert_eq!(logs.take(), [] as [String; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_the_port_is_saved_only_once() {
+        let cipher = cipher();
+        let mut row = account(1, &cipher, "pw");
+        (row.status, row.last_error) = (AccountStatus::Error, Some("Infrastructure error: refused".into()));
+        let mut accounts = MockAccountService::new();
+        accounts.expect_list_enabled().returning(move || Ok(vec![row.clone()]));
+        accounts.expect_set_status().never();
+        let mut folders = MockFolderService::new();
+        folders.expect_list_enabled_folders().returning(|aid| Ok(vec![folder(1, aid, "INBOX", true)]));
+        let mut port = MockImapPort::new();
+        port.expect_start_account()
+            .times(1)
+            .returning(|_, _| Err(Error::Infrastructure("refused".into())));
+        let svc = create_imap_account_service(Arc::new(port), Arc::new(accounts), Arc::new(folders), cipher);
+
+        svc.start_account(1).await.unwrap_err();
+    }
+
+    /// It was just created and its folders come next, or all are disabled. A
+    /// start now would leave it running with nothing to sync, and no check
+    /// would start it again.
+    #[tokio::test]
+    async fn a_check_leaves_an_account_without_folders_until_it_has_some() {
+        for by_user in [false, true] {
+            let port = FakePort::new([], &[], 1);
+            let enabled = Enabled::new(&[1]);
+            enabled.set_folders(Some(&[]));
+            let svc = restarting_service(&port, &enabled);
+            let (logs, _guard) = Logs::capture();
+
+            svc.start_all_enabled().await.unwrap();
+            svc.reconcile_statuses().await.unwrap();
+
+            assert_eq!(port.started(), [] as [AccountId; 0]);
+            assert_eq!(enabled.take_saves(), []);
+            assert_eq!(logs.failed_starts(), [] as [String; 0]);
+
+            enabled.set_folders(Some(&["INBOX"]));
+            if by_user {
+                svc.start_account(1).await.unwrap();
+            }
+            svc.reconcile_statuses().await.unwrap();
+
+            assert_eq!(port.started(), [1]);
+            assert_eq!(enabled.take_saves(), [(1, AccountStatus::Syncing, None)]);
+        }
     }
 
     /// Account 1 can't be started, 2 can, and 3 is to be stopped.
