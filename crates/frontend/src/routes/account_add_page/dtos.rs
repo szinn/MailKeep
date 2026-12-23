@@ -11,6 +11,16 @@ pub(crate) struct ServerConfigDto {
     pub tls: String,
 }
 
+/// What a connection test found. The form picks its message from this, so that
+/// it never has to read error text.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ConnectionOutcome {
+    Connected,
+    SignInRejected,
+    /// Anything else went wrong: MailKeep's log says what.
+    Unreachable,
+}
+
 /// One folder from `list_folders`, rendered by the picker.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RemoteFolderDto {
@@ -91,7 +101,7 @@ mod mapping {
         imap::{ImapServerConfig, RemoteFolder, TlsMode},
     };
 
-    use super::{AccountFolderDto, AccountSummaryDto, RemoteFolderDto, ServerConfigDto};
+    use super::{AccountFolderDto, AccountSummaryDto, ConnectionOutcome, RemoteFolderDto, ServerConfigDto};
 
     /// Whole-unit relative time. Pure (testable) — caller supplies `now`.
     pub(crate) fn relative_time(from: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -152,6 +162,19 @@ mod mapping {
         }
     }
 
+    /// Only `Validation` means the server rejected the sign-in. For anything
+    /// else, the reason is logged here, since the form doesn't show it.
+    pub(crate) fn connection_outcome(tested: Result<(), mk_core::Error>) -> ConnectionOutcome {
+        match tested {
+            Ok(()) => ConnectionOutcome::Connected,
+            Err(mk_core::Error::Validation(_)) => ConnectionOutcome::SignInRejected,
+            Err(error) => {
+                tracing::warn!(%error, "connection test could not reach the mail server");
+                ConnectionOutcome::Unreachable
+            }
+        }
+    }
+
     /// The counts of messages that couldn't be downloaded, or none if they
     /// couldn't be read: the account list must load without them.
     pub(crate) fn counts_or_none(counts: Result<HashMap<AccountId, u64>, mk_core::Error>) -> HashMap<AccountId, u64> {
@@ -194,6 +217,27 @@ mod tests {
         assert_eq!(relative_time(now - Duration::minutes(2), now), "2m ago");
         assert_eq!(relative_time(now - Duration::hours(3), now), "3h ago");
         assert_eq!(relative_time(now - Duration::days(2), now), "2d ago");
+    }
+
+    #[test]
+    fn a_passed_connection_test_is_connected() {
+        assert_eq!(connection_outcome(Ok(())), ConnectionOutcome::Connected);
+    }
+
+    #[test]
+    fn a_validation_error_is_a_rejected_sign_in() {
+        let tested = Err(mk_core::Error::Validation("IMAP authentication failed".into()));
+
+        assert_eq!(connection_outcome(tested), ConnectionOutcome::SignInRejected);
+    }
+
+    #[test]
+    fn any_other_error_is_an_unreachable_server() {
+        let tested = Err(mk_core::Error::Infrastructure(
+            "connecting to mail.example.com:993 timed out after 10 seconds".into(),
+        ));
+
+        assert_eq!(connection_outcome(tested), ConnectionOutcome::Unreachable);
     }
 
     #[test]

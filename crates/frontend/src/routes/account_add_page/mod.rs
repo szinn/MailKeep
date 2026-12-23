@@ -5,14 +5,14 @@ pub(crate) mod dtos;
 pub(crate) mod folder_picker;
 pub(crate) mod folder_tree;
 use connection_form::ConnectionForm;
-use dtos::{AccountSummaryDto, NewAccountDto, RemoteFolderDto, ServerConfigDto};
+use dtos::{AccountSummaryDto, ConnectionOutcome, NewAccountDto, RemoteFolderDto, ServerConfigDto};
 use folder_picker::FolderPicker;
 use folder_tree::FolderTree;
 #[cfg(feature = "server")]
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
     crate::server::AuthSession,
-    dtos::{account_to_summary, counts_or_none, remote_folder_to_dto, server_config_from_dto, special_use_from_string},
+    dtos::{account_to_summary, connection_outcome, counts_or_none, remote_folder_to_dto, server_config_from_dto, special_use_from_string},
     mk_core::{CoreServices, account::CreateAccountParams, folder::NewFolderRequest, types::EmailAddress},
     secrecy::SecretString,
     std::sync::Arc,
@@ -29,7 +29,7 @@ use crate::Route;
     auth_session: axum::Extension<AuthSession>,
     core_services: axum::Extension<Arc<CoreServices>>
 )]
-pub(crate) async fn probe_test_connection(server: ServerConfigDto, email: String, password: String) -> Result<(), ServerFnError> {
+pub(crate) async fn probe_test_connection(server: ServerConfigDto, email: String, password: String) -> Result<ConnectionOutcome, ServerFnError> {
     authenticated_user(&auth_session)?;
 
     let cfg = server_config_from_dto(&server);
@@ -38,7 +38,7 @@ pub(crate) async fn probe_test_connection(server: ServerConfigDto, email: String
         password: SecretString::from(password),
     };
 
-    core_services.imap_account_service.test_connection(cfg, creds).await.map_err(to_server_err)
+    Ok(connection_outcome(core_services.imap_account_service.test_connection(cfg, creds).await))
 }
 
 #[post(
@@ -158,8 +158,13 @@ fn friendly(e: &ServerFnError) -> String {
     }
 }
 
-fn login_friendly() -> String {
-    "Login failed — check your email and password.".to_string()
+/// The message to show after a connection test, or `None` if it passed.
+fn connection_problem(tested: &Result<ConnectionOutcome, ServerFnError>) -> Option<&'static str> {
+    match tested {
+        Ok(ConnectionOutcome::Connected) => None,
+        Ok(ConnectionOutcome::SignInRejected) => Some("Login failed — check your email and password."),
+        Ok(ConnectionOutcome::Unreachable) | Err(_) => Some("Couldn't connect to the mail server. Check the server, port and encryption, then try again."),
+    }
 }
 
 #[component]
@@ -256,8 +261,9 @@ pub(crate) fn AccountAddPage() -> Element {
 
         spawn(async move {
             probing.set(true);
-            match probe_test_connection(server_dto(), email().trim().to_string(), password()).await {
-                Ok(()) => {
+            let tested = probe_test_connection(server_dto(), email().trim().to_string(), password()).await;
+            match connection_problem(&tested) {
+                None => {
                     connected_email.set(Some(email().trim().to_string()));
                     match probe_list_folders(server_dto(), email().trim().to_string(), password()).await {
                         // Failure state 2 handled in the inner Err arm:
@@ -278,9 +284,9 @@ pub(crate) fn AccountAddPage() -> Element {
                 }
                 // Failure state 1: connection failed — inline conn error,
                 // picker hidden.
-                Err(_e) => {
+                Some(problem) => {
                     picker_shown.set(false);
-                    conn_error.set(Some(login_friendly()));
+                    conn_error.set(Some(problem.into()));
                 }
             }
             probing.set(false);
@@ -397,5 +403,36 @@ pub(crate) fn AccountAddPage() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOGIN_FAILED: &str = "Login failed — check your email and password.";
+    const COULD_NOT_CONNECT: &str = "Couldn't connect to the mail server. Check the server, port and encryption, then try again.";
+
+    #[test]
+    fn a_passed_connection_test_has_no_message() {
+        assert_eq!(connection_problem(&Ok(ConnectionOutcome::Connected)), None);
+    }
+
+    #[test]
+    fn a_rejected_sign_in_says_login_failed() {
+        assert_eq!(connection_problem(&Ok(ConnectionOutcome::SignInRejected)), Some(LOGIN_FAILED));
+    }
+
+    #[test]
+    fn an_unreachable_server_says_it_could_not_connect() {
+        assert_eq!(connection_problem(&Ok(ConnectionOutcome::Unreachable)), Some(COULD_NOT_CONNECT));
+    }
+
+    /// Such as when MailKeep itself can't be reached, or the session expired.
+    #[test]
+    fn a_failed_request_says_it_could_not_connect() {
+        let failed = Err(ServerFnError::new("Not authenticated"));
+
+        assert_eq!(connection_problem(&failed), Some(COULD_NOT_CONNECT));
     }
 }
