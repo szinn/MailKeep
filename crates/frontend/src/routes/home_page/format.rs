@@ -29,8 +29,9 @@ pub(crate) fn status_icon_color(status: &str) -> &'static str {
 /// Hover-tooltip text for the status glyph. Base is the status label (or
 /// `Error: <message>` for the Error state), with ` · last synced <relative>`
 /// appended whenever a last-sync time is present. `last_synced` is already a
-/// preformatted relative string (e.g. "2m ago").
-pub(crate) fn status_tooltip(status: &str, last_synced: Option<&str>, last_error: Option<&str>) -> String {
+/// preformatted relative string (e.g. "2m ago"). An Idle account also says how
+/// many of its messages couldn't be downloaded, if any.
+pub(crate) fn status_tooltip(status: &str, last_synced: Option<&str>, last_error: Option<&str>, unreadable: u64) -> String {
     let base = if status == "Error" {
         match last_error {
             Some(e) if !e.is_empty() => format!("Error: {e}"),
@@ -39,10 +40,15 @@ pub(crate) fn status_tooltip(status: &str, last_synced: Option<&str>, last_error
     } else {
         status_label(status).to_string()
     };
-    match last_synced {
+    let tooltip = match last_synced {
         Some(t) if !t.is_empty() => format!("{base} · last synced {t}"),
         _ => base,
+    };
+    if status != "Idle" || unreadable == 0 {
+        return tooltip;
     }
+    let noun = if unreadable == 1 { "message" } else { "messages" };
+    format!("{tooltip} · {} {noun} couldn't be downloaded", thousands(unreadable))
 }
 
 /// Sort rank for special-use folders:
@@ -107,14 +113,35 @@ mod tests {
 
     #[test]
     fn tooltip_composition() {
-        assert_eq!(status_tooltip("Idle", Some("2m ago"), None), "Idle · last synced 2m ago");
+        assert_eq!(status_tooltip("Idle", Some("2m ago"), None, 0), "Idle · last synced 2m ago");
         assert_eq!(
-            status_tooltip("Error", Some("1h ago"), Some("authentication failed")),
+            status_tooltip("Error", Some("1h ago"), Some("authentication failed"), 0),
             "Error: authentication failed · last synced 1h ago"
         );
-        assert_eq!(status_tooltip("Error", None, None), "Error");
-        assert_eq!(status_tooltip("PendingFirstSync", None, None), "Pending first sync");
-        assert_eq!(status_tooltip("Disabled", Some("3d ago"), None), "Disabled · last synced 3d ago");
+        assert_eq!(status_tooltip("Error", None, None, 0), "Error");
+        assert_eq!(status_tooltip("PendingFirstSync", None, None, 0), "Pending first sync");
+        assert_eq!(status_tooltip("Disabled", Some("3d ago"), None, 0), "Disabled · last synced 3d ago");
+    }
+
+    #[test]
+    fn idle_tooltip_counts_messages_that_could_not_be_downloaded() {
+        assert_eq!(
+            status_tooltip("Idle", Some("2m ago"), None, 3),
+            "Idle · last synced 2m ago · 3 messages couldn't be downloaded"
+        );
+        assert_eq!(
+            status_tooltip("Idle", Some("2m ago"), None, 1),
+            "Idle · last synced 2m ago · 1 message couldn't be downloaded"
+        );
+        assert_eq!(status_tooltip("Idle", None, None, 3), "Idle · 3 messages couldn't be downloaded");
+        assert_eq!(status_tooltip("Idle", None, None, 1_234), "Idle · 1,234 messages couldn't be downloaded");
+    }
+
+    #[test]
+    fn only_the_idle_tooltip_counts_them() {
+        for status in ["PendingFirstSync", "Syncing", "Error", "Disabled", "bogus"] {
+            assert_eq!(status_tooltip(status, Some("2m ago"), None, 3), status_tooltip(status, Some("2m ago"), None, 0));
+        }
     }
 
     #[test]

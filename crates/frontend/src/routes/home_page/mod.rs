@@ -131,7 +131,12 @@ pub(crate) fn HomePage() -> Element {
 
 #[component]
 fn AccountRow(account: AccountSummaryDto, refresh: Signal<u32>) -> Element {
-    let tooltip = status_tooltip(&account.status, account.last_synced.as_deref(), account.last_error.as_deref());
+    let tooltip = status_tooltip(
+        &account.status,
+        account.last_synced.as_deref(),
+        account.last_error.as_deref(),
+        account.unreadable,
+    );
 
     let mut menu_open = use_signal(|| false);
     let mut busy = use_signal(|| false);

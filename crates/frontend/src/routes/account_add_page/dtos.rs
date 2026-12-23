@@ -55,6 +55,9 @@ pub(crate) struct AccountSummaryDto {
     pub last_synced: Option<String>,
     /// Present only when status == "Error".
     pub last_error: Option<String>,
+    /// How many of the account's messages couldn't be downloaded. 0 if that
+    /// couldn't be read.
+    pub unreadable: u64,
 }
 
 /// One folder of an existing account, for the Edit Folders modal.
@@ -79,11 +82,11 @@ pub(crate) use mapping::*;
 
 #[cfg(feature = "server")]
 mod mapping {
-    use std::str::FromStr;
+    use std::{collections::HashMap, str::FromStr};
 
     use chrono::{DateTime, Utc};
     use mk_core::{
-        account::Account,
+        account::{Account, AccountId},
         folder::{Folder, SpecialUse},
         imap::{ImapServerConfig, RemoteFolder, TlsMode},
     };
@@ -149,7 +152,15 @@ mod mapping {
         }
     }
 
-    pub(crate) fn account_to_summary(a: &Account, last_synced_at: Option<DateTime<Utc>>) -> AccountSummaryDto {
+    /// The counts of messages that couldn't be downloaded, or none if they
+    /// couldn't be read: the account list must load without them.
+    pub(crate) fn counts_or_none(counts: Result<HashMap<AccountId, u64>, mk_core::Error>) -> HashMap<AccountId, u64> {
+        counts
+            .inspect_err(|e| tracing::error!(error = %e, "could not count the messages that couldn't be downloaded"))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn account_to_summary(a: &Account, last_synced_at: Option<DateTime<Utc>>, unreadable: u64) -> AccountSummaryDto {
         AccountSummaryDto {
             token: a.token.to_string(),
             display_name: a.display_name.clone(),
@@ -161,6 +172,7 @@ mod mapping {
             } else {
                 None
             },
+            unreadable,
         }
     }
 }
@@ -182,6 +194,17 @@ mod tests {
         assert_eq!(relative_time(now - Duration::minutes(2), now), "2m ago");
         assert_eq!(relative_time(now - Duration::hours(3), now), "3h ago");
         assert_eq!(relative_time(now - Duration::days(2), now), "2d ago");
+    }
+
+    #[test]
+    fn unreadable_counts_are_kept_when_read() {
+        let counts = std::collections::HashMap::from([(7, 3)]);
+        assert_eq!(counts_or_none(Ok(counts.clone())), counts);
+    }
+
+    #[test]
+    fn unreadable_counts_are_left_out_when_they_cannot_be_read() {
+        assert!(counts_or_none(Err(mk_core::Error::Infrastructure("database is locked".into()))).is_empty());
     }
 
     #[test]

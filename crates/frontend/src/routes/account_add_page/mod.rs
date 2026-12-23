@@ -12,7 +12,7 @@ use folder_tree::FolderTree;
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
     crate::server::AuthSession,
-    dtos::{account_to_summary, remote_folder_to_dto, server_config_from_dto, special_use_from_string},
+    dtos::{account_to_summary, counts_or_none, remote_folder_to_dto, server_config_from_dto, special_use_from_string},
     mk_core::{CoreServices, account::CreateAccountParams, folder::NewFolderRequest, types::EmailAddress},
     secrecy::SecretString,
     std::sync::Arc,
@@ -114,7 +114,7 @@ pub(crate) async fn create_account_and_start(payload: NewAccountDto) -> Result<A
 
     core_services.imap_account_service.start_account(account.id).await.map_err(to_server_err)?;
 
-    Ok(account_to_summary(&account, None))
+    Ok(account_to_summary(&account, None, 0))
 }
 
 #[get(
@@ -128,7 +128,11 @@ pub(crate) async fn list_accounts() -> Result<Vec<AccountSummaryDto>, ServerFnEr
     accounts.sort_by_key(|a| a.display_name.to_lowercase());
     let ids: Vec<_> = accounts.iter().map(|a| a.id).collect();
     let last_synced = core_services.folder_service.last_synced_by_account(&ids).await.map_err(to_server_err)?;
-    Ok(accounts.iter().map(|a| account_to_summary(a, last_synced.get(&a.id).copied())).collect())
+    let unreadable = counts_or_none(core_services.unreadable_message_service.count_by_account(&ids).await);
+    Ok(accounts
+        .iter()
+        .map(|a| account_to_summary(a, last_synced.get(&a.id).copied(), unreadable.get(&a.id).copied().unwrap_or(0)))
+        .collect())
 }
 
 #[get(
