@@ -65,8 +65,10 @@ pub async fn open_database(database_path: &str) -> Result<DatabaseConnection, Er
         // `busy_timeout` cannot resolve — a stale snapshot fails
         // immediately rather than waiting. Serialize all access through
         // a single connection: correct and ample for an embedded,
-        // single-process archiver. (WAL + synchronous=NORMAL are still set
-        // below for crash-safety and durability.)
+        // single-process archiver. A command in another process has its own
+        // connection, so `RepositoryImpl::begin` avoids the pattern too.
+        // (WAL + synchronous=NORMAL are still set below for crash-safety and
+        // durability.)
         opt.max_connections(1).min_connections(1);
 
         opt.map_sqlx_sqlite_opts(|o| {

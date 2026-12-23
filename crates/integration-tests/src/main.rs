@@ -22,6 +22,9 @@ mod search;
 #[cfg(feature = "sqlite")]
 mod user_delete;
 
+#[cfg(feature = "sqlite")]
+mod write_lock;
+
 #[cfg(feature = "greenmail")]
 mod greenmail;
 

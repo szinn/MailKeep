@@ -21,13 +21,20 @@ mod pg_error_codes {
     pub const QUERY_CANCELED: &str = "57014";
 }
 
-/// SQLite primary result codes (surfaced by sqlx as the bare integer string).
+/// SQLite result codes, some of them extended (surfaced by sqlx as the bare
+/// integer string).
 /// See: <https://www.sqlite.org/rescode.html>
 mod sqlite_busy {
     /// 5: `SQLITE_BUSY` — the database file is locked by another connection.
     pub const BUSY: &str = "5";
     /// 6: `SQLITE_LOCKED` — a table in the database is locked.
     pub const LOCKED: &str = "6";
+    /// 261: `SQLITE_BUSY_RECOVERY` — another process is restoring the database
+    /// after a crash.
+    pub const BUSY_RECOVERY: &str = "261";
+    /// 517: `SQLITE_BUSY_SNAPSHOT` — a transaction can't write because another
+    /// connection has written since it first read.
+    pub const BUSY_SNAPSHOT: &str = "517";
 }
 
 #[allow(clippy::needless_pass_by_value, reason = "Required for map_err")]
@@ -60,7 +67,7 @@ pub fn handle_dberr(error: DbErr) -> RepositoryError {
     // Fall back to database-specific error codes for errors not covered by
     // sql_err (read-only transactions, serialization failures, query
     // cancellation, etc.).
-    if let DbErr::Query(RuntimeErr::SqlxError(sqlx_err)) | DbErr::Exec(RuntimeErr::SqlxError(sqlx_err)) = &error
+    if let DbErr::Conn(RuntimeErr::SqlxError(sqlx_err)) | DbErr::Query(RuntimeErr::SqlxError(sqlx_err)) | DbErr::Exec(RuntimeErr::SqlxError(sqlx_err)) = &error
         && let Some(db_err) = sqlx_err.as_database_error()
         && let Some(code) = db_err.code()
     {
@@ -73,16 +80,16 @@ pub fn handle_dberr(error: DbErr) -> RepositoryError {
                 tracing::warn!(error = %error, "Query canceled");
                 RepositoryError::QueryCanceled
             }
-            // SQLite contention: SQLITE_BUSY (5) and SQLITE_LOCKED (6). The
-            // lock clears once the holding transaction commits, so these are
-            // transient and must be retried — not treated as a permanent
+            // SQLite contention: SQLITE_BUSY, its variants and SQLITE_LOCKED.
+            // The lock clears once the holding transaction commits, so these
+            // are transient and must be retried — not treated as a permanent
             // failure. busy_timeout covers simple write waits, but read→write
             // snapshot conflicts (BUSY_SNAPSHOT) still surface here. These bare
             // numeric codes are SQLite-only; Postgres/MySQL use SQLSTATE
             // strings, so there is no collision with the codes matched above.
-            sqlite_busy::BUSY | sqlite_busy::LOCKED => {
+            sqlite_busy::BUSY | sqlite_busy::LOCKED | sqlite_busy::BUSY_RECOVERY | sqlite_busy::BUSY_SNAPSHOT => {
                 tracing::warn!(error_code = %code, error = %error, "Database busy/locked — transient, will retry");
-                RepositoryError::Busy(error.to_string())
+                RepositoryError::Busy(db_err.message().to_string())
             }
             _ => {
                 tracing::error!(error_code = %code, error = %error, "Unhandled database error code");
@@ -93,4 +100,31 @@ pub fn handle_dberr(error: DbErr) -> RepositoryError {
 
     tracing::error!(error = ?error, "Unhandled database error");
     RepositoryError::Database(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+    use sqlx::sqlite::SqliteSynchronous;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_database_that_is_locked_while_it_is_opened_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("test.sqlite").display());
+        let other = Database::connect(&url).await.unwrap();
+        other.execute_unprepared("BEGIN EXCLUSIVE; CREATE TABLE t (id INTEGER)").await.unwrap();
+        let mut options = ConnectOptions::new(&url);
+        options
+            .max_connections(1)
+            .map_sqlx_sqlite_opts(|o| o.busy_timeout(Duration::ZERO).synchronous(SqliteSynchronous::Normal));
+
+        let error = handle_dberr(Database::connect(options).await.unwrap_err());
+
+        assert!(matches!(error, RepositoryError::Busy(_)), "{error:?}");
+        assert_eq!(error.to_string(), "Database busy: database is locked");
+    }
 }

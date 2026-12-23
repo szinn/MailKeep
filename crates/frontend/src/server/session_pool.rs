@@ -380,6 +380,9 @@ mod tests {
         promote_before_save: Mutex<Option<UserId>>,
         /// Makes the next user lookup fail.
         fail_next_lookup: Mutex<bool>,
+        /// Makes saving and deleting a session fail, as when another program
+        /// keeps the database locked.
+        fail_session_writes: Mutex<bool>,
     }
 
     impl FakeDb {
@@ -435,6 +438,14 @@ mod tests {
             };
             self.changed_users.lock().unwrap().insert(user.id, user.clone());
             Ok(user)
+        }
+
+        /// Fails if session writes are set to fail.
+        fn check_session_write(&self) -> Result<(), Error> {
+            if *self.fail_session_writes.lock().unwrap() {
+                return Err(Error::RepositoryError(RepositoryError::Busy("database is locked".into())));
+            }
+            Ok(())
         }
 
         fn session_ids(&self, user_id: UserId) -> Vec<String> {
@@ -500,8 +511,8 @@ mod tests {
         });
         let fake = db.clone();
         repo.expect_store().returning(move |_, session| {
-            let stored = fake.store(session);
-            Box::pin(async move { Ok(stored) })
+            let stored = fake.check_session_write().map(|()| fake.store(session));
+            Box::pin(async move { stored })
         });
         let fake = db.clone();
         repo.expect_load().returning(move |_, id| {
@@ -510,8 +521,10 @@ mod tests {
         });
         let fake = db.clone();
         repo.expect_delete_by_id().returning(move |_, id| {
-            fake.rows.lock().unwrap().remove(id);
-            Box::pin(async { Ok(()) })
+            let deleted = fake.check_session_write().map(|()| {
+                fake.rows.lock().unwrap().remove(id);
+            });
+            Box::pin(async move { deleted })
         });
         let fake = db.clone();
         repo.expect_delete_by_user_id().returning(move |_, user_id| {
@@ -1352,6 +1365,41 @@ mod tests {
         // It isn't handed the new session.
         assert_ne!(cookie, new);
         assert_eq!(app.send("/whoami", Some(&new)).await, (new, "bob".to_owned()));
+    }
+
+    // ─── failed saves ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn failing_to_save_a_session_does_not_sign_the_user_out() {
+        let db = Arc::new(FakeDb::default());
+        let bob = TestApp::start(&db).await.sign_in(BOB).await;
+        // After a restart the session is loaded and then saved again.
+        let app = TestApp::start(&db).await;
+        *db.fail_session_writes.lock().unwrap() = true;
+
+        let response = app.request(Method::GET, "/whoami", Some(&bob), serde_json::json!({})).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        *db.fail_session_writes.lock().unwrap() = false;
+        assert_eq!(app.whoami(&bob).await, "bob");
+        assert_eq!(TestApp::start(&db).await.whoami(&bob).await, "bob", "the saved row is intact");
+    }
+
+    #[tokio::test]
+    async fn failing_to_renew_a_session_does_not_sign_the_user_out() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let old = app.sign_in(BOB).await;
+        *db.fail_session_writes.lock().unwrap() = true;
+
+        let response = app.request(Method::GET, &format!("/login/{BOB}"), Some(&old), serde_json::json!({})).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        *db.fail_session_writes.lock().unwrap() = false;
+        // The next request finishes the renewal.
+        let (new, user) = app.send("/whoami", Some(&old)).await;
+        assert_eq!(user, "bob");
+        assert_session_renewed(&db, &app, BOB, &old, &new).await;
     }
 
     // ─── who may act on whom ─────────────────────────────────────────────────

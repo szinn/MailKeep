@@ -22,6 +22,12 @@ on every pool connection (see `mk_database::open_database`):
 - `synchronous=NORMAL` — durable across crashes (the standard pairing with WAL)
 - `foreign_keys=true` — enforce FK constraints (off by default in SQLite)
 
+**Transactions:** `Repository::begin` takes the write lock at once, waiting up to 5s for
+another program. Keep these transactions short, and never use `begin` for work that only
+reads. `begin_read_only` sees one snapshot and doesn't wait for another program that is
+writing. It does wait behind any other transaction in the same server, because the server
+has a single connection.
+
 **WAL sidecar files:** WAL mode produces two sidecar files alongside the main
 database: `<db>-wal` (write-ahead log) and `<db>-shm` (shared memory index).
 When backing up the SQLite database or bind-mounting it into a container,

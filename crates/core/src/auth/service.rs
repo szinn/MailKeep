@@ -47,7 +47,7 @@ impl AuthServiceImpl {
 #[async_trait::async_trait]
 impl AuthService for AuthServiceImpl {
     async fn count(&self) -> Result<i64, Error> {
-        with_transaction!(self, session_repository, |tx| session_repository.count(tx).await)
+        with_read_only_transaction!(self, session_repository, |tx| session_repository.count(tx).await)
     }
 
     async fn store(&self, session: NewSession) -> Result<Session, Error> {
@@ -56,7 +56,7 @@ impl AuthService for AuthServiceImpl {
 
     async fn load(&self, id: &str) -> Result<Option<Session>, Error> {
         let id = id.to_owned();
-        with_transaction!(self, session_repository, |tx| session_repository.load(tx, &id).await)
+        with_read_only_transaction!(self, session_repository, |tx| session_repository.load(tx, &id).await)
     }
 
     async fn delete_by_id(&self, id: &str) -> Result<(), Error> {
@@ -66,7 +66,7 @@ impl AuthService for AuthServiceImpl {
 
     async fn exists(&self, id: &str) -> Result<bool, Error> {
         let id = id.to_owned();
-        with_transaction!(self, session_repository, |tx| session_repository.exists(tx, &id).await)
+        with_read_only_transaction!(self, session_repository, |tx| session_repository.exists(tx, &id).await)
     }
 
     async fn delete_by_expiry(&self) -> Result<Vec<String>, Error> {
@@ -89,7 +89,7 @@ impl AuthService for AuthServiceImpl {
     }
 
     async fn get_ids(&self) -> Result<Vec<String>, Error> {
-        with_transaction!(self, session_repository, |tx| session_repository.get_ids(tx).await)
+        with_read_only_transaction!(self, session_repository, |tx| session_repository.get_ids(tx).await)
     }
 
     async fn resolve_oidc_login(&self, identity: OidcIdentity, email: Option<EmailAddress>) -> Result<OidcLoginOutcome, Error> {
