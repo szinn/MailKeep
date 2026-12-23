@@ -5,9 +5,15 @@
 //! plaintext on `put_if_absent` / return plaintext from `get` — encryption
 //! is structural to the trait contract. Implementations live in adapter
 //! crates (`mk-storage` for the filesystem variant in M1).
+//!
+//! `StorageScanService` only reports what is stored, and needs no key.
 
+mod scan;
 mod service;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use scan::MockStorageScanService;
+pub use scan::{AccountFiles, StorageScan, StorageScanService, UnexpectedItem};
 pub use service::{AttachmentStorageService, RawStorageService};
 #[cfg(any(test, feature = "test-support"))]
 pub use service::{MockAttachmentStorageService, MockRawStorageService};

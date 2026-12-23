@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 use mk_core::{Error, account::AccountId, types::ContentHash};
 use tokio::fs;
@@ -13,6 +16,30 @@ pub(crate) fn blob_path(root: &Path, account_id: AccountId, hash: &ContentHash) 
 /// Build the per-account root directory: `<root>/<account_id>`.
 pub(crate) fn account_root(root: &Path, account_id: AccountId) -> PathBuf {
     root.join(account_id.to_string())
+}
+
+/// The account whose folder has this name, if it's exactly the name
+/// [`account_root`] gives it. Rust also parses `007` and `+7` as 7, but those
+/// folders aren't account 7's.
+pub(crate) fn parse_account_dir(name: &OsStr) -> Option<AccountId> {
+    let id: AccountId = name.to_str()?.parse().ok()?;
+    let valid = (1..=i64::MAX as AccountId).contains(&id) && name == id.to_string().as_str();
+    valid.then_some(id)
+}
+
+/// Whether [`blob_path`] could have named a file `name` in the folder
+/// `<ab>/<cd>`.
+pub(crate) fn is_blob_name(ab: &str, cd: &str, name: &str) -> bool {
+    let Some(hex) = name.strip_suffix(".bin") else {
+        return false;
+    };
+    // Parsing also accepts uppercase, which storage never writes.
+    ContentHash::from_hex(hex).is_ok_and(|hash| hash.as_hex() == hex && hash.shard_dirs() == (ab.to_owned(), cd.to_owned()))
+}
+
+/// Whether this can be the `<ab>` or `<cd>` of a [`blob_path`].
+pub(crate) fn is_shard_name(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Remove everything under `<root>/<account_id>`.
@@ -50,5 +77,58 @@ mod tests {
     fn account_root_is_root_slash_id() {
         let p = account_root(Path::new("/data/raw"), 7);
         assert_eq!(p, Path::new("/data/raw/7"));
+    }
+
+    #[test]
+    fn account_dir_is_accepted_only_as_storage_writes_it() {
+        for id in [1, 7, i64::MAX as u64] {
+            let root = account_root(Path::new("raw"), id);
+            assert_eq!(parse_account_dir(root.file_name().unwrap()), Some(id));
+        }
+        for name in [
+            "",
+            "0",
+            "007",
+            "+7",
+            "-7",
+            " 7",
+            "7 ",
+            "7.0",
+            "0x7",
+            "٧",
+            "A_7",
+            "text",
+            "9223372036854775808",
+            "18446744073709551615",
+            "99999999999999999999",
+        ] {
+            assert_eq!(parse_account_dir(OsStr::new(name)), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn shard_name_is_two_lowercase_hex_digits() {
+        for name in ["00", "2c", "ff"] {
+            assert!(is_shard_name(name), "{name:?}");
+        }
+        for name in ["", "2", "2cf", "2C", "2g", "+2", "é"] {
+            assert!(!is_shard_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn blob_name_is_accepted_only_as_storage_writes_it() {
+        let path = blob_path(Path::new("raw"), 7, &ContentHash::compute(b"hello"));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(is_blob_name("2c", "f2", name));
+
+        assert!(!is_blob_name("2c", "f3", name), "wrong folder");
+        assert!(!is_blob_name("2d", "f2", name), "wrong folder");
+        assert!(!is_blob_name("2c", "f2", &name.to_uppercase()));
+        assert!(!is_blob_name("2c", "f2", &name.replace("2cf", "2CF")));
+        assert!(!is_blob_name("2c", "f2", name.trim_end_matches(".bin")));
+        assert!(!is_blob_name("2c", "f2", &format!("{name}.bak")));
+        assert!(!is_blob_name("2c", "f2", &format!(".{name}.tmp")));
+        assert!(!is_blob_name("2c", "f2", "2cf2.bin"));
     }
 }

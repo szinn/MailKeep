@@ -11,3 +11,14 @@ pub enum StorageInitError {
     #[error("data directory {path} is not writable: {source}")]
     NotWritable { path: PathBuf, source: std::io::Error },
 }
+
+/// Errors from `open_filesystem_storage_scan`. Never crosses a core trait.
+#[derive(thiserror::Error, Debug)]
+pub enum StorageOpenError {
+    /// There is no storage at `path`: it, or a folder it must hold, is missing.
+    #[error("Storage not found at {path}")]
+    NotFound { path: PathBuf },
+
+    #[error("checking storage directory {path}: {source}")]
+    Unreadable { path: PathBuf, source: std::io::Error },
+}

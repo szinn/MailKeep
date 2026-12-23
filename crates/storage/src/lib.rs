@@ -1,25 +1,34 @@
 //! Filesystem adapter implementing `mk_core::storage` traits.
 //!
-//! `create_filesystem_storage` is the only public factory — it creates the
-//! data directory layout, validates writability, and returns both storage
-//! services with a shared cipher.
+//! `create_filesystem_storage` creates the data directory layout, validates
+//! writability, and returns both storage services with a shared cipher.
+//! `open_filesystem_storage_scan` opens existing storage to list what it holds,
+//! without a key and without changing anything.
 
 mod atomic;
 mod attachment;
 mod error;
 mod path;
 mod raw;
+mod scan;
 
 use std::{path::Path, sync::Arc};
 
-pub use error::StorageInitError;
+pub use error::{StorageInitError, StorageOpenError};
 use mk_core::{
     crypto::CipherService,
     storage::{AttachmentStorageService, RawStorageService},
 };
+pub use scan::open_filesystem_storage_scan;
 use tokio::fs;
 
 use crate::{attachment::FilesystemAttachmentStorage, raw::FilesystemRawStorage};
+
+const RAW_DIR: &str = "raw";
+const ATTACHMENTS_DIR: &str = "attachments";
+
+/// Written directly under each root at startup, and removed at once.
+const WRITE_TEST_FILE: &str = ".mailkeep-write-test";
 
 /// Bundle returned by `create_filesystem_storage`.
 pub struct FilesystemStorage {
@@ -38,8 +47,8 @@ pub async fn create_filesystem_storage(data_dir: &Path, cipher_service: Arc<dyn 
         source,
     })?;
 
-    let raw_root = data_dir.join("raw");
-    let attachment_root = data_dir.join("attachments");
+    let raw_root = data_dir.join(RAW_DIR);
+    let attachment_root = data_dir.join(ATTACHMENTS_DIR);
 
     fs::create_dir_all(&raw_root).await.map_err(|source| StorageInitError::CreateDir {
         path: raw_root.clone(),
@@ -60,7 +69,7 @@ pub async fn create_filesystem_storage(data_dir: &Path, cipher_service: Arc<dyn 
 }
 
 async fn probe_writable(dir: &Path) -> Result<(), StorageInitError> {
-    let probe = dir.join(".mailkeep-write-test");
+    let probe = dir.join(WRITE_TEST_FILE);
     match fs::write(&probe, b"ok").await {
         Ok(()) => {
             let _ = fs::remove_file(&probe).await;
