@@ -3,9 +3,10 @@
 //! async-imap's own `uid_search`, `uid_fetch` and `list` end at the server's
 //! final answer without looking at it, so a refusal, or a closed connection,
 //! looks like an empty result. That lost mail (MK-43). Everything here returns
-//! an error instead. Each ends at once when its token is cancelled.
+//! an error instead. Each ends at once when its token is cancelled, except
+//! [`log_out`], which has a time limit instead.
 
-use std::{collections::BTreeSet, fmt::Debug, io};
+use std::{collections::BTreeSet, fmt::Debug, io, time::Duration};
 
 use async_imap::{
     Session,
@@ -15,8 +16,13 @@ use async_imap::{
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use mk_core::message::MessageFlags;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
+
+use crate::limits::in_seconds;
 
 /// Any stream an IMAP session can run over.
 pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Debug + Send {}
@@ -41,13 +47,22 @@ pub(crate) enum CommandError {
 }
 
 impl CommandError {
-    fn from_io(error: &io::Error) -> Self {
+    pub(crate) fn from_io(error: &io::Error) -> Self {
         // async-imap reports an answer it can't parse as `Other`, with the
         // answer in the text. That can be somebody's mail, so leave it out.
         if error.kind() == io::ErrorKind::Other {
             Self::Disconnected("the server sent an answer that couldn't be read".into())
         } else {
             Self::Disconnected(format!("the connection closed: {error}"))
+        }
+    }
+}
+
+impl From<async_imap::error::Error> for CommandError {
+    fn from(error: async_imap::error::Error) -> Self {
+        match error {
+            async_imap::error::Error::Io(e) => Self::from_io(&e),
+            other => Self::Disconnected(other.to_string()),
         }
     }
 }
@@ -96,13 +111,15 @@ impl MessageLimit {
     }
 }
 
+/// The server's text in an answer.
+pub(crate) fn reason_given<'a>(outcome: &'a Outcome<'_>) -> &'a str {
+    outcome.information.as_deref().unwrap_or("no reason given")
+}
+
 impl<'a, T: Transport> Answers<'a, T> {
     async fn request(session: &'a mut Session<T>, cancel: &CancellationToken, command: &str) -> Result<Self, CommandError> {
         let sent = cancel.run_until_cancelled(session.run_command(command)).await;
-        let tag = sent.ok_or(CommandError::Cancelled)?.map_err(|e| match e {
-            async_imap::error::Error::Io(e) => CommandError::from_io(&e),
-            other => CommandError::Disconnected(other.to_string()),
-        })?;
+        let tag = sent.ok_or(CommandError::Cancelled)??;
         Ok(Self {
             session,
             cancel: cancel.clone(),
@@ -139,7 +156,7 @@ impl<'a, T: Transport> Answers<'a, T> {
                 Response::Done { tag, status, outcome } if *tag == self.tag => {
                     return match status {
                         Status::Ok => Ok(None),
-                        _ => Err(CommandError::Refused(outcome.information.as_deref().unwrap_or("no reason given").to_string())),
+                        _ => Err(CommandError::Refused(reason_given(outcome).to_string())),
                     };
                 }
                 Response::Data { status: Status::Bye, outcome } => {
@@ -149,7 +166,7 @@ impl<'a, T: Transport> Answers<'a, T> {
                     status: Status::No | Status::Bad,
                     outcome,
                 } if !limited => {
-                    let text = outcome.information.as_deref().unwrap_or("no reason given");
+                    let text = reason_given(outcome);
                     tracing::warn!(text, "IMAP server warning");
                     self.warning = Some(text.to_string());
                 }
@@ -249,6 +266,15 @@ pub(crate) async fn list<T: Transport>(session: &mut Session<T>, cancel: &Cancel
         return Err(CommandError::Failed("the server listed no folders".into()));
     }
     Ok(names)
+}
+
+/// Says goodbye, for at most `limit`. By then the work is done, so a failure is
+/// only worth logging.
+pub(crate) async fn log_out<T: Transport>(session: &mut Session<T>, limit: Duration) -> Result<(), CommandError> {
+    match timeout(limit, session.logout()).await {
+        Ok(answer) => Ok(answer?),
+        Err(_) => Err(CommandError::Disconnected(format!("no answer within {}", in_seconds(limit)))),
+    }
 }
 
 /// What a search found.

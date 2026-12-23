@@ -1,4 +1,5 @@
-//! A scripted IMAP server for tests, spoken to over an in-memory stream, and a
+//! A scripted IMAP server for tests, spoken to over an in-memory stream or, to
+//! test connecting, over TLS on a local port, and a
 //! [`TestArchive`] that records what a sync stored and saved.
 //!
 //! By default the server answers correctly from its folders. A test's script
@@ -19,13 +20,23 @@ use mk_core::{
     Error, RepositoryError,
     account::AccountId,
     folder::{FolderBuilder, FolderId, FolderToken, MockFolderService},
-    imap::FolderConfig,
+    imap::{FolderConfig, ImapServerConfig, TlsMode},
     ingest::{IngestRequest, IngestResult, IngestService},
     message::{Message, MessageAttachment, MessageFlags, MessageId, MessageService, MessageToken, ParsedMessage, RecordedMessage},
     types::ContentHash,
     unreadable::{UnreadableMessage, UnreadableMessageService, retry_delay},
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
+    sign::{CertifiedKey, SingleCertAndKey},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
+    net::{TcpListener, TcpStream},
+};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{
     Event, Metadata, Subscriber,
@@ -34,12 +45,16 @@ use tracing::{
     subscriber::DefaultGuard,
 };
 
-use crate::{folder_sync::SyncContext, limits::Limits, status::TaskStatus};
+use crate::{commands::Transport, folder_sync::SyncContext, limits::Limits, status::TaskStatus};
 
 pub(crate) type TestSession = Session<DuplexStream>;
 
 /// The UIDs in each folder.
 pub(crate) type Folders = BTreeMap<String, BTreeSet<u32>>;
+
+/// Returns the answer to `LOGIN`. Separate from [`Script`], since most scripts
+/// answer whatever they get.
+type LoginScript = Box<dyn FnMut() -> Reply + Send>;
 
 /// Returns the answer to a command, or `None` for the correct one.
 type Script = Box<dyn FnMut(&mut Folders, &Command) -> Option<Reply> + Send>;
@@ -76,6 +91,8 @@ pub(crate) struct Reply {
     /// Untagged answers, each ending in CRLF.
     untagged: String,
     end: End,
+    /// How long the server takes before it sends any of it.
+    delay: Duration,
 }
 
 enum End {
@@ -90,6 +107,7 @@ impl Reply {
         Self {
             untagged: untagged.into(),
             end: End::Tagged(end.into()),
+            delay: Duration::ZERO,
         }
     }
 
@@ -98,6 +116,7 @@ impl Reply {
         Self {
             untagged: untagged.into(),
             end: End::Close,
+            delay: Duration::ZERO,
         }
     }
 
@@ -107,7 +126,12 @@ impl Reply {
         Self {
             untagged: untagged.into(),
             end: End::Stall,
+            delay: Duration::ZERO,
         }
+    }
+
+    pub(crate) fn after(self, delay: Duration) -> Self {
+        Self { delay, ..self }
     }
 }
 
@@ -185,6 +209,7 @@ pub(crate) fn hang_up_after(limit: usize) -> impl FnMut(&mut Folders, &Command) 
 struct State {
     folders: Folders,
     script: Script,
+    login: LoginScript,
     sends_uidnext: bool,
     commands: Vec<String>,
     connections: usize,
@@ -199,6 +224,7 @@ impl TestServer {
         Self(Arc::new(Mutex::new(State {
             folders: folders.into_iter().map(|(name, uids)| (name.to_string(), uids.collect())).collect(),
             script: Box::new(|_, _| None),
+            login: Box::new(|| Reply::tagged("", "OK")),
             sends_uidnext: true,
             commands: vec![],
             connections: 0,
@@ -208,6 +234,10 @@ impl TestServer {
 
     pub(crate) fn script(&self, script: impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send + 'static) {
         self.0.lock().unwrap().script = Box::new(script);
+    }
+
+    pub(crate) fn answer_login(&self, login: impl FnMut() -> Reply + Send + 'static) {
+        self.0.lock().unwrap().login = Box::new(login);
     }
 
     pub(crate) fn omit_uidnext(&self) {
@@ -238,12 +268,58 @@ impl TestServer {
             }
             state.connections
         };
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(self.clone().serve(server, connection));
-        Ok(Client::new(client).login("alice", "pw").await.map_err(|(e, _)| e).unwrap())
+        Ok(self.client(connection).login("alice", "pw").await.map_err(|(e, _)| e).unwrap())
     }
 
-    async fn serve(self, stream: DuplexStream, connection: usize) {
+    /// A client that hasn't signed in yet.
+    pub(crate) fn client(&self, connection: usize) -> Client<DuplexStream> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(self.clone().serve(server, connection));
+        Client::new(client)
+    }
+
+    /// Listens on a real port, with TLS from the start or after `STARTTLS`.
+    /// Clients need [`any_server_config`].
+    pub(crate) async fn listen(&self, tls: TlsMode) -> ImapServerConfig {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = self.clone();
+        tokio::spawn(async move {
+            let mut connection = 0;
+            loop {
+                connection += 1;
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(server.clone().serve_tls(stream, tls, connection));
+            }
+        });
+        ImapServerConfig {
+            host: "127.0.0.1".into(),
+            port,
+            tls,
+        }
+    }
+
+    async fn serve_tls(self, mut stream: TcpStream, tls: TlsMode, connection: usize) {
+        const GREETING: &[u8] = b"* OK ready\r\n";
+
+        if tls == TlsMode::StartTls {
+            stream.write_all(GREETING).await.unwrap();
+            let mut plain = BufReader::new(stream);
+            let mut line = String::new();
+            plain.read_line(&mut line).await.unwrap();
+            let tag = line.strip_suffix(" STARTTLS\r\n").unwrap();
+            plain.write_all(format!("{tag} OK begin\r\n").as_bytes()).await.unwrap();
+            stream = plain.into_inner();
+        }
+        // The client may give up at any time.
+        let Ok(mut stream) = tls_acceptor().accept(stream).await else { return };
+        if tls == TlsMode::Tls && stream.write_all(GREETING).await.is_err() {
+            return;
+        }
+        self.serve(stream, connection).await;
+    }
+
+    async fn serve(self, stream: impl Transport, connection: usize) {
         let (reader, mut writer) = tokio::io::split(stream);
         let mut lines = BufReader::new(reader).lines();
         let mut selected = String::new();
@@ -261,6 +337,9 @@ impl TestServer {
             if text == "IDLE" {
                 idle_tag = tag;
             }
+            if !reply.delay.is_zero() {
+                tokio::time::sleep(reply.delay).await;
+            }
             if writer.write_all(out.as_bytes()).await.is_err() || close {
                 break;
             }
@@ -272,7 +351,7 @@ impl TestServer {
 impl State {
     fn answer(&mut self, text: &str, selected: &mut String, connection: usize) -> Reply {
         if text.starts_with("LOGIN") {
-            return Reply::tagged("", "OK");
+            return (self.login)();
         }
         self.commands.push(text.to_string());
         if let Some(name) = text.strip_prefix("SELECT ") {
@@ -330,6 +409,72 @@ impl State {
         } else {
             Reply::tagged("", "OK")
         }
+    }
+}
+
+/// Speaks TLS with a certificate that is no certificate at all, which only
+/// [`any_server_config`] accepts.
+fn tls_acceptor() -> TlsAcceptor {
+    // A fixed Ed25519 key in PKCS #8: this header, and then the key's 32 bytes.
+    let mut key = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec();
+    key.extend([7; 32]);
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let key = provider.key_provider.load_private_key(PrivatePkcs8KeyDer::from(key).into()).unwrap();
+    let certified = CertifiedKey::new(vec![CertificateDer::from(b"test".to_vec())], key);
+    let config = ServerConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+    TlsAcceptor::from(Arc::new(config))
+}
+
+/// Trusts any server.
+pub(crate) fn any_server_config() -> Arc<ClientConfig> {
+    let config = ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyServer))
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+#[derive(Debug)]
+struct AnyServer;
+
+impl ServerCertVerifier for AnyServer {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
     }
 }
 
@@ -565,6 +710,7 @@ impl TestArchive {
             cancel: CancellationToken::new(),
             limits: Limits {
                 goodbye: Duration::from_millis(100),
+                ..Limits::default()
             },
         }
     }

@@ -27,7 +27,7 @@ use mk_core::{
     unreadable::UnreadableMessageService,
 };
 use rustls::ClientConfig;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -35,7 +35,7 @@ use crate::{
     commands::{self, Transport},
     connect::{connect_and_login, production_client_config},
     folder_sync::SyncContext,
-    limits::Limits,
+    limits::{Limits, in_seconds},
     status::{TaskStatus, account_status, not_running_status},
     sync::{idle_task, poll_task},
 };
@@ -256,23 +256,35 @@ async fn remote_folders<T: Transport>(session: &mut Session<T>) -> Result<Vec<Re
     Ok(entries.into_iter().map(remote_folder).collect())
 }
 
+/// [`remote_folders`], for at most `limit`. A list that is cut short is an
+/// error too.
+async fn list_in_time<T: Transport>(session: &mut Session<T>, server: &ImapServerConfig, limit: Duration) -> Result<Vec<RemoteFolder>, Error> {
+    timeout(limit, remote_folders(session)).await.unwrap_or_else(|_| {
+        let ImapServerConfig { host, port, .. } = server;
+        Err(Error::Infrastructure(format!(
+            "listing the folders of {host}:{port} timed out after {}",
+            in_seconds(limit)
+        )))
+    })
+}
+
 #[async_trait]
 impl ImapPort for ImapAdapter {
     async fn test_connection(&self, server: &ImapServerConfig, creds: &ImapCredentials) -> Result<(), Error> {
-        let mut session = connect_and_login(server, creds, self.tls_config.clone()).await?;
+        let mut session = connect_and_login(server, creds, self.tls_config.clone(), self.limits).await?;
         // Best-effort logout; a successful login already proves connectivity.
-        if let Err(e) = session.logout().await {
-            tracing::debug!(?e, "IMAP logout failed after test_connection");
+        if let Err(error) = commands::log_out(&mut session, self.limits.goodbye).await {
+            tracing::debug!(%error, "IMAP logout failed after test_connection");
         }
         Ok(())
     }
 
     async fn list_folders(&self, server: &ImapServerConfig, creds: &ImapCredentials) -> Result<Vec<RemoteFolder>, Error> {
-        let mut session = connect_and_login(server, creds, self.tls_config.clone()).await?;
+        let mut session = connect_and_login(server, creds, self.tls_config.clone(), self.limits).await?;
 
-        let out = remote_folders(&mut session).await?;
-        if let Err(e) = session.logout().await {
-            tracing::debug!(?e, "IMAP logout failed after list_folders");
+        let out = list_in_time(&mut session, server, self.limits.listing).await?;
+        if let Err(error) = commands::log_out(&mut session, self.limits.goodbye).await {
+            tracing::debug!(%error, "IMAP logout failed after list_folders");
         }
         Ok(out)
     }
@@ -358,7 +370,7 @@ mod tests {
     use super::*;
     use crate::{
         folder_sync::{SyncMemory, sync_folder},
-        test_server::{Reply, TestArchive, TestServer, in_time},
+        test_server::{Command, Folders, Reply, TestArchive, TestServer, any_server_config, in_time},
     };
 
     #[test]
@@ -476,6 +488,218 @@ mod tests {
         .await;
     }
 
+    // --- Limits ---
+
+    fn creds() -> ImapCredentials {
+        ImapCredentials {
+            username: "alice".into(),
+            password: SecretString::from("pw"),
+        }
+    }
+
+    /// An adapter that accepts the test server's certificate.
+    fn adapter_with(limits: Limits) -> ImapAdapter {
+        ImapAdapter {
+            tls_config: any_server_config(),
+            limits,
+            ..ImapAdapter::probe()
+        }
+    }
+
+    /// A server that sends `greeting`, answers `STARTTLS` if it `starts_tls`,
+    /// and then says nothing.
+    async fn silent_server(tls: TlsMode, greeting: &'static str, starts_tls: bool) -> ImapServerConfig {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = socket.write_all(greeting.as_bytes()).await;
+                    if starts_tls {
+                        let mut command = [0; 1024];
+                        let length = socket.read(&mut command).await.unwrap();
+                        let command = std::str::from_utf8(&command[..length]).unwrap();
+                        let tag = command.split(' ').next().unwrap();
+                        socket.write_all(format!("{tag} OK begin\r\n").as_bytes()).await.unwrap();
+                    }
+                    wait_for_disconnect(socket).await;
+                });
+            }
+        });
+        ImapServerConfig {
+            host: "127.0.0.1".into(),
+            port,
+            tls,
+        }
+    }
+
+    /// Long enough that a busy machine still gets to the step that stalls.
+    const LONG_ENOUGH: Duration = Duration::from_secs(2);
+
+    #[tokio::test]
+    async fn a_silent_server_fails_a_test_and_a_folder_listing_in_time() {
+        const GREETING: &str = "* OK ready\r\n";
+        let adapter = adapter_with(Limits {
+            connect: LONG_ENOUGH,
+            ..Limits::default()
+        });
+        let check = async |tls, greeting, starts_tls, step| {
+            let (server, creds) = (silent_server(tls, greeting, starts_tls).await, creds());
+            let expected = format!("{step} 127.0.0.1:{} timed out after 2 seconds in total", server.port);
+
+            let (tested, listed) = tokio::join!(adapter.test_connection(&server, &creds), adapter.list_folders(&server, &creds));
+
+            for error in [tested.unwrap_err(), listed.unwrap_err()] {
+                assert!(matches!(&error, Error::Infrastructure(text) if *text == expected), "{error:?}");
+            }
+        };
+        // At once, to wait only once.
+        in_time(async {
+            tokio::join!(
+                check(TlsMode::Tls, "", false, "the TLS handshake with"),
+                check(TlsMode::StartTls, "", false, "waiting for the greeting of"),
+                check(TlsMode::StartTls, GREETING, false, "STARTTLS with"),
+                check(TlsMode::StartTls, GREETING, true, "the TLS handshake with"),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_sign_in_fails_in_time() {
+        let adapter = adapter_with(Limits {
+            connect: LONG_ENOUGH,
+            ..Limits::default()
+        });
+        let check = async |tls| {
+            let server = TestServer::new([]);
+            server.answer_login(|| Reply::stall(""));
+            let config = server.listen(tls).await;
+
+            let error = adapter.test_connection(&config, &creds()).await.unwrap_err();
+
+            let expected = format!("signing in to 127.0.0.1:{} timed out after 2 seconds in total", config.port);
+            assert!(matches!(&error, Error::Infrastructure(text) if *text == expected), "{error:?}");
+        };
+        in_time(async { tokio::join!(check(TlsMode::Tls), check(TlsMode::StartTls)) }).await;
+    }
+
+    #[tokio::test]
+    async fn a_timeout_closes_the_connection() {
+        for tls in [TlsMode::Tls, TlsMode::StartTls] {
+            in_time(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut server = params_for(&listener, &[]).server;
+                server.tls = tls;
+                let adapter = adapter_with(Limits {
+                    connect: Duration::from_millis(100),
+                    ..Limits::default()
+                });
+
+                adapter.test_connection(&server, &creds()).await.unwrap_err();
+
+                let (connection, _) = listener.accept().await.unwrap();
+                wait_for_disconnect(connection).await;
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_sign_in_is_a_validation_error() {
+        in_time(async {
+            let server = TestServer::new([]);
+            server.answer_login(|| Reply::tagged("", "NO rejected"));
+            let config = server.listen(TlsMode::Tls).await;
+            let adapter = adapter_with(Limits::default());
+
+            let tested = adapter.test_connection(&config, &creds()).await.unwrap_err();
+            let listed = adapter.list_folders(&config, &creds()).await.unwrap_err();
+
+            assert!(matches!(tested, Error::Validation(_)), "{tested:?}");
+            assert!(matches!(listed, Error::Validation(_)), "{listed:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_goodbye_does_not_change_a_good_result() {
+        let adapter = adapter_with(Limits {
+            goodbye: Duration::from_millis(50),
+            ..Limits::default()
+        });
+        for tls in [TlsMode::Tls, TlsMode::StartTls] {
+            for goodbye in [|| Reply::stall(""), || Reply::close(""), || Reply::tagged("", "BAD no")] {
+                in_time(async {
+                    let server = TestServer::new([("INBOX", 1..=1)]);
+                    server.script(move |_, command| (command.text == "LOGOUT").then(goodbye));
+                    let config = server.listen(tls).await;
+
+                    adapter.test_connection(&config, &creds()).await.unwrap();
+                    assert_eq!(server.take_commands(), ["LOGOUT"]);
+
+                    let folders = adapter.list_folders(&config, &creds()).await.unwrap();
+                    assert_eq!(folders.iter().map(|folder| folder.path.as_str()).collect::<Vec<_>>(), ["INBOX"]);
+                    assert_eq!(server.take_commands(), ["LIST \"\" *", "LOGOUT"]);
+                })
+                .await;
+            }
+        }
+    }
+
+    /// Whether or not some folders have arrived.
+    #[tokio::test(start_paused = true)]
+    async fn a_folder_listing_that_stalls_is_an_error() {
+        for part in ["", "* LIST () \"/\" \"INBOX\"\r\n"] {
+            // Longer than the limit. Time is paused.
+            tokio::time::timeout(Duration::from_mins(1), async {
+                let server = TestServer::new([]);
+                server.script(move |_: &mut Folders, _: &Command| Some(Reply::stall(part)));
+                let mut session = server.connect().await.unwrap();
+                let config = ImapServerConfig {
+                    host: "mail.example.com".into(),
+                    port: 993,
+                    tls: TlsMode::Tls,
+                };
+                let started = tokio::time::Instant::now();
+
+                let error = list_in_time(&mut session, &config, Limits::default().listing).await.unwrap_err();
+
+                assert!(
+                    matches!(&error, Error::Infrastructure(text) if text == "listing the folders of mail.example.com:993 timed out after 30 seconds"),
+                    "{error:?}"
+                );
+                assert_eq!(started.elapsed().as_secs(), 30);
+            })
+            .await
+            .expect("the listing hung");
+        }
+    }
+
+    /// Together they take longer than either limit.
+    #[tokio::test]
+    async fn the_time_for_listing_starts_after_signing_in() {
+        const SLOW: Duration = Duration::from_secs(1);
+        in_time(async {
+            let server = TestServer::new([]);
+            server.answer_login(|| Reply::tagged("", "OK").after(SLOW));
+            server.script(|_, command| {
+                let list = command.text.starts_with("LIST");
+                list.then(|| Reply::tagged("* LIST () \"/\" \"INBOX\"\r\n", "OK").after(SLOW))
+            });
+            let config = server.listen(TlsMode::Tls).await;
+            let adapter = adapter_with(Limits {
+                connect: Duration::from_millis(1_800),
+                listing: Duration::from_millis(1_800),
+                ..Limits::default()
+            });
+
+            assert_eq!(adapter.list_folders(&config, &creds()).await.unwrap().len(), 1);
+        })
+        .await;
+    }
+
     /// Reads until the client goes away.
     async fn wait_for_disconnect(mut socket: TcpStream) {
         let mut buf = [0u8; 1024];
@@ -495,10 +719,7 @@ mod tests {
                 port: listener.local_addr().unwrap().port(),
                 tls: TlsMode::Tls,
             },
-            credentials: ImapCredentials {
-                username: "alice".into(),
-                password: SecretString::from("pw"),
-            },
+            credentials: creds(),
             folders: (1..).zip(folders).map(folder).collect(),
             account_label: "test".into(),
         }
@@ -574,6 +795,31 @@ mod tests {
                     wait_for_disconnect(connection).await;
                 }
                 assert_eq!(adapter.tracked_accounts().await, [] as [u64; 0]);
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_sign_in_does_not_hold_up_a_stop() {
+        for tls in [TlsMode::Tls, TlsMode::StartTls] {
+            in_time(async {
+                let server = TestServer::new([]);
+                let (asked, mut signing_in) = tokio::sync::mpsc::unbounded_channel();
+                server.answer_login(move || {
+                    asked.send(()).unwrap();
+                    Reply::stall("")
+                });
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut params = params_for(&listener, &[("INBOX", true), ("Sent", false)]);
+                params.server = server.listen(tls).await;
+                let adapter = adapter_with(Limits::default());
+                adapter.start_account(ACCOUNT, params).await.unwrap();
+                for _ in 0..2 {
+                    signing_in.recv().await.unwrap();
+                }
+
+                assert!(adapter.stop_account(ACCOUNT).await.unwrap());
             })
             .await;
         }

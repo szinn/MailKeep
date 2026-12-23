@@ -26,7 +26,7 @@ use mk_core::{
 use rustls::ClientConfig;
 
 use crate::{
-    commands::Transport,
+    commands::{Transport, log_out},
     connect::connect_and_login,
     folder_sync::{ConnectionState, SyncContext, SyncMemory, sync_folder},
 };
@@ -86,14 +86,20 @@ impl From<Error> for PassFailure {
     }
 }
 
-/// Connects, unless or until the sync is cancelled.
+/// Connects, unless or until the sync is cancelled. If connecting fails at that
+/// very moment, for example because it timed out, cancelling wins, so that it
+/// isn't counted as a failure.
 async fn connect_unless_cancelled<T, C, F>(connect: &C, context: &SyncContext) -> Result<Session<T>, Error>
 where
     T: Transport,
     C: Fn() -> F + Send + Sync,
     F: Future<Output = Result<Session<T>, Error>> + Send,
 {
-    context.cancel.run_until_cancelled(connect()).await.unwrap_or(Err(Error::Cancelled))
+    // Boxed because it is large, and only needed until the task is connected.
+    match context.cancel.run_until_cancelled(Box::pin(connect())).await {
+        Some(connected) if !context.cancel.is_cancelled() => connected,
+        _ => Err(Error::Cancelled),
+    }
 }
 
 /// Poll-sync an account's folders on its own connection.
@@ -121,7 +127,7 @@ pub(crate) async fn poll_task(
     let (mut memory, mut retries) = (SyncMemory::default(), Retries::default());
 
     loop {
-        let connect = || connect_and_login(&server, &creds, tls.clone());
+        let connect = || connect_and_login(&server, &creds, tls.clone(), context.limits);
         let Some(wait) = poll_pass(connect, &context, &folders, poll_interval, &mut memory, &mut retries).await else {
             break;
         };
@@ -183,7 +189,7 @@ pub(crate) async fn idle_task(context: SyncContext, server: ImapServerConfig, cr
     let (mut memory, mut retries) = (SyncMemory::default(), Retries::default());
 
     while !context.cancel.is_cancelled() {
-        let connect = || connect_and_login(&server, &creds, tls.clone());
+        let connect = || connect_and_login(&server, &creds, tls.clone(), context.limits);
         let Some(wait) = idle_pass(connect, &context, &folder, &mut memory, &mut retries).await else {
             break;
         };
@@ -372,9 +378,12 @@ where
     }
     // Best-effort logout; failure here is benign.
     if let Some(mut session) = session
-        && let Some(Err(e)) = context.cancel.run_until_cancelled(session.logout()).await
+        && let Some(Err(error)) = context.cancel.run_until_cancelled(log_out(&mut session, context.limits.goodbye)).await
     {
-        tracing::debug!(account, ?e, "IMAP logout failed after poll pass");
+        tracing::debug!(account, %error, "IMAP logout failed after poll pass");
+    }
+    if context.cancel.is_cancelled() {
+        return Err(Error::Cancelled.into());
     }
     first_error.map_or(Ok(()), |error| Err(PassFailure { error, progressed }))
 }
@@ -382,13 +391,19 @@ where
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use mk_core::{ErrorKind, imap::SyncState};
-    use tokio::io::DuplexStream;
+    use mk_core::{
+        ErrorKind,
+        imap::{SyncState, TlsMode},
+    };
+    use secrecy::SecretString;
+    use tokio::{io::DuplexStream, net::TcpListener};
 
     use super::*;
     use crate::{
         status::account_status,
-        test_server::{Command, Folders, Logs, Reply, TestArchive, TestServer, cancel_when_idle, folder, hang_up_after, in_time, message, stall_on},
+        test_server::{
+            Command, Folders, Logs, Reply, TestArchive, TestServer, any_server_config, cancel_when_idle, folder, hang_up_after, in_time, message, stall_on,
+        },
     };
 
     #[test]
@@ -837,6 +852,22 @@ mod tests {
         }
     }
 
+    /// Otherwise it would count as a failure.
+    #[tokio::test]
+    async fn cancelling_wins_over_a_timeout_at_the_same_moment() {
+        for idle in [false, true] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            let context = archive.context();
+
+            let connect = || async {
+                tokio::task::yield_now().await;
+                context.cancel.cancel();
+                Err::<Session<DuplexStream>, _>(Error::Infrastructure("timed out".into()))
+            };
+            cancelled_pass(idle, &server, &context, connect).await;
+        }
+    }
+
     #[tokio::test]
     async fn cancelling_ends_a_stalled_reconnect() {
         let (server, archive) = (three_folders(), TestArchive::default());
@@ -873,20 +904,42 @@ mod tests {
         }
     }
 
-    /// The pass was complete.
+    /// Whether the pass was complete until then, or a folder failed.
     #[tokio::test]
     async fn cancelling_ends_a_stalled_logout() {
-        let (server, archive) = (three_folders(), TestArchive::default());
-        let context = archive.context();
-        server.script(stall_on("LOGOUT", &context.cancel));
+        for refused in [false, true] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            let context = archive.context();
+            let mut stall = stall_on("LOGOUT", &context.cancel);
+            server.script(move |folders, command| {
+                let refuse = refused && command.is_fetch() && command.folder == "Archive";
+                stall(folders, command).or_else(|| refuse.then(|| Reply::tagged("", REFUSED)))
+            });
 
-        let folders = [folder(1, "Archive")];
-        in_time(sync_all(|| server.connect(), &context, &folders, &mut SyncMemory::default()))
-            .await
-            .unwrap();
+            let folders = [folder(1, "Archive"), folder(2, "Drafts")];
+            let pass = in_time(sync_all(|| server.connect(), &context, &folders, &mut SyncMemory::default())).await;
 
-        assert!(context.cancel.is_cancelled());
-        assert!(archive.synced(1));
+            assert!(context.cancel.is_cancelled());
+            let error = pass.unwrap_err().error;
+            assert!(matches!(error, Error::Cancelled), "{error:?}");
+            assert_eq!((archive.synced(1), archive.synced(2)), (!refused, true));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_logout_does_not_fail_a_complete_pass() {
+        for (goodbye, limited) in [(|| Reply::stall("")) as fn() -> Reply, || Reply::close("")].into_iter().zip([true, false]) {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            server.script(move |_, command| (command.text == "LOGOUT").then(goodbye));
+            let started = tokio::time::Instant::now();
+
+            pass(&server, &archive).await.unwrap();
+
+            assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (true, true, true));
+            let limit = archive.context().limits.goodbye;
+            assert_eq!(started.elapsed() >= limit, limited);
+            assert!(started.elapsed() < limit * 2);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1153,6 +1206,43 @@ mod tests {
             let (server, archive) = (three_folders(), TestArchive::default());
             server.limit_connections(0);
             Task::new(idle, &server, &archive, &["Archive"]).assert_stuck().await;
+        }
+    }
+
+    /// The server accepts connections and then says nothing.
+    #[tokio::test]
+    async fn a_connection_that_times_out_is_an_ordinary_failure() {
+        for idle in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = ImapServerConfig {
+                host: "127.0.0.1".into(),
+                port,
+                tls: TlsMode::Tls,
+            };
+            let creds = ImapCredentials {
+                username: "alice".into(),
+                password: SecretString::from("pw"),
+            };
+            let mut context = TestArchive::default().context();
+            context.limits.connect = Duration::from_millis(20);
+            let folders = [folder(1, "Archive")];
+            let (mut memory, mut retries) = (SyncMemory::default(), Retries::default());
+
+            for (n, delay) in (1..).zip([5, 10, 20, 40, 80, 160]) {
+                let connect = || connect_and_login(&server, &creds, any_server_config(), context.limits);
+                let wait = if idle {
+                    in_time(Box::pin(idle_pass(connect, &context, &folders[0], &mut memory, &mut retries))).await
+                } else {
+                    in_time(Box::pin(poll_pass(connect, &context, &folders, POLL_INTERVAL, &mut memory, &mut retries))).await
+                };
+
+                assert_eq!(wait, Some(Duration::from_secs(delay)));
+                let status = account_status(std::slice::from_ref(&context.status)).await;
+                assert_eq!(status.state == SyncState::Error, n >= 5, "idle {idle}, failure {n}");
+                let error = status.last_error.unwrap();
+                assert!(error.contains(&format!("127.0.0.1:{port} timed out after")), "{error}");
+            }
         }
     }
 
