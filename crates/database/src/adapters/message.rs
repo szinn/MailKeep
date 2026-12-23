@@ -10,7 +10,7 @@ use mk_core::{
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
-    ColumnTrait, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    ColumnTrait, EntityTrait, ExprTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
     sea_query::{Expr, NullOrdering},
 };
 
@@ -300,11 +300,11 @@ impl MessageRepository for MessageRepositoryAdapter {
         }
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
         let id_list: Vec<i64> = ids.iter().map(|id| *id as i64).collect();
-        // Bulk UPDATE bypasses the `before_save` version hook; that is fine
-        // here since `indexed` is an internal watermark, not a
-        // user-visible field.
+        // Bulk UPDATE bypasses the `before_save` hook, so raise `version` here.
+        // `updated_at` stays: the message itself didn't change.
         prelude::Messages::update_many()
             .col_expr(messages::Column::Indexed, Expr::value(true))
+            .col_expr(messages::Column::Version, Expr::col(messages::Column::Version).add(1))
             .filter(messages::Column::Id.is_in(id_list))
             .exec(transaction)
             .await
@@ -315,11 +315,12 @@ impl MessageRepository for MessageRepositoryAdapter {
     async fn reset_all_indexed(&self, transaction: &dyn Transaction) -> Result<u64, Error> {
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
         // Unfiltered bulk UPDATE flips every row's watermark back to false so
-        // the drain re-indexes the entire corpus. Portable across all backends
-        // (no raw SQL); bypasses the `before_save` version hook, which is fine
-        // for this internal-only flag.
+        // the indexer goes through the entire corpus again. As in
+        // `mark_indexed`, it bypasses the `before_save` hook, so raise
+        // `version` here and leave `updated_at`.
         let result = prelude::Messages::update_many()
             .col_expr(messages::Column::Indexed, Expr::value(false))
+            .col_expr(messages::Column::Version, Expr::col(messages::Column::Version).add(1))
             .exec(transaction)
             .await
             .map_err(handle_dberr)?;
@@ -646,6 +647,44 @@ mod tests {
         let mut expected = vec![m1, m2, m3];
         expected.sort_unstable();
         assert_eq!(after, expected, "all rows are unindexed again after reset");
+    }
+
+    #[tokio::test]
+    async fn mark_indexed_raises_version_of_targeted_rows_only() {
+        let svc = setup().await;
+        let user_id = make_user(&svc, "alice", "alice@example.com").await;
+        let account_id = make_account(&svc, user_id, "example.com").await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.message_repository();
+        let target = repo.create(&*tx, new_row(account_id, "<target@example.com>")).await.unwrap();
+        let other = repo.create(&*tx, new_row(account_id, "<other@example.com>")).await.unwrap();
+
+        repo.mark_indexed(&*tx, &[target.id]).await.unwrap();
+
+        let marked = repo.find_by_id_for_account(&*tx, account_id, target.id).await.unwrap().unwrap();
+        assert_eq!(marked.version, target.version + 1);
+        assert_eq!(marked.updated_at, target.updated_at);
+        let untouched = repo.find_by_id_for_account(&*tx, account_id, other.id).await.unwrap().unwrap();
+        assert_eq!(untouched.version, other.version);
+    }
+
+    #[tokio::test]
+    async fn reset_all_indexed_raises_version_of_every_row() {
+        let svc = setup().await;
+        let user_id = make_user(&svc, "alice", "alice@example.com").await;
+        let account_id = make_account(&svc, user_id, "example.com").await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.message_repository();
+        let first = repo.create(&*tx, new_row(account_id, "<first@example.com>")).await.unwrap();
+        let second = repo.create(&*tx, new_row(account_id, "<second@example.com>")).await.unwrap();
+
+        repo.reset_all_indexed(&*tx).await.unwrap();
+
+        for before in [first, second] {
+            let after = repo.find_by_id_for_account(&*tx, account_id, before.id).await.unwrap().unwrap();
+            assert_eq!(after.version, before.version + 1);
+            assert_eq!(after.updated_at, before.updated_at);
+        }
     }
 
     #[tokio::test]
