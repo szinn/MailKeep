@@ -4,7 +4,7 @@ use mk_core::{CoreServices, types::Capability, user::NewUser};
 #[cfg(feature = "server")]
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
-    crate::server::{AuthSession, clear_sso_and_end_sessions, delete_user_and_end_sessions},
+    crate::server::{AuthSession, change_password_and_end_sessions, clear_sso_and_end_sessions, delete_user_and_end_sessions},
     std::{collections::HashSet, sync::Arc},
 };
 
@@ -145,6 +145,8 @@ pub(crate) async fn admin_create_user(
     Ok(user.token.to_string())
 }
 
+/// Updates a user. A new password signs them out everywhere, except from the
+/// caller's current session when they set their own.
 #[post(
     "/api/v1/admin/users/update",
     auth_session: axum::Extension<AuthSession>,
@@ -201,13 +203,19 @@ pub(crate) async fn admin_update_user(
 
     if let Some(pw) = password.filter(|p| !p.is_empty()) {
         user.password_hash = mk_core::user::User::encrypt_password(pw).map_err(to_server_err)?;
-        let is_self = mk_core::user::UserToken::new(actor.id()).to_string() == token;
-        if !is_self {
+        // Compare ids, because more than one token string can parse to an id.
+        let keep_session = if user.id == actor.id() {
+            Some(auth_session.session.get_session_id())
+        } else {
             user.change_password_on_login = true;
-        }
+            None
+        };
+        change_password_and_end_sessions(&core_services, auth_session.session.get_store(), &actor.username, user, keep_session.as_deref())
+            .await
+            .map_err(to_server_err)?;
+    } else {
+        core_services.user_service.update_user(user).await.map_err(to_server_err)?;
     }
-
-    core_services.user_service.update_user(user).await.map_err(to_server_err)?;
 
     Ok(())
 }

@@ -25,7 +25,7 @@ pub(crate) mod oidc;
 pub(crate) mod session_pool;
 
 pub(crate) use oidc::OidcClientCell;
-pub(crate) use session_pool::{AuthSession, BackendSessionPool, clear_sso_and_end_sessions, delete_user_and_end_sessions};
+pub(crate) use session_pool::{AuthSession, BackendSessionPool, change_password_and_end_sessions, clear_sso_and_end_sessions, delete_user_and_end_sessions};
 
 pub(crate) mod auth_user;
 pub(crate) mod events;

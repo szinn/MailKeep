@@ -62,7 +62,7 @@ pub(crate) async fn clear_sso_and_end_sessions(
 ) -> Result<(), Error> {
     let first_ids = core_services.user_service.clear_oidc_identity(user.id).await?;
     tracing::info!(actor = %actor, target = %user.username, user_id = user.id, "Cleared SSO link");
-    end_remaining_sessions(core_services, session_store, user.id, &first_ids).await
+    end_remaining_sessions(core_services, session_store, user.id, &first_ids, None).await
 }
 
 /// Deletes a user and ends all of their sessions.
@@ -79,12 +79,40 @@ pub(crate) async fn delete_user_and_end_sessions(
     let first_ids = core_services.user_service.delete_user(user.id).await?;
     tracing::info!(actor = %actor, target = %user.username, user_id = user.id, "Deleted user");
     // A failure has already been logged.
-    let _ = end_remaining_sessions(core_services, session_store, user.id, &first_ids).await;
+    let _ = end_remaining_sessions(core_services, session_store, user.id, &first_ids, None).await;
     Ok(())
 }
 
-/// Finishes ending a user's sessions, after a first pass has deleted the rows
-/// of `first_ids`.
+/// Saves a user whose password has changed and ends their sessions: all of
+/// them, or all but `keep_session`.
+///
+/// `user` already carries the new password hash. `actor` is the username
+/// recorded in the audit log, which is written as soon as the password is
+/// changed, even if ending the sessions then fails.
+///
+/// `keep_session` is the current session of a user changing their own
+/// password. This then succeeds once the password is changed, because trying
+/// again with the old password can't work. Without it, as when an admin sets
+/// the password, a failure to finish ending the sessions is returned so that
+/// the admin can save again.
+pub(crate) async fn change_password_and_end_sessions(
+    core_services: &CoreServices,
+    session_store: &SessionStore<BackendSessionPool>,
+    actor: &str,
+    user: User,
+    keep_session: Option<&str>,
+) -> Result<(), Error> {
+    let user_id = user.id;
+    let target = user.username.clone();
+    let first_ids = core_services.user_service.update_user_and_delete_sessions(user, keep_session).await?;
+    tracing::info!(actor = %actor, target = %target, user_id, "Changed password");
+    let ended = end_remaining_sessions(core_services, session_store, user_id, &first_ids, keep_session).await;
+    // A failure has already been logged.
+    if keep_session.is_some() { Ok(()) } else { ended }
+}
+
+/// Finishes ending a user's sessions, apart from `keep_session`, after a first
+/// pass has deleted the rows of `first_ids`.
 ///
 /// `axum_session` keeps live sessions in memory and writes them back to the
 /// database, so each deleted session is also evicted from `session_store`.
@@ -99,10 +127,14 @@ async fn end_remaining_sessions(
     session_store: &SessionStore<BackendSessionPool>,
     user_id: UserId,
     first_ids: &[String],
+    keep_session: Option<&str>,
 ) -> Result<(), Error> {
     evict_sessions(session_store, first_ids);
 
-    let second_pass = core_services.auth_service.delete_by_user_id(user_id).await;
+    let second_pass = match keep_session {
+        Some(keep_id) => core_services.auth_service.delete_by_user_id_except(user_id, keep_id).await,
+        None => core_services.auth_service.delete_by_user_id(user_id).await,
+    };
     // A session loaded just before the first delete can be back in memory
     // without a row, so the first ids are evicted again whatever the result.
     evict_sessions(session_store, first_ids);
@@ -221,7 +253,7 @@ impl HasPermission<BackendSessionPool> for AuthUser {
 mod tests {
     use std::{
         collections::{HashMap, HashSet},
-        sync::Mutex,
+        sync::{LazyLock, Mutex},
     };
 
     use axum::{
@@ -241,7 +273,6 @@ mod tests {
         create_services,
         repository::testing::default_repository_service_builder,
         test_support::default_external_services_builder,
-        types::Capabilities,
         user::{UserToken, repository::user::MockUserRepository},
     };
     use tokio::{sync::Notify, task::JoinHandle};
@@ -280,24 +311,32 @@ mod tests {
     const BOB: UserId = 2;
     const CAROL: UserId = 3;
 
-    /// In-memory sessions table, with hooks for pausing it at the points where
-    /// a concurrent request can race with ending sessions.
+    /// Everyone's starting password.
+    const PASSWORD: &str = "old password";
+    const NEW_PASSWORD: &str = "new password";
+
+    /// Hashed once, because hashing is slow by design.
+    static PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| User::encrypt_password(PASSWORD).unwrap());
+
+    /// In-memory users and sessions tables, with hooks for pausing at the
+    /// points where a concurrent request can race with ending sessions.
     #[derive(Default)]
     struct FakeDb {
         rows: Mutex<HashMap<String, NewSession>>,
         /// Runs once, after the next `load` has read its row.
         after_load: Mutex<Option<BoxFuture<'static, ()>>>,
-        /// Saved once, straight after the first `delete_by_user_id`.
+        /// Saved once, straight after the first delete of a user's sessions.
         late_save: Mutex<Option<NewSession>>,
-        /// Runs once, before the second `delete_by_user_id`.
+        /// Runs once, before the second delete of a user's sessions.
         before_second_delete: Mutex<Option<BoxFuture<'static, ()>>>,
-        /// Makes the second `delete_by_user_id` fail.
+        /// Makes the second delete of a user's sessions fail.
         fail_second_delete: Mutex<bool>,
+        /// Counts the deletes of a user's sessions.
         deletes: Mutex<usize>,
         /// Users whose SSO link was cleared.
         cleared_links: Mutex<Vec<UserId>>,
-        /// Capabilities that replace a user's starting ones.
-        role_changes: Mutex<HashMap<UserId, Capabilities>>,
+        /// Users that have changed since the start.
+        changed_users: Mutex<HashMap<UserId, User>>,
         removed_users: Mutex<HashSet<UserId>>,
         /// Makes the next user lookup fail.
         fail_next_lookup: Mutex<bool>,
@@ -307,17 +346,40 @@ mod tests {
         /// Alice starts as an Admin, Bob as an ordinary user and Carol as a
         /// Super Admin.
         fn user(&self, id: UserId) -> Option<User> {
+            if self.removed_users.lock().unwrap().contains(&id) {
+                return None;
+            }
+            if let Some(user) = self.changed_users.lock().unwrap().get(&id) {
+                return Some(user.clone());
+            }
             let (name, capabilities) = match id {
                 ALICE => ("alice", HashSet::from([Capability::Admin])),
                 BOB => ("bob", HashSet::new()),
                 CAROL => ("carol", HashSet::from([Capability::SuperAdmin])),
                 _ => panic!("unexpected user id {id}"),
             };
-            if self.removed_users.lock().unwrap().contains(&id) {
-                return None;
+            Some(User::fake(id, name, PASSWORD_HASH.as_str(), format!("{name}@example.com"), capabilities))
+        }
+
+        /// Changes a user directly, as test setup.
+        fn edit_user(&self, id: UserId, edit: impl FnOnce(&mut User)) {
+            let mut user = self.user(id).unwrap();
+            edit(&mut user);
+            self.changed_users.lock().unwrap().insert(id, user);
+        }
+
+        /// Saves a user as the real repository does, rejecting a stale version.
+        fn update_user(&self, user: User) -> Result<User, Error> {
+            let stored = self.user(user.id).ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
+            if stored.version != user.version {
+                return Err(Error::RepositoryError(RepositoryError::Conflict));
             }
-            let capabilities = self.role_changes.lock().unwrap().get(&id).cloned().unwrap_or(capabilities);
-            Some(User::fake(id, name, "hash", format!("{name}@example.com"), capabilities))
+            let user = User {
+                version: user.version + 1,
+                ..user
+            };
+            self.changed_users.lock().unwrap().insert(user.id, user.clone());
+            Ok(user)
         }
 
         fn session_ids(&self, user_id: UserId) -> Vec<String> {
@@ -339,7 +401,8 @@ mod tests {
             row.map(to_session)
         }
 
-        async fn delete_by_user_id(&self, user_id: UserId) -> Result<Vec<String>, Error> {
+        /// Deletes a user's sessions, apart from `keep_id`.
+        async fn delete_user_sessions(&self, user_id: UserId, keep_id: Option<String>) -> Result<Vec<String>, Error> {
             let is_second = {
                 let mut deletes = self.deletes.lock().unwrap();
                 *deletes += 1;
@@ -354,7 +417,8 @@ mod tests {
                     return Err(Error::RepositoryError(RepositoryError::Database("second delete failed".into())));
                 }
             }
-            let ids = self.session_ids(user_id);
+            let mut ids = self.session_ids(user_id);
+            ids.retain(|id| Some(id) != keep_id.as_ref());
             self.rows.lock().unwrap().retain(|id, _| !ids.contains(id));
             if let Some(session) = self.late_save.lock().unwrap().take() {
                 self.store(session);
@@ -397,7 +461,12 @@ mod tests {
         let fake = db.clone();
         repo.expect_delete_by_user_id().returning(move |_, user_id| {
             let fake = fake.clone();
-            Box::pin(async move { fake.delete_by_user_id(user_id).await })
+            Box::pin(async move { fake.delete_user_sessions(user_id, None).await })
+        });
+        let fake = db.clone();
+        repo.expect_delete_by_user_id_except().returning(move |_, user_id, keep_id| {
+            let (fake, keep_id) = (fake.clone(), keep_id.to_owned());
+            Box::pin(async move { fake.delete_user_sessions(user_id, Some(keep_id)).await })
         });
         repo
     }
@@ -417,6 +486,11 @@ mod tests {
         repo.expect_list_users().returning(move |_, _, _| {
             let users = [ALICE, BOB, CAROL].into_iter().filter_map(|id| fake.user(id)).collect();
             Box::pin(async move { Ok(users) })
+        });
+        let fake = db.clone();
+        repo.expect_update_user().returning(move |_, user| {
+            let result = fake.update_user(user);
+            Box::pin(async move { result })
         });
         let fake = db.clone();
         repo.expect_clear_oidc_identity().returning(move |_, id| {
@@ -515,6 +589,31 @@ mod tests {
         async fn try_delete(&self, cookie: &str, user_id: UserId) -> (StatusCode, String) {
             let args = serde_json::json!({ "token": UserToken::new(user_id).to_string() });
             self.call("/api/v1/admin/users/delete", cookie, args).await
+        }
+
+        /// Calls `admin_update_user` with the given role and returns its
+        /// status and body.
+        async fn try_admin_update(&self, cookie: &str, token: &str, role: &[&str], password: Option<&str>) -> (StatusCode, String) {
+            let args = serde_json::json!({
+                "token": token,
+                "full_name": "New Name",
+                "email": "new@example.com",
+                "password": password,
+                "capabilities": role,
+            });
+            self.call("/api/v1/admin/users/update", cookie, args).await
+        }
+
+        /// Sets Bob's password as an admin and returns the status and body.
+        async fn try_reset_bob(&self, cookie: &str) -> (StatusCode, String) {
+            self.try_admin_update(cookie, &UserToken::new(BOB).to_string(), &[], Some(NEW_PASSWORD)).await
+        }
+
+        /// Calls the profile page's `change_password` and returns its status
+        /// and body.
+        async fn try_change_password(&self, cookie: &str, current: &str) -> (StatusCode, String) {
+            let args = serde_json::json!({ "current": current, "new_password": NEW_PASSWORD });
+            self.call("/api/v1/profile/change-password", cookie, args).await
         }
 
         /// Sends a request that writes its session row, from memory if the
@@ -799,6 +898,187 @@ mod tests {
         assert_eq!(app.whoami(&carol).await, "carol");
     }
 
+    // ─── change_password_and_end_sessions ────────────────────────────────────
+
+    #[tokio::test]
+    async fn admin_reset_ends_only_that_users_sessions() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let bob_laptop = app.sign_in(BOB).await;
+        let bob_phone = app.sign_in(BOB).await;
+        let carol = app.sign_in(CAROL).await;
+        assert_eq!(app.whoami(&bob_laptop).await, "bob");
+        assert_eq!(app.whoami(&bob_phone).await, "bob");
+
+        let (status, body) = app.try_reset_bob(&alice).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bob = db.user(BOB).unwrap();
+        assert!(bob.check_password(NEW_PASSWORD));
+        assert!(bob.change_password_on_login);
+        assert_eq!(db.session_ids(BOB), Vec::<String>::new());
+        // Saving first, while a session left in memory could still be written
+        // back.
+        app.save(&bob_laptop).await;
+        app.save(&bob_phone).await;
+        assert_eq!(db.session_ids(BOB), Vec::<String>::new());
+        assert_eq!(app.whoami(&bob_laptop).await, "anonymous");
+        assert_eq!(app.whoami(&bob_phone).await, "anonymous");
+        assert_eq!(app.whoami(&alice).await, "alice");
+        assert_eq!(app.whoami(&carol).await, "carol");
+    }
+
+    #[tokio::test]
+    async fn admin_edit_without_a_password_keeps_sessions() {
+        // An empty password also means no change.
+        for password in [None, Some("")] {
+            let db = Arc::new(FakeDb::default());
+            let app = TestApp::start(&db).await;
+            let alice = app.sign_in(ALICE).await;
+            let bob_laptop = app.sign_in(BOB).await;
+            let bob_phone = app.sign_in(BOB).await;
+
+            let (status, body) = app.try_admin_update(&alice, &UserToken::new(BOB).to_string(), &[], password).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let bob = db.user(BOB).unwrap();
+            assert_eq!(bob.full_name, "New Name");
+            assert_eq!(bob.password_hash, *PASSWORD_HASH);
+            assert!(!bob.change_password_on_login);
+            assert_eq!(*db.deletes.lock().unwrap(), 0);
+            assert_eq!(app.whoami(&bob_laptop).await, "bob");
+            assert_eq!(app.whoami(&bob_phone).await, "bob");
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_change_ends_only_the_other_sessions() {
+        let db = Arc::new(FakeDb::default());
+        db.edit_user(BOB, |user| user.change_password_on_login = true);
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let bob_laptop = app.sign_in(BOB).await;
+        let bob_phone = app.sign_in(BOB).await;
+
+        let (status, body) = app.try_change_password(&bob_laptop, PASSWORD).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bob = db.user(BOB).unwrap();
+        assert!(bob.check_password(NEW_PASSWORD));
+        assert!(!bob.change_password_on_login);
+        assert_eq!(db.session_ids(BOB).len(), 1);
+        app.save(&bob_phone).await;
+        app.save(&bob_laptop).await;
+        assert_eq!(db.session_ids(BOB).len(), 1);
+        assert_eq!(app.whoami(&bob_phone).await, "anonymous");
+        assert_eq!(app.whoami(&bob_laptop).await, "bob");
+        assert_eq!(app.whoami(&alice).await, "alice");
+        // The kept session is the one in the database too.
+        let app = TestApp::start(&db).await;
+        assert_eq!(app.whoami(&bob_laptop).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn profile_change_ends_another_session_saved_after_first_delete() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let bob_phone = app.sign_in(BOB).await;
+        // A request that was already saving this session writes its row back.
+        let row = db.rows.lock().unwrap().values().find(|s| s.user_id == Some(BOB)).cloned().unwrap();
+        let bob_laptop = app.sign_in(BOB).await;
+        *db.late_save.lock().unwrap() = Some(row);
+
+        let (status, body) = app.try_change_password(&bob_laptop, PASSWORD).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(db.session_ids(BOB).len(), 1);
+        assert_eq!(app.whoami(&bob_phone).await, "anonymous");
+        assert_eq!(app.whoami(&bob_laptop).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn profile_change_with_a_wrong_password_changes_nothing() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let bob_laptop = app.sign_in(BOB).await;
+        let bob_phone = app.sign_in(BOB).await;
+
+        let (status, body) = app.try_change_password(&bob_laptop, "wrong password").await;
+
+        assert_ne!(status, StatusCode::OK);
+        assert!(body.contains("Current password is incorrect"), "{body}");
+        assert!(db.changed_users.lock().unwrap().is_empty());
+        assert_eq!(*db.deletes.lock().unwrap(), 0);
+        assert_eq!(app.whoami(&bob_laptop).await, "bob");
+        assert_eq!(app.whoami(&bob_phone).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn setting_your_own_password_in_settings_keeps_the_current_session() {
+        let token = UserToken::new(CAROL).to_string();
+        // Parsing drops the top bit of the first digit, so this is also
+        // Carol's token.
+        let other_spelling = token.replacen("U_Y", "U_T", 1);
+        assert_ne!(other_spelling, token);
+        assert_eq!(other_spelling.parse::<UserToken>().unwrap().id(), CAROL);
+
+        for token in [token, other_spelling] {
+            let db = Arc::new(FakeDb::default());
+            let app = TestApp::start(&db).await;
+            let carol_laptop = app.sign_in(CAROL).await;
+            let carol_phone = app.sign_in(CAROL).await;
+
+            let (status, body) = app.try_admin_update(&carol_laptop, &token, &["SuperAdmin"], Some(NEW_PASSWORD)).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let carol = db.user(CAROL).unwrap();
+            assert!(carol.check_password(NEW_PASSWORD));
+            assert!(!carol.change_password_on_login);
+            app.save(&carol_phone).await;
+            app.save(&carol_laptop).await;
+            assert_eq!(db.session_ids(CAROL).len(), 1);
+            assert_eq!(app.whoami(&carol_phone).await, "anonymous");
+            assert_eq!(app.whoami(&carol_laptop).await, "carol");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_reset_reports_a_failed_second_delete_and_can_be_repeated() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let bob = app.sign_in(BOB).await;
+        *db.fail_second_delete.lock().unwrap() = true;
+
+        let (status, body) = app.try_reset_bob(&alice).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("second delete failed"), "{body}");
+        assert!(db.user(BOB).unwrap().check_password(NEW_PASSWORD));
+        assert_eq!(app.whoami(&bob).await, "anonymous");
+
+        let (status, body) = app.try_reset_bob(&alice).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn profile_change_succeeds_when_second_delete_fails() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let bob_laptop = app.sign_in(BOB).await;
+        let bob_phone = app.sign_in(BOB).await;
+        *db.fail_second_delete.lock().unwrap() = true;
+
+        let (status, body) = app.try_change_password(&bob_laptop, PASSWORD).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(*db.deletes.lock().unwrap(), 2);
+        assert!(db.user(BOB).unwrap().check_password(NEW_PASSWORD));
+        assert_eq!(app.whoami(&bob_phone).await, "anonymous");
+        assert_eq!(app.whoami(&bob_laptop).await, "bob");
+    }
+
     // ─── auth_config ─────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -809,7 +1089,7 @@ mod tests {
         let (status, body) = app.list_users(&alice).await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
-        db.role_changes.lock().unwrap().insert(ALICE, HashSet::new());
+        db.edit_user(ALICE, |user| user.capabilities = HashSet::new());
 
         let (status, body) = app.list_users(&alice).await;
         assert_ne!(status, StatusCode::OK);

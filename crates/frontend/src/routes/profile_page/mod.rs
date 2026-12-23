@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 #[cfg(feature = "server")]
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
-    crate::server::AuthSession,
+    crate::server::{AuthSession, change_password_and_end_sessions},
     mk_core::{CoreServices, types::EmailAddress, user::User},
     std::sync::Arc,
 };
@@ -87,6 +87,8 @@ async fn update_profile(full_name: String, email: String) -> Result<(), ServerFn
     Ok(())
 }
 
+/// Changes the caller's password, completing any pending forced change, and
+/// ends their other sessions.
 #[post(
     "/api/v1/profile/change-password",
     auth_session: axum::Extension<AuthSession>,
@@ -97,11 +99,11 @@ async fn change_password(current: String, new_password: String) -> Result<(), Se
         return Err(ServerFnError::new("New password must not be empty"));
     }
 
-    let user_id = authenticated_user(&auth_session)?.id();
+    let actor = authenticated_user(&auth_session)?;
 
     let existing = core_services
         .user_service
-        .find_by_id(user_id)
+        .find_by_id(actor.id())
         .await
         .map_err(to_server_err)?
         .ok_or_else(|| ServerFnError::new("User not found"))?;
@@ -112,16 +114,19 @@ async fn change_password(current: String, new_password: String) -> Result<(), Se
 
     let new_hash = User::encrypt_password(&new_password).map_err(to_server_err)?;
 
-    core_services
-        .user_service
-        .update_user(User {
+    change_password_and_end_sessions(
+        &core_services,
+        auth_session.session.get_store(),
+        &actor.username,
+        User {
             password_hash: new_hash,
+            change_password_on_login: false,
             ..existing
-        })
-        .await
-        .map_err(to_server_err)?;
-
-    Ok(())
+        },
+        Some(&auth_session.session.get_session_id()),
+    )
+    .await
+    .map_err(to_server_err)
 }
 
 #[component]
