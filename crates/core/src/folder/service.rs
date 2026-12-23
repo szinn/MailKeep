@@ -26,7 +26,10 @@ pub trait FolderService: Send + Sync {
 
     async fn set_idle_enabled(&self, folder_id: FolderId, idle_enabled: bool) -> Result<(), Error>;
 
-    async fn record_sync_progress(&self, folder_id: FolderId, uidvalidity: u32, last_uid: u32, last_synced_at: DateTime<Utc>) -> Result<(), Error>;
+    /// Save how far a folder's sync has got. `last_synced_at` is `None` while
+    /// a pass is still running or has failed, which keeps the previous time:
+    /// only a complete pass counts as synced.
+    async fn record_sync_progress(&self, folder_id: FolderId, uidvalidity: u32, last_uid: u32, last_synced_at: Option<DateTime<Utc>>) -> Result<(), Error>;
 
     async fn delete_folder(&self, folder_id: FolderId) -> Result<(), Error>;
 
@@ -84,7 +87,7 @@ impl FolderService for FolderServiceImpl {
             .await)
     }
 
-    async fn record_sync_progress(&self, folder_id: FolderId, uidvalidity: u32, last_uid: u32, last_synced_at: DateTime<Utc>) -> Result<(), Error> {
+    async fn record_sync_progress(&self, folder_id: FolderId, uidvalidity: u32, last_uid: u32, last_synced_at: Option<DateTime<Utc>>) -> Result<(), Error> {
         with_transaction!(self, folder_repository, |tx| folder_repository
             .update_sync_state(tx, folder_id, uidvalidity, last_uid, last_synced_at)
             .await)
@@ -237,13 +240,13 @@ mod tests {
         let mut repo = MockFolderRepository::new();
         repo.expect_update_sync_state()
             .withf(move |_tx, folder_id, uidvalidity, last_uid, last_synced_at| {
-                *folder_id == 5 && *uidvalidity == 100 && *last_uid == 999 && *last_synced_at == when
+                *folder_id == 5 && *uidvalidity == 100 && *last_uid == 999 && *last_synced_at == Some(when)
             })
             .times(1)
             .returning(|_, _, _, _, _| Box::pin(async { Ok(()) }));
 
         let svc = setup_with_folder_repo(repo);
-        svc.record_sync_progress(5, 100, 999, when).await.unwrap();
+        svc.record_sync_progress(5, 100, 999, Some(when)).await.unwrap();
     }
 
     #[tokio::test]

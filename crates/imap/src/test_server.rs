@@ -1,0 +1,397 @@
+//! A scripted IMAP server for tests, spoken to over an in-memory stream, and a
+//! [`TestArchive`] that records what a sync stored and saved.
+//!
+//! By default the server answers correctly from its folders. A test's script
+//! can replace any answer.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    ops::RangeInclusive,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_imap::{Client, Session};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use mk_core::{
+    Error,
+    account::AccountId,
+    folder::{FolderId, MockFolderService},
+    imap::FolderConfig,
+    ingest::{IngestRequest, IngestResult, IngestService},
+    message::{Message, MessageAttachment, MessageFlags, MessageId, MessageService, MessageToken, ParsedMessage, RecordedMessage},
+    types::ContentHash,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+use crate::{folder_sync::SyncContext, sync::initial_status};
+
+pub(crate) type TestSession = Session<DuplexStream>;
+
+/// The UIDs in each folder.
+pub(crate) type Folders = BTreeMap<String, BTreeSet<u32>>;
+
+/// Returns the answer to a command, or `None` for the correct one.
+type Script = Box<dyn FnMut(&mut Folders, &Command) -> Option<Reply> + Send>;
+
+/// One command from the client.
+pub(crate) struct Command {
+    /// Without the tag, e.g. `UID FETCH 1:200 (UID ...)`.
+    pub text: String,
+    /// The selected folder, or the one being selected.
+    pub folder: String,
+    /// The UIDs asked for by `UID FETCH` or `UID SEARCH`.
+    pub uids: RangeInclusive<u32>,
+}
+
+impl Command {
+    pub(crate) fn is_fetch(&self) -> bool {
+        self.text.starts_with("UID FETCH")
+    }
+
+    /// The UIDs asked for that `folders` has, without `except`.
+    pub(crate) fn messages_except(&self, folders: &Folders, except: RangeInclusive<u32>) -> String {
+        folders[&self.folder]
+            .range(self.uids.clone())
+            .filter(|uid| !except.contains(uid))
+            .map(|uid| message(*uid))
+            .collect()
+    }
+}
+
+/// What the server sends back.
+pub(crate) struct Reply {
+    /// Untagged answers, each ending in CRLF.
+    untagged: String,
+    end: End,
+}
+
+enum End {
+    Tagged(String),
+    Close,
+}
+
+impl Reply {
+    /// Ends with a tagged answer such as `NO too busy`.
+    pub(crate) fn tagged(untagged: impl Into<String>, end: impl Into<String>) -> Self {
+        Self {
+            untagged: untagged.into(),
+            end: End::Tagged(end.into()),
+        }
+    }
+
+    /// Closes the connection after `untagged`.
+    pub(crate) fn close(untagged: impl Into<String>) -> Self {
+        Self {
+            untagged: untagged.into(),
+            end: End::Close,
+        }
+    }
+}
+
+/// A name as an IMAP quoted string.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('\\', r"\\").replace('"', "\\\""))
+}
+
+fn unquote(string: &str) -> String {
+    let mut chars = string.strip_prefix('"').unwrap().strip_suffix('"').unwrap().chars();
+    let mut name = String::new();
+    while let Some(c) = chars.next() {
+        name.push(if c == '\\' { chars.next().unwrap() } else { c });
+    }
+    name
+}
+
+/// Fails a test that hangs.
+pub(crate) async fn in_time<F: Future>(test: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(10), test).await.expect("the test hung")
+}
+
+/// The FETCH answer that delivers message `uid`.
+pub(crate) fn message(uid: u32) -> String {
+    let body = format!("Subject: {uid}\r\n\r\nhi");
+    format!(
+        "* {uid} FETCH (UID {uid} FLAGS (\\Seen) INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" BODY[] {{{}}}\r\n{body})\r\n",
+        body.len()
+    )
+}
+
+struct State {
+    folders: Folders,
+    script: Script,
+    sends_uidnext: bool,
+    commands: Vec<String>,
+    connections: usize,
+    max_connections: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct TestServer(Arc<Mutex<State>>);
+
+impl TestServer {
+    pub(crate) fn new<const N: usize>(folders: [(&str, RangeInclusive<u32>); N]) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            folders: folders.into_iter().map(|(name, uids)| (name.to_string(), uids.collect())).collect(),
+            script: Box::new(|_, _| None),
+            sends_uidnext: true,
+            commands: vec![],
+            connections: 0,
+            max_connections: usize::MAX,
+        })))
+    }
+
+    pub(crate) fn script(&self, script: impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send + 'static) {
+        self.0.lock().unwrap().script = Box::new(script);
+    }
+
+    pub(crate) fn omit_uidnext(&self) {
+        self.0.lock().unwrap().sends_uidnext = false;
+    }
+
+    /// Refuses connections after the first `max`.
+    pub(crate) fn limit_connections(&self, max: usize) {
+        self.0.lock().unwrap().max_connections = max;
+    }
+
+    /// Connections accepted and refused so far.
+    pub(crate) fn connections(&self) -> usize {
+        self.0.lock().unwrap().connections
+    }
+
+    /// The commands received since the last call.
+    pub(crate) fn take_commands(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap().commands)
+    }
+
+    pub(crate) async fn connect(&self) -> Result<TestSession, Error> {
+        {
+            let mut state = self.0.lock().unwrap();
+            state.connections += 1;
+            if state.connections > state.max_connections {
+                return Err(Error::Infrastructure("connection refused".into()));
+            }
+        };
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(self.clone().serve(server));
+        Ok(Client::new(client).login("alice", "pw").await.map_err(|(e, _)| e).unwrap())
+    }
+
+    async fn serve(self, stream: DuplexStream) {
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut lines = BufReader::new(reader).lines();
+        let mut selected = String::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let (tag, text) = line.split_once(' ').unwrap();
+            let reply = self.0.lock().unwrap().answer(text, &mut selected);
+            let (out, close) = match reply.end {
+                End::Tagged(end) => (format!("{}{tag} {end}\r\n", reply.untagged), false),
+                End::Close => (reply.untagged, true),
+            };
+            if writer.write_all(out.as_bytes()).await.is_err() || close {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    }
+}
+
+impl State {
+    fn answer(&mut self, text: &str, selected: &mut String) -> Reply {
+        if text.starts_with("LOGIN") {
+            return Reply::tagged("", "OK");
+        }
+        self.commands.push(text.to_string());
+        if let Some(name) = text.strip_prefix("SELECT ") {
+            *selected = unquote(name);
+        }
+        let command = Command {
+            text: text.to_string(),
+            folder: selected.clone(),
+            uids: self.requested_uids(text, selected),
+        };
+        (self.script)(&mut self.folders, &command).unwrap_or_else(|| self.correct_answer(&command))
+    }
+
+    fn requested_uids(&self, text: &str, selected: &str) -> RangeInclusive<u32> {
+        let Some(range) = text.strip_prefix("UID SEARCH UID ").or_else(|| text.strip_prefix("UID FETCH ")) else {
+            return 0..=0;
+        };
+        let range = range.split(' ').next().unwrap();
+        let (first, last) = range.split_once(':').unwrap_or((range, range));
+        let first: u32 = first.parse().unwrap();
+        // `*` is the highest UID in use, and a range works in either order.
+        let highest = || self.folders[selected].last().copied().unwrap_or(0);
+        let last = if last == "*" { highest() } else { last.parse().unwrap() };
+        first.min(last)..=first.max(last)
+    }
+
+    fn correct_answer(&self, command: &Command) -> Reply {
+        let uids = self.folders.get(&command.folder);
+        if command.text.starts_with("SELECT") {
+            let Some(uids) = uids else {
+                return Reply::tagged("", "NO no such folder");
+            };
+            let mut out = format!("* {} EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n", uids.len());
+            if self.sends_uidnext {
+                write!(out, "* OK [UIDNEXT {}] next\r\n", uids.last().unwrap_or(&0) + 1).unwrap();
+            }
+            Reply::tagged(out, "OK selected")
+        } else if command.text.starts_with("UID SEARCH") {
+            let mut out = "* SEARCH".to_string();
+            for uid in uids.unwrap().range(command.uids.clone()) {
+                write!(out, " {uid}").unwrap();
+            }
+            Reply::tagged(out + "\r\n", "OK searched")
+        } else if command.is_fetch() {
+            Reply::tagged(command.messages_except(&self.folders, 0..=0), "OK fetched")
+        } else if command.text.starts_with("LIST") {
+            let mut out = String::new();
+            for name in self.folders.keys() {
+                write!(out, "* LIST () \"/\" {}\r\n", quoted(name)).unwrap();
+            }
+            Reply::tagged(out, "OK listed")
+        } else {
+            Reply::tagged("", "OK")
+        }
+    }
+}
+
+/// A saved position: the folder, its UIDVALIDITY, the UID, and whether "last
+/// synced" was updated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Saved {
+    pub folder: FolderId,
+    pub uidvalidity: u32,
+    pub uid: u32,
+    pub synced: bool,
+}
+
+#[derive(Default)]
+struct Records {
+    stored: Vec<(FolderId, u32)>,
+    saved: Vec<Saved>,
+    fails_to_store: Option<u32>,
+}
+
+/// Stands in for storage and the database.
+#[derive(Clone, Default)]
+pub(crate) struct TestArchive(Arc<Mutex<Records>>);
+
+impl TestArchive {
+    /// Makes storing message `uid` fail.
+    pub(crate) fn fail_to_store(&self, uid: Option<u32>) {
+        self.0.lock().unwrap().fails_to_store = uid;
+    }
+
+    /// The stored UIDs of a folder, in order and without repeats.
+    pub(crate) fn stored(&self, folder: FolderId) -> Vec<u32> {
+        let records = self.0.lock().unwrap();
+        let uids: BTreeSet<u32> = records.stored.iter().filter(|(id, _)| *id == folder).map(|(_, uid)| *uid).collect();
+        uids.into_iter().collect()
+    }
+
+    pub(crate) fn saved(&self) -> Vec<Saved> {
+        self.0.lock().unwrap().saved.clone()
+    }
+
+    /// The folder's last saved position, or 0.
+    pub(crate) fn position(&self, folder: FolderId) -> u32 {
+        self.saved().iter().rev().find(|saved| saved.folder == folder).map_or(0, |saved| saved.uid)
+    }
+
+    /// Whether the folder's "last synced" was ever updated.
+    pub(crate) fn synced(&self, folder: FolderId) -> bool {
+        self.saved().iter().any(|saved| saved.folder == folder && saved.synced)
+    }
+
+    pub(crate) fn context(&self) -> SyncContext {
+        let mut folders = MockFolderService::new();
+        let records = self.0.clone();
+        folders.expect_record_sync_progress().returning(move |folder, uidvalidity, uid, synced_at| {
+            records.lock().unwrap().saved.push(Saved {
+                folder,
+                uidvalidity,
+                uid,
+                synced: synced_at.is_some(),
+            });
+            Ok(())
+        });
+        SyncContext {
+            account_id: 1,
+            account_label: "test".into(),
+            ingest: Arc::new(self.clone()),
+            folders: Arc::new(folders),
+            messages: Arc::new(self.clone()),
+            status: Arc::new(tokio::sync::Mutex::new(initial_status())),
+        }
+    }
+}
+
+/// A polled folder last synced up to `last_uid`.
+pub(crate) fn folder(id: FolderId, path: &str, last_uid: u32) -> FolderConfig {
+    FolderConfig {
+        id,
+        path: path.into(),
+        idle_enabled: false,
+        uidvalidity: Some(1),
+        last_uid,
+    }
+}
+
+#[async_trait]
+impl IngestService for TestArchive {
+    async fn ingest_raw(&self, request: IngestRequest) -> Result<IngestResult, Error> {
+        let mut records = self.0.lock().unwrap();
+        if records.fails_to_store == Some(request.uid) {
+            return Err(Error::Infrastructure("disk full".into()));
+        }
+        records.stored.push((request.folder_id, request.uid));
+        Ok(IngestResult {
+            content_hash: ContentHash::compute(&request.raw_bytes),
+            job_id: 1,
+        })
+    }
+}
+
+#[async_trait]
+impl MessageService for TestArchive {
+    async fn delete_locations_for_folder(&self, _folder_id: FolderId) -> Result<u64, Error> {
+        Ok(0)
+    }
+
+    async fn record_parsed_message(
+        &self,
+        _account_id: AccountId,
+        _folder_id: FolderId,
+        _uid: u32,
+        _uidvalidity: u32,
+        _internal_date: DateTime<Utc>,
+        _flags: MessageFlags,
+        _parsed: ParsedMessage,
+    ) -> Result<RecordedMessage, Error> {
+        unimplemented!()
+    }
+
+    async fn get_message_for_account(&self, _account_id: AccountId, _message_id: MessageId) -> Result<Option<Message>, Error> {
+        unimplemented!()
+    }
+
+    async fn list_messages_for_account(&self, _account_id: AccountId, _limit: u32, _offset: u32) -> Result<Vec<Message>, Error> {
+        unimplemented!()
+    }
+
+    async fn get_messages_by_ids(&self, _user_id: mk_core::user::UserId, _ids: &[MessageId]) -> Result<Vec<Message>, Error> {
+        unimplemented!()
+    }
+
+    async fn get_message_with_attachments(
+        &self,
+        _user_id: mk_core::user::UserId,
+        _token: MessageToken,
+    ) -> Result<Option<(Message, Vec<MessageAttachment>)>, Error> {
+        unimplemented!()
+    }
+}

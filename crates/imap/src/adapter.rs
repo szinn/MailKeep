@@ -3,11 +3,10 @@
 //! `start_account` spawns a background task that connects, SELECTs, and
 //! fetches; `stop_account` cancels and drains it; `status` reports live health.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
 
-use async_imap::types::{Name, NameAttribute};
+use async_imap::{Session, imap_proto::MailboxListData, types::NameAttribute};
 use async_trait::async_trait;
-use futures::StreamExt;
 use mk_core::{
     Error,
     account::AccountId,
@@ -21,6 +20,7 @@ use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    commands::{self, Transport},
     connect::{connect_and_login, production_client_config},
     sync::{AccountHandle, idle_task, initial_status, not_running_status, poll_task},
 };
@@ -146,18 +146,30 @@ fn normalize_attribute(attr: &NameAttribute<'_>) -> String {
     }
 }
 
-/// Map an async-imap `Name` (one LIST entry) to our `RemoteFolder`.
-fn remote_folder_from_name(name: &Name) -> RemoteFolder {
-    let attrs: Vec<String> = name.attributes().iter().map(normalize_attribute).collect();
-    let path = name.name().to_string();
+/// Map one LIST entry to our `RemoteFolder`.
+fn remote_folder(entry: MailboxListData<'_>) -> RemoteFolder {
+    let attrs: Vec<String> = entry.name_attributes.iter().map(normalize_attribute).collect();
+    let path = entry.name.into_owned();
 
     RemoteFolder {
         special_use: special_use_from_attributes(&path, &attrs),
         no_select: attrs.iter().any(|a| a == "noselect"),
         has_children: attrs.iter().any(|a| a == "haschildren"),
-        delimiter: name.delimiter().map(str::to_string),
+        delimiter: entry.delimiter.map(Cow::into_owned),
         path,
     }
+}
+
+/// The server's folders. An incomplete list is an error, since a folder missing
+/// from it would be left out of the archive.
+async fn remote_folders<T: Transport>(session: &mut Session<T>) -> Result<Vec<RemoteFolder>, Error> {
+    let entries = commands::list(session)
+        .await
+        .map_err(|e| Error::Infrastructure(format!("IMAP LIST failed: {e}")))?;
+    for entry in &entries {
+        tracing::debug!(folder = %entry.name, attributes = ?entry.name_attributes, "IMAP LIST entry");
+    }
+    Ok(entries.into_iter().map(remote_folder).collect())
 }
 
 #[async_trait]
@@ -174,20 +186,7 @@ impl ImapPort for ImapAdapter {
     async fn list_folders(&self, server: &ImapServerConfig, creds: &ImapCredentials) -> Result<Vec<RemoteFolder>, Error> {
         let mut session = connect_and_login(server, creds, self.tls_config.clone()).await?;
 
-        let mut out = Vec::new();
-        {
-            let mut stream = session
-                .list(Some(""), Some("*"))
-                .await
-                .map_err(|e| Error::Infrastructure(format!("IMAP LIST failed: {e}")))?;
-
-            while let Some(item) = stream.next().await {
-                let name = item.map_err(|e| Error::Infrastructure(format!("IMAP LIST item error: {e}")))?;
-                tracing::debug!(folder = name.name(), attributes = ?name.attributes(), "IMAP LIST entry");
-                out.push(remote_folder_from_name(&name));
-            }
-        }
-
+        let out = remote_folders(&mut session).await?;
         if let Err(e) = session.logout().await {
             tracing::debug!(?e, "IMAP logout failed after list_folders");
         }
@@ -303,8 +302,6 @@ impl ImapPort for ImapAdapter {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-
     use mk_core::{
         folder::SpecialUse,
         imap::{FolderConfig, TlsMode},
@@ -316,6 +313,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::test_server::{Reply, TestServer, in_time};
 
     #[test]
     fn normalize_typed_special_use_attributes() {
@@ -366,6 +364,70 @@ mod tests {
     async fn fresh_adapter_tracks_no_accounts() {
         let adapter = ImapAdapter::probe();
         assert_eq!(adapter.tracked_accounts().await, [] as [u64; 0]);
+    }
+
+    #[tokio::test]
+    async fn folders_are_listed_with_their_attributes() {
+        in_time(async {
+            let server = TestServer::new([]);
+            server.script(|_, _| {
+                let list = "* LIST (\\HasChildren \\Noselect) \"/\" \"[Gmail]\"\r\n* LIST (\\Sent) NIL \"Sent Mail\"\r\n";
+                Some(Reply::tagged(list, "OK"))
+            });
+
+            let folders = remote_folders(&mut server.connect().await.unwrap()).await.unwrap();
+
+            assert_eq!(
+                folders,
+                [
+                    RemoteFolder {
+                        path: "[Gmail]".into(),
+                        special_use: None,
+                        has_children: true,
+                        no_select: true,
+                        delimiter: Some("/".into()),
+                    },
+                    RemoteFolder {
+                        path: "Sent Mail".into(),
+                        special_use: Some(SpecialUse::Sent),
+                        has_children: false,
+                        no_select: false,
+                        delimiter: None,
+                    },
+                ]
+            );
+        })
+        .await;
+    }
+
+    /// The add-account page would show a short list as if it were complete.
+    #[tokio::test]
+    async fn an_incomplete_folder_list_is_an_error() {
+        in_time(async {
+            const PART: &str = "* LIST () \"/\" \"INBOX\"\r\n";
+            let server = TestServer::new([]);
+            let mut session = server.connect().await.unwrap();
+
+            for (list, end, reason) in [
+                (PART, "OK [MESSAGELIMIT 1000] partial", "the server listed only some folders"),
+                ("", "OK listed", "the server listed no folders"),
+            ] {
+                server.script(move |_, _| Some(Reply::tagged(list, end)));
+                let error = remote_folders(&mut session).await.unwrap_err();
+                assert_eq!(error.to_string(), format!("Infrastructure error: IMAP LIST failed: {reason}"));
+            }
+
+            for end in ["NO [UNAVAILABLE] refused", "BAD [UNAVAILABLE] refused"] {
+                server.script(move |_, _| Some(Reply::tagged(PART, end)));
+                let error = remote_folders(&mut session).await.unwrap_err();
+                assert_eq!(error.to_string(), "Infrastructure error: IMAP LIST failed: [UNAVAILABLE] refused");
+            }
+
+            server.script(|_, _| Some(Reply::close(PART)));
+            let error = remote_folders(&mut session).await.unwrap_err();
+            assert_eq!(error.to_string(), "Infrastructure error: IMAP LIST failed: the connection closed");
+        })
+        .await;
     }
 
     /// Reads until the client goes away.

@@ -21,7 +21,6 @@ async-imap.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
-futures.workspace = true
 rustls.workspace = true
 secrecy.workspace = true
 tokio.workspace = true
@@ -30,6 +29,9 @@ tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
+
+[dev-dependencies]
+mk-core = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

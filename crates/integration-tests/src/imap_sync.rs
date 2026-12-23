@@ -311,13 +311,12 @@ async fn no_new_mail_scan_advances_last_synced_at() {
 
     // Pretend the folder was already fully synced an hour ago: cursor at the
     // one existing message (UID 1) with the server's UIDVALIDITY. Starting
-    // from this cursor, the next scan finds nothing new (`from` = 2 >
-    // `upper` = 1) and takes the no-new-mail early-return path — exactly
-    // the path the fix must stamp.
+    // from this cursor, the next scan has nothing to search for or fetch
+    // (UIDNEXT is 2), and must record the sync time all the same.
     let stale_at = Utc::now() - chrono::Duration::hours(1);
     ctx.services
         .folder_service
-        .record_sync_progress(inbox.id, server_uidvalidity, 1, stale_at)
+        .record_sync_progress(inbox.id, server_uidvalidity, 1, Some(stale_at))
         .await
         .unwrap();
     let synced = folder_row(&ctx.repos, account_id, inbox.id).await;
@@ -500,7 +499,7 @@ async fn uidvalidity_rollover_drops_locations_and_reingests() {
     let stale_uidvalidity = real_uidvalidity.wrapping_add(1);
     ctx.services
         .folder_service
-        .record_sync_progress(archive.id, stale_uidvalidity, row_before.last_uid, Utc::now())
+        .record_sync_progress(archive.id, stale_uidvalidity, row_before.last_uid, Some(Utc::now()))
         .await
         .unwrap();
     let poisoned = folder_row(&ctx.repos, account_id, archive.id).await;

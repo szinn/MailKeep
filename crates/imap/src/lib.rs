@@ -4,10 +4,14 @@
 //! batched fetch + checkpoint) driven by the injected core services.
 
 mod adapter;
+mod commands;
 mod connect;
+mod folder_sync;
 mod probe;
 mod subsystem;
 mod sync;
+#[cfg(test)]
+mod test_server;
 
 use std::{sync::Arc, time::Duration};
 

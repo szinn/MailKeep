@@ -53,7 +53,7 @@ impl FolderService for NopFolderService {
         unimplemented!("{PANIC_MSG}")
     }
 
-    async fn record_sync_progress(&self, _folder_id: FolderId, _uidvalidity: u32, _last_uid: u32, _last_synced_at: DateTime<Utc>) -> Result<(), Error> {
+    async fn record_sync_progress(&self, _folder_id: FolderId, _uidvalidity: u32, _last_uid: u32, _last_synced_at: Option<DateTime<Utc>>) -> Result<(), Error> {
         unimplemented!("{PANIC_MSG}")
     }
 

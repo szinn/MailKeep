@@ -214,7 +214,7 @@ impl FolderRepository for FolderRepositoryAdapter {
         folder_id: FolderId,
         uidvalidity: u32,
         last_uid: u32,
-        last_synced_at: DateTime<Utc>,
+        last_synced_at: Option<DateTime<Utc>>,
     ) -> Result<(), Error> {
         if folder_id == 0 {
             return Err(Error::InvalidId(folder_id));
@@ -229,7 +229,9 @@ impl FolderRepository for FolderRepositoryAdapter {
         let mut updater: folders::ActiveModel = existing.into();
         updater.uidvalidity = Set(Some(i64::from(uidvalidity)));
         updater.last_uid = Set(i64::from(last_uid));
-        updater.last_synced_at = Set(Some(last_synced_at.into()));
+        if let Some(at) = last_synced_at {
+            updater.last_synced_at = Set(Some(at.into()));
+        }
         updater.update(transaction).await.map_err(handle_dberr)?;
         Ok(())
     }
@@ -343,8 +345,8 @@ mod tests {
         let newer = Utc::now() - Duration::minutes(5);
         let inbox = a_folders.iter().find(|f| f.path == "INBOX").unwrap();
         let sent = a_folders.iter().find(|f| f.path == "Sent").unwrap();
-        repo.update_sync_state(&*tx, inbox.id, 1, 10, older).await.unwrap();
-        repo.update_sync_state(&*tx, sent.id, 1, 20, newer).await.unwrap();
+        repo.update_sync_state(&*tx, inbox.id, 1, 10, Some(older)).await.unwrap();
+        repo.update_sync_state(&*tx, sent.id, 1, 20, Some(newer)).await.unwrap();
         // "Drafts" left with last_synced_at = NULL.
 
         repo.create_many(&*tx, acct_b, vec![new_row(acct_b, "INBOX", Some(SpecialUse::Inbox), true)])
@@ -425,7 +427,10 @@ mod tests {
         let folder = &inserted[0];
         let version_before = folder.version;
 
-        svc.folder_repository().update_sync_state(&*tx, folder.id, 42, 1000, Utc::now()).await.unwrap();
+        svc.folder_repository()
+            .update_sync_state(&*tx, folder.id, 42, 1000, Some(Utc::now()))
+            .await
+            .unwrap();
 
         let fetched = svc
             .folder_repository()
@@ -437,6 +442,30 @@ mod tests {
         assert_eq!(fetched.uidvalidity, Some(42));
         assert_eq!(fetched.last_uid, 1000);
         assert!(fetched.last_synced_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn update_sync_state_without_a_time_keeps_the_last_one() {
+        let svc = setup().await;
+        let user_id = make_user(&svc, "alice", "alice@example.com").await;
+        let account_id = make_account(&svc, user_id, "example.com").await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.folder_repository();
+        let folder_id = repo
+            .create_many(&*tx, account_id, vec![new_row(account_id, "INBOX", Some(SpecialUse::Inbox), true)])
+            .await
+            .unwrap()[0]
+            .id;
+        repo.update_sync_state(&*tx, folder_id, 42, 1000, Some(Utc::now())).await.unwrap();
+        let synced = repo.find_by_id_for_account(&*tx, account_id, folder_id).await.unwrap().unwrap();
+
+        repo.update_sync_state(&*tx, folder_id, 43, 1200, None).await.unwrap();
+
+        let fetched = repo.find_by_id_for_account(&*tx, account_id, folder_id).await.unwrap().unwrap();
+        assert!(synced.last_synced_at.is_some());
+        assert_eq!(fetched.last_synced_at, synced.last_synced_at);
+        assert_eq!((fetched.uidvalidity, fetched.last_uid), (Some(43), 1200));
+        assert_eq!(fetched.version, synced.version + 1);
     }
 
     #[tokio::test]

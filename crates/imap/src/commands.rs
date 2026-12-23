@@ -1,0 +1,667 @@
+//! IMAP commands whose final answer is checked.
+//!
+//! async-imap's own `uid_search`, `uid_fetch` and `list` end at the server's
+//! final answer without looking at it, so a refusal, or a closed connection,
+//! looks like an empty result. That lost mail (MK-43). Everything here returns
+//! an error instead.
+
+use std::{collections::BTreeSet, fmt::Debug, io};
+
+use async_imap::{
+    Session,
+    imap_proto::{AttributeValue, MailboxDatum, MailboxListData, Outcome, RequestId, Response, ResponseCode, Status},
+    types::Flag,
+};
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use mk_core::message::MessageFlags;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+/// Any stream an IMAP session can run over.
+pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Debug + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Debug + Send> Transport for T {}
+
+/// Why a command failed, with the server's text where it gave one.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CommandError {
+    /// The server answered `NO` or `BAD`. The connection still works.
+    Refused(String),
+    /// The server gave a reason in `* BYE` and closed the connection.
+    HungUp(String),
+    /// The connection closed without a reason, or sent something unreadable. It
+    /// can't be used again.
+    Disconnected(String),
+    /// It failed, though the server didn't refuse. The connection still works.
+    Failed(String),
+}
+
+impl CommandError {
+    fn from_io(error: &io::Error) -> Self {
+        // async-imap reports an answer it can't parse as `Other`, with the
+        // answer in the text. That can be somebody's mail, so leave it out.
+        if error.kind() == io::ErrorKind::Other {
+            Self::Disconnected("the server sent an answer that couldn't be read".into())
+        } else {
+            Self::Disconnected(format!("the connection closed: {error}"))
+        }
+    }
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Refused(text) | Self::HungUp(text) | Self::Disconnected(text) | Self::Failed(text)) = self;
+        f.write_str(text)
+    }
+}
+
+/// The answers to one command, up to the final one.
+struct Answers<'a, T: Transport> {
+    session: &'a mut Session<T>,
+    tag: RequestId,
+    /// The server's reason for closing the connection, from `* BYE`.
+    goodbye: Option<String>,
+    /// The text of an untagged `NO` or `BAD`, which is only a warning: the
+    /// final answer decides.
+    warning: Option<String>,
+    /// Set if the server processed only some of the messages, though it
+    /// answers `OK`.
+    limit: Option<MessageLimit>,
+}
+
+/// The MESSAGELIMIT response code (RFC 9738).
+struct MessageLimit {
+    /// The server got down to this UID. It may leave this out.
+    lowest_uid: Option<u32>,
+}
+
+impl MessageLimit {
+    /// imap-proto doesn't know the code, so it is still in the text, as in
+    /// `[MESSAGELIMIT 1000 23221] partial results`.
+    fn find(outcome: &Outcome<'_>) -> Option<Self> {
+        let (code, _) = outcome.information.as_deref()?.strip_prefix('[')?.split_once(']')?;
+        let mut words = code.split_ascii_whitespace();
+        if !words.next()?.eq_ignore_ascii_case("MESSAGELIMIT") {
+            return None;
+        }
+        let lowest_uid = words.nth(1).and_then(|uid| uid.parse().ok()).filter(|uid| *uid > 0);
+        Some(Self { lowest_uid })
+    }
+}
+
+impl<'a, T: Transport> Answers<'a, T> {
+    async fn request(session: &'a mut Session<T>, command: &str) -> Result<Self, CommandError> {
+        let tag = session.run_command(command).await.map_err(|e| match e {
+            async_imap::error::Error::Io(e) => CommandError::from_io(&e),
+            other => CommandError::Disconnected(other.to_string()),
+        })?;
+        Ok(Self {
+            session,
+            tag,
+            goodbye: None,
+            warning: None,
+            limit: None,
+        })
+    }
+
+    /// The next answer that `pick` wants, or `None` once the server has
+    /// answered `OK`. Other untagged answers are skipped, since a server may
+    /// send news such as `EXISTS` at any time.
+    ///
+    /// `OK` doesn't always mean complete: check `limit` afterwards.
+    ///
+    /// Every checked command reads its answers here.
+    async fn next<R>(&mut self, pick: fn(&Response<'_>) -> Option<R>) -> Result<Option<R>, CommandError> {
+        loop {
+            let answer = match self.session.read_response().await {
+                Ok(Some(answer)) => answer,
+                Ok(None) => return Err(self.closed(CommandError::Disconnected("the connection closed".into()))),
+                Err(e) => return Err(self.closed(CommandError::from_io(&e))),
+            };
+            let limit = match answer.parsed() {
+                Response::Done { outcome, .. } | Response::Data { outcome, .. } => MessageLimit::find(outcome),
+                _ => None,
+            };
+            let limited = limit.is_some();
+            self.limit = limit.or(self.limit.take());
+            match answer.parsed() {
+                Response::Done { tag, status, outcome } if *tag == self.tag => {
+                    return match status {
+                        Status::Ok => Ok(None),
+                        _ => Err(CommandError::Refused(outcome.information.as_deref().unwrap_or("no reason given").to_string())),
+                    };
+                }
+                Response::Data { status: Status::Bye, outcome } => {
+                    self.goodbye = outcome.information.as_deref().map(str::to_string);
+                }
+                Response::Data {
+                    status: Status::No | Status::Bad,
+                    outcome,
+                } if !limited => {
+                    let text = outcome.information.as_deref().unwrap_or("no reason given");
+                    tracing::warn!(text, "IMAP server warning");
+                    self.warning = Some(text.to_string());
+                }
+                other => {
+                    if let Some(picked) = pick(other) {
+                        return Ok(Some(picked));
+                    }
+                }
+            }
+        }
+    }
+
+    fn closed(&mut self, error: CommandError) -> CommandError {
+        self.goodbye.take().map_or(error, CommandError::HungUp)
+    }
+}
+
+/// What `SELECT` says about a folder.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SelectedFolder {
+    pub uidvalidity: Option<u32>,
+    pub uidnext: Option<u32>,
+}
+
+pub(crate) async fn select<T: Transport>(session: &mut Session<T>, path: &str) -> Result<SelectedFolder, CommandError> {
+    let command = format!("SELECT {}", quote(path)?);
+    let mut answers = Answers::request(session, &command).await?;
+    let mut selected = SelectedFolder::default();
+    while let Some(found) = answers
+        .next(|answer| match answer {
+            Response::Data { status: Status::Ok, outcome } => match outcome.code {
+                Some(ResponseCode::UidValidity(n)) => Some(SelectedFolder {
+                    uidvalidity: Some(n),
+                    uidnext: None,
+                }),
+                Some(ResponseCode::UidNext(n)) => Some(SelectedFolder {
+                    uidvalidity: None,
+                    uidnext: Some(n),
+                }),
+                _ => None,
+            },
+            _ => None,
+        })
+        .await?
+    {
+        selected.uidvalidity = found.uidvalidity.or(selected.uidvalidity);
+        selected.uidnext = found.uidnext.or(selected.uidnext);
+    }
+    Ok(selected)
+}
+
+/// Quotes a folder name.
+///
+/// imap-proto returns quoted names from LIST without removing their escapes,
+/// and they are stored like that. Escaping them again would name a folder that
+/// doesn't exist, so a name that is already valid inside quotes is sent as it
+/// is. Others came from a literal, which has no escapes.
+fn quote(name: &str) -> Result<String, CommandError> {
+    if name.contains(['\r', '\n']) {
+        return Err(CommandError::Failed("the folder name contains a line break".into()));
+    }
+    if is_escaped(name) {
+        return Ok(format!("\"{name}\""));
+    }
+    Ok(format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+/// Whether every `"` and `\` in `name` is escaped with a `\`.
+fn is_escaped(name: &str) -> bool {
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' || (c == '\\' && !matches!(chars.next(), Some('"' | '\\'))) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every folder on the server. Never an empty or cut-off list.
+pub(crate) async fn list<T: Transport>(session: &mut Session<T>) -> Result<Vec<MailboxListData<'static>>, CommandError> {
+    let mut answers = Answers::request(session, "LIST \"\" *").await?;
+    let mut names = Vec::new();
+    while let Some(name) = answers
+        .next(|answer| match answer {
+            Response::MailboxData(MailboxDatum::List(name)) => Some(name.clone().into_owned()),
+            _ => None,
+        })
+        .await?
+    {
+        names.push(name);
+    }
+    if answers.limit.is_some() {
+        return Err(CommandError::Failed("the server listed only some folders".into()));
+    }
+    // INBOX always exists, so there is something wrong with an empty list.
+    if names.is_empty() {
+        return Err(CommandError::Failed("the server listed no folders".into()));
+    }
+    Ok(names)
+}
+
+/// What a search found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Found {
+    pub uids: BTreeSet<u32>,
+    /// Why UIDs that aren't in `uids` may exist all the same, if there is a
+    /// reason to think so.
+    pub doubt: Option<String>,
+}
+
+/// The UIDs that exist in the selected folder from `first` to `last`, or to
+/// the end without `last`. If the server stops early, the search is repeated
+/// for the rest.
+pub(crate) async fn uid_search<T: Transport>(session: &mut Session<T>, first: u32, last: Option<u32>) -> Result<Found, CommandError> {
+    const NO_RESULT: &str = "the server sent no search result";
+
+    let mut uids = BTreeSet::new();
+    let mut doubt = None;
+    let mut continued = false;
+    let mut end = last;
+    loop {
+        let range_end = end.map_or_else(|| "*".to_string(), |end| end.to_string());
+        let mut answers = Answers::request(session, &format!("UID SEARCH UID {first}:{range_end}")).await?;
+        let mut has_result = false;
+        while let Some(found) = answers
+            .next(|answer| match answer {
+                Response::MailboxData(MailboxDatum::Search(uids)) => Some(uids.clone()),
+                _ => None,
+            })
+            .await?
+        {
+            has_result = true;
+            uids.extend(found);
+        }
+        doubt = doubt.or(answers.warning.map(|text| format!("the server warned: {text}")));
+
+        if !has_result {
+            // RFC 3501 requires a SEARCH line, but some servers leave it out
+            // when nothing matches. If the server stopped early, though, the
+            // line is needed to know that no message was passed over.
+            if continued || answers.limit.is_some() {
+                return Err(CommandError::Failed(NO_RESULT.into()));
+            }
+            doubt.get_or_insert_with(|| NO_RESULT.into());
+        }
+
+        // The server works from the highest UID down (RFC 9738, 3.1), so what
+        // is left is below the lowest one it got to.
+        let Some(limit) = answers.limit else { break };
+        match limit.lowest_uid {
+            Some(lowest) if lowest == first => break,
+            Some(lowest) if lowest > first && end.is_none_or(|end| lowest <= end) => end = Some(lowest - 1),
+            _ => return Err(CommandError::Failed("the server limited the search and can't continue it".into())),
+        }
+        continued = true;
+    }
+    // `401:*` also returns the last message when its UID is below 401.
+    uids.retain(|uid| *uid >= first && last.is_none_or(|last| *uid <= last));
+    Ok(Found { uids, doubt })
+}
+
+/// A message the server sent, with a non-empty body.
+#[derive(Debug)]
+pub(crate) struct FetchedMessage {
+    pub uid: u32,
+    /// Now, if the server didn't say.
+    pub internal_date: DateTime<Utc>,
+    pub flags: MessageFlags,
+    pub body: Bytes,
+}
+
+/// Messages arriving from [`uid_fetch`]. Read to the end: only then is it known
+/// whether the server refused, and only then can the connection be used again.
+pub(crate) struct FetchedMessages<'a, T: Transport>(Answers<'a, T>);
+
+/// Asks for the messages from `first` to `last`. The server leaves out UIDs
+/// that don't exist, and may leave out others, so check what arrives.
+pub(crate) async fn uid_fetch<T: Transport>(session: &mut Session<T>, first: u32, last: u32) -> Result<FetchedMessages<'_, T>, CommandError> {
+    let range = if first == last { first.to_string() } else { format!("{first}:{last}") };
+    // BODY.PEEK[] (not BODY[]) so fetching the message does NOT implicitly set
+    // the \Seen flag server-side (RFC 3501 §6.4.5). Archiving must never mark
+    // the origin mail as read.
+    let command = format!("UID FETCH {range} (UID FLAGS INTERNALDATE BODY.PEEK[])");
+    Answers::request(session, &command).await.map(FetchedMessages)
+}
+
+impl<T: Transport> FetchedMessages<'_, T> {
+    pub(crate) async fn next(&mut self) -> Result<Option<FetchedMessage>, CommandError> {
+        self.0
+            .next(|answer| match answer {
+                Response::Fetch(_, attributes) => fetched_message(attributes),
+                _ => None,
+            })
+            .await
+    }
+}
+
+/// `None` if there is no UID or no body, as in a flag update or for a message
+/// the server couldn't read.
+fn fetched_message(attributes: &[AttributeValue<'_>]) -> Option<FetchedMessage> {
+    const DATE_FORMAT: &str = "%d-%b-%Y %H:%M:%S %z";
+
+    let mut uid = None;
+    let mut body = None;
+    let mut internal_date = None;
+    let mut flags = MessageFlags::default();
+    for attribute in attributes {
+        match attribute {
+            AttributeValue::Uid(n) => uid = Some(*n),
+            AttributeValue::BodySection {
+                section: None,
+                data: Some(data),
+                ..
+            } if !data.is_empty() => body = Some(data),
+            AttributeValue::InternalDate(date) => internal_date = DateTime::parse_from_str(date, DATE_FORMAT).ok(),
+            AttributeValue::Flags(raw) => flags = map_flags(raw.iter().map(|flag| Flag::from(flag.as_ref()))),
+            _ => {}
+        }
+    }
+    Some(FetchedMessage {
+        uid: uid?,
+        internal_date: internal_date.map_or_else(Utc::now, |date| date.with_timezone(&Utc)),
+        flags,
+        body: Bytes::copy_from_slice(body?),
+    })
+}
+
+/// Map async-imap FLAGS to our `MessageFlags`. `\Recent` and friends map to the
+/// matching boolean; non-standard keywords land in `custom`. `MayCreate` (`\*`)
+/// is mailbox-level metadata, not a per-message flag, so it is ignored.
+fn map_flags<'a>(flags: impl Iterator<Item = Flag<'a>>) -> MessageFlags {
+    let mut f = MessageFlags::default();
+    for flag in flags {
+        match flag {
+            Flag::Seen => f.seen = true,
+            Flag::Answered => f.answered = true,
+            Flag::Flagged => f.flagged = true,
+            Flag::Draft => f.draft = true,
+            Flag::Deleted => f.deleted = true,
+            Flag::Recent => f.recent = true,
+            Flag::Custom(s) => f.custom.push(s.to_string()),
+            // `\*` (MayCreate) is mailbox metadata, not a per-message flag.
+            Flag::MayCreate => {}
+        }
+    }
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::test_server::{Reply, TestServer, in_time, message};
+
+    /// A session with a folder of 3 messages selected, on a server that gives
+    /// `untagged` and `end` as its answer to everything after that.
+    async fn answering(untagged: &'static str, end: Option<&'static str>) -> Session<tokio::io::DuplexStream> {
+        let server = TestServer::new([("Archive", 1..=3)]);
+        let mut session = server.connect().await.unwrap();
+        select(&mut session, "Archive").await.unwrap();
+        server.script(move |_, _| {
+            Some(match end {
+                Some(end) => Reply::tagged(untagged, end),
+                None => Reply::close(untagged),
+            })
+        });
+        session
+    }
+
+    async fn fetch_all<T: Transport>(session: &mut Session<T>) -> Result<Vec<u32>, CommandError> {
+        let mut messages = uid_fetch(session, 1, 3).await?;
+        let mut uids = vec![];
+        while let Some(message) = messages.next().await? {
+            uids.push(message.uid);
+        }
+        Ok(uids)
+    }
+
+    #[tokio::test]
+    async fn refusals_carry_the_servers_text() {
+        in_time(async {
+            for (end, text) in [
+                ("NO [UNAVAILABLE] try later", "[UNAVAILABLE] try later"),
+                ("BAD Request is throttled", "Request is throttled"),
+                ("NO", "no reason given"),
+            ] {
+                let refused = CommandError::Refused(text.into());
+                let mut session = answering("", Some(end)).await;
+                assert_eq!(uid_search(&mut session, 1, Some(3)).await.unwrap_err(), refused);
+                assert_eq!(fetch_all(&mut session).await.unwrap_err(), refused);
+                assert_eq!(list(&mut session).await.unwrap_err(), refused);
+                assert_eq!(select(&mut session, "Archive").await.unwrap_err(), refused);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_is_an_error() {
+        in_time(async {
+            for (untagged, text) in [
+                ("", "the connection closed"),
+                ("* BYE\r\n", "the connection closed"),
+                ("* BYE FETCH failed\r\n", "FETCH failed"),
+                ("* 1 FETCH (UID 1 BODY[] {500}\r\nabc", "the connection closed: bytes remaining in stream"),
+            ] {
+                let closed = if untagged.starts_with("* BYE FETCH") {
+                    CommandError::HungUp(text.into())
+                } else {
+                    CommandError::Disconnected(text.into())
+                };
+                assert_eq!(uid_search(&mut answering(untagged, None).await, 1, Some(3)).await.unwrap_err(), closed);
+                assert_eq!(fetch_all(&mut answering(untagged, None).await).await.unwrap_err(), closed);
+                assert_eq!(list(&mut answering(untagged, None).await).await.unwrap_err(), closed);
+                assert_eq!(select(&mut answering(untagged, None).await, "Archive").await.unwrap_err(), closed);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_answer_is_an_error_without_its_contents() {
+        in_time(async {
+            let mut session = answering("* 1 FETCH (secret\r\n", Some("OK")).await;
+            let error = fetch_all(&mut session).await.unwrap_err();
+            assert_eq!(error, CommandError::Disconnected("the server sent an answer that couldn't be read".into()));
+        })
+        .await;
+    }
+
+    /// The connection must be left ready for the next command.
+    #[tokio::test]
+    async fn the_connection_works_after_a_refusal() {
+        in_time(async {
+            let server = TestServer::new([("Archive", 1..=3)]);
+            let mut session = server.connect().await.unwrap();
+            select(&mut session, "Archive").await.unwrap();
+            let mut first = true;
+            server.script(move |_, _| std::mem::take(&mut first).then(|| Reply::tagged(message(1), "NO refused")));
+
+            assert_eq!(fetch_all(&mut session).await.unwrap_err(), CommandError::Refused("refused".into()));
+            assert_eq!(fetch_all(&mut session).await.unwrap(), [1, 2, 3]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unrequested_answers_are_not_messages_or_results() {
+        in_time(async {
+            const NEWS: &str =
+                "* 9 EXISTS\r\n* 2 EXPUNGE\r\n* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n* 3 FETCH (FLAGS ())\r\n* NO disk nearly full\r\n* OK still here\r\n";
+            let server = TestServer::new([("Archive", 1..=3)]);
+            let mut session = server.connect().await.unwrap();
+            select(&mut session, "Archive").await.unwrap();
+            server.script(|_, command| {
+                let answer = if command.is_fetch() { message(2) } else { "* SEARCH 2\r\n".into() };
+                Some(Reply::tagged(format!("{NEWS}{answer}{NEWS}"), "OK"))
+            });
+
+            assert_eq!(fetch_all(&mut session).await.unwrap(), [2]);
+            assert_eq!(
+                uid_search(&mut session, 1, Some(3)).await.unwrap(),
+                Found {
+                    uids: BTreeSet::from([2]),
+                    doubt: Some("the server warned: disk nearly full".into()),
+                }
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_message_needs_a_body() {
+        in_time(async {
+            let empty = "* 1 FETCH (UID 1 BODY[] NIL)\r\n* 2 FETCH (UID 2 BODY[] \"\")\r\n* 3 FETCH (UID 3 BODY[] {0}\r\n)\r\n";
+            assert_eq!(fetch_all(&mut answering(empty, Some("OK")).await).await.unwrap(), [] as [u32; 0]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_fetched_message_has_its_date_flags_and_body() {
+        in_time(async {
+            let server = TestServer::new([("Archive", 7..=7)]);
+            let mut session = server.connect().await.unwrap();
+            select(&mut session, "Archive").await.unwrap();
+
+            let message = uid_fetch(&mut session, 7, 7).await.unwrap().next().await.unwrap().unwrap();
+
+            assert_eq!(message.uid, 7);
+            assert_eq!(message.internal_date.to_rfc3339(), "2026-01-01T00:00:00+00:00");
+            assert!(message.flags.seen);
+            assert_eq!(message.body, "Subject: 7\r\n\r\nhi");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_open_ended_search_ignores_lower_uids() {
+        in_time(async {
+            let server = TestServer::new([("Archive", 1..=3)]);
+            let mut session = server.connect().await.unwrap();
+            select(&mut session, "Archive").await.unwrap();
+
+            // The server answers `* SEARCH 3`.
+            assert_eq!(
+                uid_search(&mut session, 4, None).await.unwrap(),
+                Found {
+                    uids: BTreeSet::new(),
+                    doubt: None
+                }
+            );
+            assert_eq!(
+                uid_search(&mut session, 2, None).await.unwrap(),
+                Found {
+                    uids: BTreeSet::from([2, 3]),
+                    doubt: None
+                }
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_search_without_a_result_line_is_in_doubt() {
+        in_time(async {
+            let mut session = answering("", Some("OK searched")).await;
+            assert_eq!(
+                uid_search(&mut session, 1, Some(3)).await.unwrap(),
+                Found {
+                    uids: BTreeSet::new(),
+                    doubt: Some("the server sent no search result".into())
+                }
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_limited_search_is_complete_only_at_the_first_uid() {
+        in_time(async {
+            let mut session = answering("* SEARCH 2 3\r\n", Some("OK [MESSAGELIMIT 2 2] partial")).await;
+            let complete = Found {
+                uids: BTreeSet::from([2, 3]),
+                doubt: None,
+            };
+            assert_eq!(uid_search(&mut session, 2, Some(3)).await.unwrap(), complete);
+
+            // UID 1 wasn't asked for, so this answer makes no sense.
+            let mut session = answering("* SEARCH 3\r\n", Some("OK [MESSAGELIMIT 1 1] partial")).await;
+            uid_search(&mut session, 2, Some(3)).await.unwrap_err();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn select_reads_the_uid_numbers_past_a_warning() {
+        in_time(async {
+            let untagged = "* NO disk nearly full\r\n* OK [UIDVALIDITY 5] valid\r\n* OK [UIDNEXT 9] next\r\n";
+            let selected = select(&mut answering(untagged, Some("OK [READ-WRITE] done")).await, "Archive").await.unwrap();
+            assert_eq!(
+                selected,
+                SelectedFolder {
+                    uidvalidity: Some(5),
+                    uidnext: Some(9)
+                }
+            );
+        })
+        .await;
+    }
+
+    #[test]
+    fn folder_names_are_quoted() {
+        assert_eq!(quote("Sent Mail").unwrap(), "\"Sent Mail\"");
+        assert_eq!(quote("a\"b\\c").unwrap(), "\"a\\\"b\\\\c\"");
+        quote("a\r\nb").unwrap_err();
+        // As LIST gave them: already escaped.
+        assert_eq!(quote(r#"a\"b"#).unwrap(), r#""a\"b""#);
+        assert_eq!(quote(r"a\\b").unwrap(), r#""a\\b""#);
+        // Not a valid quoted string, so it can't have been escaped.
+        assert_eq!(quote(r"a\").unwrap(), r#""a\\""#);
+        assert_eq!(quote(r#"a\\"b"#).unwrap(), r#""a\\\\\"b""#);
+    }
+
+    #[test]
+    fn map_flags_sets_each_system_flag() {
+        let flags = [Flag::Seen, Flag::Answered, Flag::Flagged, Flag::Draft, Flag::Deleted, Flag::Recent];
+        let mapped = map_flags(flags.into_iter());
+        assert!(mapped.seen);
+        assert!(mapped.answered);
+        assert!(mapped.flagged);
+        assert!(mapped.draft);
+        assert!(mapped.deleted);
+        assert!(mapped.recent);
+        assert_eq!(mapped.custom, [] as [std::string::String; 0]);
+    }
+
+    #[test]
+    fn map_flags_empty_is_all_false() {
+        let mapped = map_flags(std::iter::empty());
+        assert!(!mapped.seen);
+        assert!(!mapped.answered);
+        assert!(!mapped.flagged);
+        assert!(!mapped.draft);
+        assert!(!mapped.deleted);
+        assert!(!mapped.recent);
+        assert_eq!(mapped.custom, [] as [std::string::String; 0]);
+    }
+
+    #[test]
+    fn map_flags_collects_custom_keywords() {
+        let flags = [Flag::Seen, Flag::Custom(Cow::Borrowed("$Important")), Flag::Custom(Cow::Borrowed("$Phishing"))];
+        let mapped = map_flags(flags.into_iter());
+        assert!(mapped.seen);
+        assert_eq!(mapped.custom, vec!["$Important".to_string(), "$Phishing".to_string()]);
+    }
+
+    #[test]
+    fn map_flags_ignores_may_create() {
+        // `\*` (MayCreate) is mailbox metadata, not a per-message flag.
+        let mapped = map_flags([Flag::MayCreate, Flag::Seen].into_iter());
+        assert!(mapped.seen);
+        assert_eq!(mapped.custom, [] as [std::string::String; 0]);
+    }
+}

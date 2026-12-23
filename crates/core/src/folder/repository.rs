@@ -42,13 +42,14 @@ pub trait FolderRepository: Send + Sync {
 
     async fn update_idle_enabled(&self, transaction: &dyn Transaction, folder_id: FolderId, idle_enabled: bool) -> Result<(), Error>;
 
+    /// Saves the sync position. `None` keeps the stored `last_synced_at`.
     async fn update_sync_state(
         &self,
         transaction: &dyn Transaction,
         folder_id: FolderId,
         uidvalidity: u32,
         last_uid: u32,
-        last_synced_at: DateTime<Utc>,
+        last_synced_at: Option<DateTime<Utc>>,
     ) -> Result<(), Error>;
 
     async fn delete_by_id(&self, transaction: &dyn Transaction, folder_id: FolderId) -> Result<(), Error>;
