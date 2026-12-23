@@ -209,7 +209,10 @@ impl ImapAccountService for ImapAccountServiceImpl {
         let enabled_ids: HashSet<AccountId> = enabled.iter().map(|a| a.id).collect();
 
         // Enabled accounts: drive the persisted `AccountStatus` toward the live
-        // `SyncState`, writing only when it actually differs.
+        // `SyncState`, writing only when it actually differs. That includes the
+        // text of an `Error`, but not of one that is over or not yet reported.
+        // Each account is written at most once per call, so a text that varies
+        // on every attempt can't cause more writes than there are checks.
         for account in &enabled {
             let Ok(live) = self.port.status(account.id).await else {
                 continue; // untracked / not running
@@ -220,7 +223,9 @@ impl ImapAccountService for ImapAccountServiceImpl {
                 SyncState::Syncing | SyncState::Connecting => AccountStatus::Syncing,
                 SyncState::NotRunning => continue,
             };
-            if account.status != desired && self.account_service.set_status(account.id, desired, live.last_error.clone()).await.is_ok() {
+            let new_status = account.status != desired;
+            let new_text = desired == AccountStatus::Error && account.last_error != live.last_error;
+            if (new_status || new_text) && self.account_service.set_status(account.id, desired, live.last_error.clone()).await.is_ok() {
                 tracing::info!(account = %account.log_label(), status = ?desired, last_error = live.last_error.as_deref(), "account status changed");
             }
         }
@@ -243,6 +248,8 @@ impl ImapAccountService for ImapAccountServiceImpl {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
     use crate::{
         account::{AccountBuilder, AccountToken, MockAccountService},
@@ -506,6 +513,77 @@ mod tests {
 
         let svc = create_imap_account_service(Arc::new(port), Arc::new(accounts), Arc::new(MockFolderService::new()), cipher);
         svc.reconcile_statuses().await.unwrap();
+    }
+
+    /// Runs one check per live status, for an account saved as `status` with
+    /// `text`. Returns what each check saved. `set_status` is also what tells
+    /// the pages about a change.
+    async fn saved_by_checks(status: AccountStatus, text: Option<&str>, live: &[(SyncState, Option<&str>)]) -> Vec<Vec<(AccountStatus, Option<String>)>> {
+        let cipher = cipher();
+        let mut row = account(1, &cipher, "pw");
+        row.status = status;
+        row.last_error = text.map(Into::into);
+        let row = Arc::new(Mutex::new(row));
+        let saved = Arc::new(Mutex::new(vec![]));
+
+        let mut accounts = MockAccountService::new();
+        let listed = row.clone();
+        accounts.expect_list_enabled().returning(move || Ok(vec![listed.lock().unwrap().clone()]));
+        let log = saved.clone();
+        accounts.expect_set_status().returning(move |_, status, text| {
+            let mut row = row.lock().unwrap();
+            row.status = status;
+            row.last_error.clone_from(&text);
+            log.lock().unwrap().push((status, text));
+            Ok(())
+        });
+
+        let mut port = MockImapPort::new();
+        let mut answers = live
+            .iter()
+            .map(|(state, text)| sync_status(*state, text.map(Into::into)))
+            .collect::<Vec<_>>()
+            .into_iter();
+        port.expect_status().returning(move |_| Ok(answers.next().unwrap()));
+        port.expect_tracked_accounts().returning(|| vec![1]);
+        let svc = create_imap_account_service(Arc::new(port), Arc::new(accounts), Arc::new(MockFolderService::new()), cipher);
+
+        let mut checks = vec![];
+        for _ in live {
+            svc.reconcile_statuses().await.unwrap();
+            checks.push(std::mem::take(&mut *saved.lock().unwrap()));
+        }
+        checks
+    }
+
+    /// With two failing syncs, the one shown may recover before the other.
+    #[tokio::test]
+    async fn reconcile_saves_a_new_error_text_once() {
+        let live = [(SyncState::Error, Some("poll")), (SyncState::Error, Some("poll"))];
+
+        let checks = saved_by_checks(AccountStatus::Error, Some("idle"), &live).await;
+
+        assert_eq!(checks, [vec![(AccountStatus::Error, Some("poll".to_string()))], vec![]]);
+    }
+
+    /// A text with a time or a connection ID in it differs on every attempt.
+    #[tokio::test]
+    async fn reconcile_saves_a_varying_error_text_once_per_check() {
+        let texts = ["refused, id 1", "refused, id 2", "refused, id 3"];
+
+        let checks = saved_by_checks(AccountStatus::Error, Some("refused"), &texts.map(|text| (SyncState::Error, Some(text)))).await;
+
+        assert_eq!(checks, texts.map(|text| vec![(AccountStatus::Error, Some(text.to_string()))]));
+    }
+
+    /// The live status keeps the text of an error that is over, and shows that
+    /// of the first few failures, but only an `Error` is about it.
+    #[tokio::test]
+    async fn reconcile_ignores_the_error_text_without_an_error() {
+        for (status, state) in [(AccountStatus::Idle, SyncState::Idle), (AccountStatus::Syncing, SyncState::Connecting)] {
+            let live = [(state, Some("lost")), (state, Some("closed"))];
+            assert_eq!(saved_by_checks(status, None, &live).await, [vec![], vec![]]);
+        }
     }
 
     #[tokio::test]
