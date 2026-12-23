@@ -174,6 +174,7 @@ async fn test_graceful_drain() {
     let (release_tx, release_rx) = oneshot::channel::<()>();
     let release_rx = Arc::new(Mutex::new(Some(release_rx)));
     let handler_started = Arc::new(Mutex::new(false));
+    let shutdown_requested = Arc::new(Mutex::new(false));
 
     struct BlockingHandler {
         release_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
@@ -211,11 +212,13 @@ async fn test_graceful_drain() {
     // worker's next top-of-loop check (after job 1 is committed).
     let core_for_subsys = core.clone();
     let handler_started_for_trigger = handler_started.clone();
+    let shutdown_requested_for_trigger = shutdown_requested.clone();
     let toplevel_handle = tokio::spawn(async move {
         Toplevel::new(async move |s: &mut SubsystemHandle| {
             s.start(SubsystemBuilder::new("Core", create_core_subsystem(&core_for_subsys).into_subsystem()));
             struct ShutdownTrigger {
                 started: Arc<Mutex<bool>>,
+                requested: Arc<Mutex<bool>>,
             }
             impl IntoSubsystem<mk_core::Error> for ShutdownTrigger {
                 async fn run(self, subsys: &mut SubsystemHandle) -> Result<(), mk_core::Error> {
@@ -226,6 +229,7 @@ async fn test_graceful_drain() {
                     // is_shutdown_requested() is true by the time job 1
                     // commits.
                     subsys.request_shutdown();
+                    *self.requested.lock().unwrap() = true;
                     Ok(())
                 }
             }
@@ -233,6 +237,7 @@ async fn test_graceful_drain() {
                 "ShutdownTrigger",
                 ShutdownTrigger {
                     started: handler_started_for_trigger,
+                    requested: shutdown_requested_for_trigger,
                 }
                 .into_subsystem(),
             ));
@@ -241,11 +246,13 @@ async fn test_graceful_drain() {
         .await
     });
 
-    // Wait for the trigger subsystem to confirm the handler started.
-    let started = wait_until(|| *handler_started.lock().unwrap(), Duration::from_secs(10)).await;
-    assert!(started, "handler should have started within 10s");
+    // Wait until shutdown has been requested, not just until the handler has
+    // started: released any earlier, the worker could finish job 1 and claim
+    // job 2 before the shutdown flag is set.
+    let requested = wait_until(|| *shutdown_requested.lock().unwrap(), Duration::from_secs(10)).await;
+    assert!(requested, "shutdown should have been requested within 10s");
 
-    // Shutdown has been requested (or will be shortly). Release the in-flight
+    // Shutdown has been requested. Release the in-flight
     // handler so it can complete and commit. The worker will see the shutdown
     // flag on its next top-of-loop iteration and exit without claiming job 2.
     let _ = release_tx.send(());
