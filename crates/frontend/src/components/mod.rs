@@ -10,7 +10,7 @@ mod theme;
 
 pub(crate) use app_layout::AppLayout;
 pub(crate) use events::ACCOUNTS_REVISION;
-pub(crate) use login_form::LoginForm;
+pub(crate) use login_form::{LoginForm, TemporaryCredentials};
 #[cfg(feature = "server")]
 pub(crate) use message_row::message_to_row;
 pub(crate) use message_row::{MessageRow, MessageRowDto};

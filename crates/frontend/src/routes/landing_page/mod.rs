@@ -2,12 +2,11 @@ use dioxus::prelude::*;
 #[cfg(feature = "server")]
 use {
     crate::routes::server_helpers::to_server_err,
-    crate::server::AuthSession,
-    crate::server::OidcClientCell,
+    crate::server::{AuthSession, OidcClientCell, change_password_and_end_sessions},
     mk_core::{
         CoreServices,
         types::{Capabilities, Capability},
-        user::{NewUser, User, UserToken},
+        user::{NewUser, User},
     },
     std::collections::HashSet,
     std::sync::Arc,
@@ -15,7 +14,7 @@ use {
 
 use crate::{
     Route,
-    components::{LoginForm, RegisterAdminForm},
+    components::{LoginForm, RegisterAdminForm, TemporaryCredentials},
 };
 
 /// Returns the SSO sign-in button label, or `None` if SSO is not configured
@@ -49,20 +48,24 @@ async fn has_any_user() -> Result<bool, ServerFnError> {
     Ok(!users.is_empty())
 }
 
-/// Authenticates a user by username/password.
-///
-/// Returns:
-/// - `Ok(None)` — login succeeded, session is established.
-/// - `Ok(Some(token))` — credentials are valid but the user must change their
-///   password before the session is created. The caller redirects to a
-///   password-change form using `token`.
-/// - `Err` — invalid credentials or an internal error.
+/// The result of a login with valid credentials.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum LoginOutcome {
+    /// The session is established.
+    LoggedIn,
+    /// There is no session until the user completes
+    /// [`change_initial_password`].
+    MustChangePassword,
+}
+
+/// Authenticates a user by username/password. Invalid credentials are an
+/// error.
 #[post(
     "/api/v1/auth/login",
     auth_session: axum::Extension<AuthSession>,
     core_services: axum::Extension<Arc<CoreServices>>,
 )]
-pub(crate) async fn perform_login(username: String, password: String) -> Result<Option<String>, ServerFnError> {
+pub(crate) async fn perform_login(username: String, password: String) -> Result<LoginOutcome, ServerFnError> {
     let user = core_services
         .auth_service
         .is_valid_login(&username, &password)
@@ -71,11 +74,11 @@ pub(crate) async fn perform_login(username: String, password: String) -> Result<
         .ok_or_else(|| ServerFnError::new("Invalid username or password"))?;
 
     if user.change_password_on_login {
-        return Ok(Some(UserToken::new(user.id).to_string()));
+        return Ok(LoginOutcome::MustChangePassword);
     }
 
     auth_session.login_user(user.id);
-    Ok(None)
+    Ok(LoginOutcome::LoggedIn)
 }
 
 /// Creates the initial administrator. Fails if any user already exists, so this
@@ -100,46 +103,52 @@ pub(crate) async fn register_admin(username: String, full_name: String, password
     Ok(())
 }
 
-/// Sets a new password for a user whose previous login required a password
-/// change. The `token` identifies the user; no current-password check applies
-/// because that credential was already validated by [`perform_login`].
+/// Completes a forced password change, ends the user's other sessions and signs
+/// them in.
 ///
-/// Guarded by `change_password_on_login`: the endpoint only completes a
-/// *pending* forced change. A `UserToken` is the user's stable public
-/// identifier (it appears in the admin user list), not a secret — so without
-/// this guard a known token could reset an arbitrary account's password
-/// (bypassing the admin-action authorization rules in `users_section`).
-/// Rejecting users not in the forced-change state closes that.
+/// The caller usually has no session, so `current_password`, the temporary
+/// password, is what proves who they are. An unknown user, a wrong password and
+/// a user with no change pending all get the same error, so that the endpoint
+/// doesn't reveal which it was.
 #[post(
     "/api/v1/auth/change_initial_password",
+    auth_session: axum::Extension<AuthSession>,
     core_services: axum::Extension<Arc<CoreServices>>,
 )]
-async fn change_initial_password(token: String, new_password: String) -> Result<(), ServerFnError> {
+async fn change_initial_password(username: String, current_password: String, new_password: String) -> Result<(), ServerFnError> {
+    let user = core_services
+        .auth_service
+        .is_valid_login(&username, &current_password)
+        .await
+        .map_err(to_server_err)?
+        .filter(|user| user.change_password_on_login)
+        .ok_or_else(|| ServerFnError::new("Invalid username or password"))?;
+
     if new_password.trim().is_empty() {
         return Err(ServerFnError::new("Password must not be empty"));
     }
-    let user_token: UserToken = token.parse().map_err(to_server_err)?;
-    let user = core_services
-        .user_service
-        .find_by_token(user_token)
-        .await
-        .map_err(to_server_err)?
-        .ok_or_else(|| ServerFnError::new("User not found"))?;
-
-    if !user.change_password_on_login {
-        return Err(ServerFnError::new("Password change is not pending for this account"));
+    if new_password == current_password {
+        return Err(ServerFnError::new("New password must be different from the temporary password"));
     }
 
     let new_hash = User::encrypt_password(&new_password).map_err(to_server_err)?;
-    core_services
-        .user_service
-        .update_user(User {
+    let user_id = user.id;
+    let actor = user.username.clone();
+    change_password_and_end_sessions(
+        &core_services,
+        auth_session.session.get_store(),
+        &actor,
+        User {
             password_hash: new_hash,
             change_password_on_login: false,
             ..user
-        })
-        .await
-        .map_err(to_server_err)?;
+        },
+        Some(&auth_session.session.get_session_id()),
+    )
+    .await
+    .map_err(to_server_err)?;
+
+    auth_session.login_user(user_id);
     Ok(())
 }
 
@@ -147,7 +156,7 @@ async fn change_initial_password(token: String, new_password: String) -> Result<
 pub(crate) fn LandingPage(login_failed: Option<u8>) -> Element {
     let navigator = use_navigator();
     let has_users = use_server_future(has_any_user)?;
-    let mut must_change_token: Signal<Option<String>> = use_signal(|| None);
+    let mut must_change: Signal<Option<TemporaryCredentials>> = use_signal(|| None);
 
     let initial_error = login_failed.map(|_| "Sign-in failed. Please try again.".to_string());
 
@@ -155,11 +164,11 @@ pub(crate) fn LandingPage(login_failed: Option<u8>) -> Element {
 
     rsx! {
         div { class: "min-h-screen flex items-center justify-center bg-gray-100 dark:bg-slate-900 p-4",
-            if let Some(token) = must_change_token() {
+            if let Some(credentials) = must_change() {
                 ChangeInitialPasswordForm {
-                    token,
+                    credentials,
                     on_done: move |()| {
-                        must_change_token.set(None);
+                        must_change.set(None);
                         navigator.replace(Route::HomePage {});
                     },
                 }
@@ -168,7 +177,7 @@ pub(crate) fn LandingPage(login_failed: Option<u8>) -> Element {
             } else {
                 LoginForm {
                     initial_error,
-                    on_must_change: move |token: String| must_change_token.set(Some(token)),
+                    on_must_change: move |credentials| must_change.set(Some(credentials)),
                 }
             }
         }
@@ -176,7 +185,7 @@ pub(crate) fn LandingPage(login_failed: Option<u8>) -> Element {
 }
 
 #[component]
-fn ChangeInitialPasswordForm(token: String, on_done: EventHandler<()>) -> Element {
+fn ChangeInitialPasswordForm(credentials: TemporaryCredentials, on_done: EventHandler<()>) -> Element {
     let mut new_password = use_signal(String::new);
     let mut confirm = use_signal(String::new);
     let mut error_msg: Signal<Option<String>> = use_signal(|| None);
@@ -219,7 +228,7 @@ fn ChangeInitialPasswordForm(token: String, on_done: EventHandler<()>) -> Elemen
                 class: "w-full py-2 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 text-white font-semibold rounded-lg",
                 disabled: saving,
                 onclick: {
-                    let token = token.clone();
+                    let credentials = credentials.clone();
                     move |_| {
                         let np = new_password();
                         let cp = confirm();
@@ -229,9 +238,9 @@ fn ChangeInitialPasswordForm(token: String, on_done: EventHandler<()>) -> Elemen
                         }
                         error_msg.set(None);
                         saving.set(true);
-                        let token = token.clone();
+                        let TemporaryCredentials { username, password } = credentials.clone();
                         spawn(async move {
-                            match change_initial_password(token, np).await {
+                            match change_initial_password(username, password, np).await {
                                 Ok(()) => on_done.call(()),
                                 Err(e) => {
                                     error_msg.set(Some(e.to_string()));

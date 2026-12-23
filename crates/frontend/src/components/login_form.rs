@@ -2,11 +2,19 @@ use dioxus::prelude::*;
 
 use crate::{
     Route,
-    routes::landing_page::{get_sso_config, perform_login},
+    routes::landing_page::{LoginOutcome, get_sso_config, perform_login},
 };
 
+/// The credentials of a user who must change their password, kept to prove the
+/// temporary password when they do. No `Debug`, so that they can't be logged.
+#[derive(Clone, PartialEq)]
+pub(crate) struct TemporaryCredentials {
+    pub(crate) username: String,
+    pub(crate) password: String,
+}
+
 #[component]
-pub(crate) fn LoginForm(on_must_change: EventHandler<String>, #[props(default)] initial_error: Option<String>) -> Element {
+pub(crate) fn LoginForm(on_must_change: EventHandler<TemporaryCredentials>, #[props(default)] initial_error: Option<String>) -> Element {
     let navigator = use_navigator();
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
@@ -50,12 +58,12 @@ pub(crate) fn LoginForm(on_must_change: EventHandler<String>, #[props(default)] 
                     error_msg.set(None);
                     loading.set(true);
                     spawn(async move {
-                        match perform_login(un, pw).await {
-                            Ok(None) => {
+                        match perform_login(un.clone(), pw.clone()).await {
+                            Ok(LoginOutcome::LoggedIn) => {
                                 navigator.push(Route::HomePage {});
                             }
-                            Ok(Some(token)) => {
-                                on_must_change.call(token);
+                            Ok(LoginOutcome::MustChangePassword) => {
+                                on_must_change.call(TemporaryCredentials { username: un, password: pw });
                                 loading.set(false);
                             }
                             Err(ServerFnError::ServerError { message, .. }) => {

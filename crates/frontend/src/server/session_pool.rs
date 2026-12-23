@@ -260,7 +260,7 @@ mod tests {
         Router,
         body::Body,
         extract::{Extension, Path},
-        http::{Method, Request, StatusCode, header},
+        http::{HeaderMap, Method, Request, StatusCode, header},
         routing::get,
     };
     use axum_session::{SessionConfig, SessionLayer};
@@ -314,6 +314,7 @@ mod tests {
     /// Everyone's starting password.
     const PASSWORD: &str = "old password";
     const NEW_PASSWORD: &str = "new password";
+    const OTHER_PASSWORD: &str = "other password";
 
     /// Hashed once, because hashing is slow by design.
     static PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| User::encrypt_password(PASSWORD).unwrap());
@@ -359,6 +360,13 @@ mod tests {
                 _ => panic!("unexpected user id {id}"),
             };
             Some(User::fake(id, name, PASSWORD_HASH.as_str(), format!("{name}@example.com"), capabilities))
+        }
+
+        fn user_by_name(&self, username: &str) -> Option<User> {
+            [ALICE, BOB, CAROL]
+                .into_iter()
+                .filter_map(|id| self.user(id))
+                .find(|user| user.username.eq_ignore_ascii_case(username))
         }
 
         /// Changes a user directly, as test setup.
@@ -483,6 +491,11 @@ mod tests {
             Box::pin(async move { result })
         });
         let fake = db.clone();
+        repo.expect_find_by_username().returning(move |_, username| {
+            let user = fake.user_by_name(username);
+            Box::pin(async move { Ok(user) })
+        });
+        let fake = db.clone();
         repo.expect_list_users().returning(move |_, _, _| {
             let users = [ALICE, BOB, CAROL].into_iter().filter_map(|id| fake.user(id)).collect();
             Box::pin(async move { Ok(users) })
@@ -567,16 +580,38 @@ mod tests {
 
         /// Calls a server function and returns its status and body.
         async fn call(&self, path: &str, cookie: &str, args: serde_json::Value) -> (StatusCode, String) {
-            let request = Request::builder()
+            let (status, body, _) = self.call_from(path, Some(cookie), args).await;
+            (status, body)
+        }
+
+        /// Calls a server function, from a new browser if there is no cookie,
+        /// and returns its status, body and session cookie.
+        async fn call_from(&self, path: &str, cookie: Option<&str>, args: serde_json::Value) -> (StatusCode, String, String) {
+            let mut request = Request::builder()
                 .method(Method::POST)
                 .uri(path)
-                .header(header::COOKIE, cookie)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(args.to_string()))
-                .unwrap();
-            let response = self.router.clone().oneshot(request).await.unwrap();
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(cookie) = cookie {
+                request = request.header(header::COOKIE, cookie);
+            }
+            let response = self.router.clone().oneshot(request.body(Body::from(args.to_string())).unwrap()).await.unwrap();
             let status = response.status();
-            (status, body_text(response.into_body()).await)
+            let cookie = session_cookie(response.headers());
+            (status, body_text(response.into_body()).await, cookie)
+        }
+
+        /// Calls `perform_login` from a new browser and returns its status,
+        /// body and session cookie.
+        async fn try_login(&self, username: &str, password: &str) -> (StatusCode, String, String) {
+            let args = serde_json::json!({ "username": username, "password": password });
+            self.call_from("/api/v1/auth/login", None, args).await
+        }
+
+        /// Calls `change_initial_password` and returns its status, body and
+        /// session cookie.
+        async fn try_forced_change(&self, cookie: Option<&str>, username: &str, current: &str, new: &str) -> (StatusCode, String, String) {
+            let args = serde_json::json!({ "username": username, "current_password": current, "new_password": new });
+            self.call_from("/api/v1/auth/change_initial_password", cookie, args).await
         }
 
         /// Calls `admin_clear_user_sso` and returns its status and body.
@@ -642,15 +677,19 @@ mod tests {
         let response = router.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}");
 
-        let cookie = response
-            .headers()
+        let cookie = session_cookie(response.headers());
+        (cookie, body_text(response.into_body()).await)
+    }
+
+    /// Returns the session cookie set by a response.
+    fn session_cookie(headers: &HeaderMap) -> String {
+        headers
             .get_all(header::SET_COOKIE)
             .iter()
             .filter_map(|value| value.to_str().unwrap().split(';').next())
             .find(|value| value.starts_with("session="))
             .expect("session cookie")
-            .to_owned();
-        (cookie, body_text(response.into_body()).await)
+            .to_owned()
     }
 
     async fn body_text(body: Body) -> String {
@@ -1077,6 +1116,203 @@ mod tests {
         assert!(db.user(BOB).unwrap().check_password(NEW_PASSWORD));
         assert_eq!(app.whoami(&bob_phone).await, "anonymous");
         assert_eq!(app.whoami(&bob_laptop).await, "bob");
+    }
+
+    // ─── perform_login and change_initial_password ───────────────────────────
+
+    /// A database where Bob has to change his password, which is `PASSWORD`.
+    fn db_with_pending_bob() -> Arc<FakeDb> {
+        let db = Arc::new(FakeDb::default());
+        db.edit_user(BOB, |user| user.change_password_on_login = true);
+        db
+    }
+
+    /// Asserts that Bob still has to change `PASSWORD` and that no sessions
+    /// were ended.
+    fn assert_bob_unchanged(db: &FakeDb) {
+        let bob = db.user(BOB).unwrap();
+        assert!(bob.change_password_on_login);
+        assert_eq!(bob.password_hash, *PASSWORD_HASH);
+        assert_eq!(*db.deletes.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn login_without_a_pending_change_signs_in() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+
+        let (status, body, cookie) = app.try_login("bob", PASSWORD).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, r#""LoggedIn""#);
+        assert_eq!(app.whoami(&cookie).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn pending_login_returns_no_token_and_no_session() {
+        let db = db_with_pending_bob();
+        let app = TestApp::start(&db).await;
+
+        let (status, body, cookie) = app.try_login("bob", PASSWORD).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains(&UserToken::new(BOB).to_string()), "{body}");
+        assert_eq!(body, r#""MustChangePassword""#);
+        assert_eq!(app.whoami(&cookie).await, "anonymous");
+        assert_eq!(db.session_ids(BOB), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn forced_change_signs_in_and_ends_other_sessions() {
+        // The browser can already be signed in as Bob, through SSO.
+        for signed_in in [false, true] {
+            let db = db_with_pending_bob();
+            let app = TestApp::start(&db).await;
+            let alice = app.sign_in(ALICE).await;
+            let bob_phone = app.sign_in(BOB).await;
+            let before = if signed_in {
+                app.sign_in(BOB).await
+            } else {
+                app.try_login("bob", PASSWORD).await.2
+            };
+
+            let (status, body, bob_laptop) = app.try_forced_change(Some(&before), "bob", PASSWORD, NEW_PASSWORD).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let bob = db.user(BOB).unwrap();
+            assert!(bob.check_password(NEW_PASSWORD));
+            assert!(!bob.change_password_on_login);
+            app.save(&bob_phone).await;
+            app.save(&bob_laptop).await;
+            assert_eq!(db.session_ids(BOB).len(), 1);
+            assert_eq!(app.whoami(&bob_phone).await, "anonymous");
+            assert_eq!(app.whoami(&bob_laptop).await, "bob");
+            // Signing in renewed the session id.
+            assert_eq!(app.whoami(&before).await, "anonymous");
+            assert_eq!(app.whoami(&alice).await, "alice");
+            // The new session is the one in the database too.
+            let app = TestApp::start(&db).await;
+            assert_eq!(app.whoami(&bob_laptop).await, "bob");
+
+            let (status, body, cookie) = app.try_login("bob", NEW_PASSWORD).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(app.whoami(&cookie).await, "bob");
+            let (status, body, cookie) = app.try_login("bob", PASSWORD).await;
+            assert_ne!(status, StatusCode::OK);
+            assert!(body.contains("Invalid username or password"), "{body}");
+            assert_eq!(app.whoami(&cookie).await, "anonymous");
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_change_works_without_a_cookie() {
+        let db = db_with_pending_bob();
+        let app = TestApp::start(&db).await;
+
+        let (status, body, cookie) = app.try_forced_change(None, "bob", PASSWORD, NEW_PASSWORD).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(app.whoami(&cookie).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn refused_forced_changes_look_the_same_and_change_nothing() {
+        let db = db_with_pending_bob();
+        let app = TestApp::start(&db).await;
+        let bob_phone = app.sign_in(BOB).await;
+        let login_failure = app.try_login("bob", "wrong password").await;
+        assert!(login_failure.1.contains(r#""Invalid username or password""#), "{}", login_failure.1);
+
+        for (username, current, new) in [
+            ("bob", "wrong password", NEW_PASSWORD),
+            ("nobody", PASSWORD, NEW_PASSWORD),
+            // Alice has no change pending.
+            ("alice", PASSWORD, NEW_PASSWORD),
+            // The new password is only looked at once the old one is proven.
+            ("bob", "wrong password", ""),
+            ("bob", "wrong password", "wrong password"),
+            ("alice", PASSWORD, ""),
+            ("alice", PASSWORD, PASSWORD),
+        ] {
+            let (status, body, cookie) = app.try_forced_change(None, username, current, new).await;
+
+            assert_eq!((status, &body), (login_failure.0, &login_failure.1), "{username}, {current}, {new}");
+            assert_eq!(app.whoami(&cookie).await, "anonymous");
+        }
+
+        assert_bob_unchanged(&db);
+        assert_eq!(db.user(ALICE).unwrap().password_hash, *PASSWORD_HASH);
+        assert_eq!(app.whoami(&bob_phone).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn forced_change_with_only_a_token_is_refused() {
+        let db = db_with_pending_bob();
+        let app = TestApp::start(&db).await;
+        let args = serde_json::json!({ "token": UserToken::new(BOB).to_string(), "new_password": NEW_PASSWORD });
+
+        let (status, body, cookie) = app.call_from("/api/v1/auth/change_initial_password", None, args).await;
+
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert_bob_unchanged(&db);
+        assert_eq!(app.whoami(&cookie).await, "anonymous");
+    }
+
+    #[tokio::test]
+    async fn forced_change_needs_a_different_new_password() {
+        for (new, message) in [
+            ("", "Password must not be empty"),
+            ("   ", "Password must not be empty"),
+            (PASSWORD, "New password must be different from the temporary password"),
+        ] {
+            let db = db_with_pending_bob();
+            let app = TestApp::start(&db).await;
+
+            let (status, body, cookie) = app.try_forced_change(None, "bob", PASSWORD, new).await;
+
+            assert_ne!(status, StatusCode::OK);
+            assert!(body.contains(message), "{body}");
+            assert_bob_unchanged(&db);
+            assert_eq!(app.whoami(&cookie).await, "anonymous");
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_forced_change_cannot_be_repeated() {
+        let db = db_with_pending_bob();
+        let app = TestApp::start(&db).await;
+        let (status, body, _) = app.try_forced_change(None, "bob", PASSWORD, NEW_PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        for current in [PASSWORD, NEW_PASSWORD] {
+            let (status, body, cookie) = app.try_forced_change(None, "bob", current, OTHER_PASSWORD).await;
+
+            assert_ne!(status, StatusCode::OK);
+            assert!(body.contains("Invalid username or password"), "{body}");
+            assert_eq!(app.whoami(&cookie).await, "anonymous");
+        }
+        assert!(db.user(BOB).unwrap().check_password(NEW_PASSWORD));
+    }
+
+    #[tokio::test]
+    async fn second_admin_reset_replaces_the_first_temporary_password() {
+        let db = db_with_pending_bob();
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let (status, body) = app.try_reset_bob(&alice).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body, cookie) = app.try_forced_change(None, "bob", PASSWORD, OTHER_PASSWORD).await;
+
+        assert_ne!(status, StatusCode::OK);
+        assert!(body.contains("Invalid username or password"), "{body}");
+        assert_eq!(app.whoami(&cookie).await, "anonymous");
+        let bob = db.user(BOB).unwrap();
+        assert!(bob.check_password(NEW_PASSWORD));
+        assert!(bob.change_password_on_login);
+
+        let (status, body, _) = app.try_forced_change(None, "bob", NEW_PASSWORD, OTHER_PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     // ─── auth_config ─────────────────────────────────────────────────────────
