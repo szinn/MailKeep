@@ -100,6 +100,11 @@ pub enum Error {
     #[error(transparent)]
     LeftoverRefusal(#[from] LeftoverRefusal),
 
+    /// Committing failed, so the changes may or may not have been saved. Only
+    /// from calls that say so: others return the cause itself.
+    #[error("Couldn't tell whether the changes were saved: {0}")]
+    OutcomeUnknown(Box<Self>),
+
     #[cfg(any(test, feature = "test-support"))]
     #[error("Mock not configured: {0}")]
     MockNotConfigured(&'static str),
@@ -124,6 +129,7 @@ impl Error {
             Self::BlobNotFound { .. } | Self::FolderNotFound(_) | Self::FolderRowNotFound(_) | Self::AccountRowNotFound => ErrorKind::NotFound,
             Self::RepositoryError(e) => e.kind(),
             Self::LeftoverRefusal(_) => ErrorKind::Conflict,
+            Self::OutcomeUnknown(cause) => cause.kind(),
             Self::FrontendError(_) => ErrorKind::Internal,
             #[cfg(any(test, feature = "test-support"))]
             Self::MockNotConfigured(_) => ErrorKind::Internal,

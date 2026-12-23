@@ -24,6 +24,7 @@ sqlite = []
 greenmail = ["dep:mk-imap", "dep:rustls", "dep:testcontainers", "dep:async-imap", "dep:tokio-rustls", "dep:futures"]
 
 [dependencies]
+mailkeep = { workspace = true, features = ["server"] }
 mk-core = { workspace = true, features = ["test-support"] }
 mk-database.workspace = true
 mk-imap = { workspace = true, optional = true, features = ["test-support"] }

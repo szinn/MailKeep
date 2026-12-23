@@ -1,23 +1,33 @@
 //! Integration tests for removing stored mail after a user or an account is
 //! deleted: a real SQLite database, encrypted files and search index in a temp
 //! dir, and the real job worker. Only the IMAP port is a mock, so nothing is
-//! syncing.
+//! syncing. Also mail left behind by accounts deleted without a cleanup, which
+//! `mailkeep leftovers` finds and queues one for.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
+    io,
+    path::{Path, PathBuf},
+    process::ExitCode,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use chrono::Utc;
+use mailkeep::{
+    commands::LeftoversArgs,
+    config::{DataPaths, database_url},
+    leftovers::{Console, Input, run_in},
+};
 use mk_core::{
     CoreServices,
-    account::{AccountId, CleanupAccountJob, CreateAccountParams},
+    account::{AccountId, AccountToken, CleanupAccountJob, CreateAccountParams},
     auth::NewSession,
     create_core_subsystem,
     folder::NewFolderRequest,
     imap::{ImapPort, ImapServerConfig, MockImapPort, TlsMode},
-    jobs::Enqueueable,
+    ingest::ParseMessageJob,
+    jobs::{Enqueueable, JobRepositoryExt},
     message::{Message, MessageFlags, ParsedMessage},
     repository::{RepositoryService, transaction},
     test_support::{default_external_services_builder, test_cipher_service},
@@ -30,6 +40,7 @@ use mk_storage::create_filesystem_storage;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 use secrecy::SecretString;
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle, Toplevel};
 
 // ─── Harness ───────────────────────────────────────────────────────────────
@@ -49,9 +60,7 @@ struct Stack {
 
 async fn setup() -> Stack {
     let dir = TempDir::new().unwrap();
-    let db = open_database(&format!("sqlite://{}?mode=rwc", dir.path().join("test.sqlite").display()))
-        .await
-        .unwrap();
+    let db = open_database(&database_url(dir.path())).await.unwrap();
     let repos = create_repository_service(db.clone()).await.unwrap();
     let cipher = test_cipher_service();
     let storage = create_filesystem_storage(dir.path(), cipher.clone()).await.unwrap();
@@ -197,6 +206,77 @@ impl Stack {
             .unwrap();
     }
 
+    /// An account deleted by a version that didn't clean up after it. The job
+    /// that parsed its message is still there.
+    async fn add_leftover(&self, user_id: UserId, word: &str) -> AccountId {
+        let account_id = self.add_account(user_id, word).await;
+        let message = self.message(account_id).await;
+        let job = ParseMessageJob {
+            account_id,
+            folder_id: 1,
+            uid: 1,
+            uidvalidity: 1000,
+            content_hash: message.content_hash,
+            internal_date: Utc::now(),
+            flags: MessageFlags::default(),
+        };
+        transaction(&**self.repos.repository(), |tx| {
+            let jobs = self.repos.job_repository().clone();
+            Box::pin(async move { jobs.enqueue(tx, &job).await })
+        })
+        .await
+        .unwrap();
+        self.execute("UPDATE jobs SET status = 'Completed', completed_at = created_at, version = version + 1 WHERE job_type = 'parse_message'")
+            .await;
+        self.execute(&format!("DELETE FROM accounts WHERE id = {account_id}")).await;
+        account_id
+    }
+
+    /// Every file, except the one SQLite uses for its locks. The database's own
+    /// files are among them, so a changed row shows too.
+    fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn add(dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    add(&path, files);
+                } else if !path.ends_with("mailkeep.db-shm") {
+                    let content = std::fs::read(&path).unwrap();
+                    files.insert(path, content);
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        add(self.dir.path(), &mut files);
+        files
+    }
+
+    /// Runs `mailkeep leftovers`, typing `answer` at its question. Returns
+    /// the exit code, the output and the errors.
+    async fn leftovers(&self, delete: &[AccountId], answer: &str) -> (ExitCode, String, String) {
+        self.leftovers_with(delete, &mut Typed { answer, asked: None }).await
+    }
+
+    async fn leftovers_with(&self, delete: &[AccountId], input: &mut Typed<'_>) -> (ExitCode, String, String) {
+        let args = LeftoversArgs {
+            delete: delete.to_vec(),
+            yes: false,
+        };
+        let paths = DataPaths {
+            metadata_path: self.dir.path().into(),
+            storage_path: self.dir.path().into(),
+        };
+        let (mut output, mut errors) = (vec![], vec![]);
+        let mut console = Console {
+            input,
+            output: &mut output,
+            errors: &mut errors,
+            is_terminal: true,
+        };
+        let code = run_in(&args, &paths, &mut console).await;
+        (code, String::from_utf8(output).unwrap(), String::from_utf8(errors).unwrap())
+    }
+
     async fn assert_mail_intact(&self, user_id: UserId, account_id: AccountId, word: &str) {
         let message = self.message(account_id).await;
         let raw = self.services.raw_storage_service.get(account_id, &message.content_hash).await.unwrap();
@@ -253,6 +333,26 @@ impl Stack {
     async fn make_second_pass_due(&self) {
         self.execute("UPDATE jobs SET scheduled_at = created_at, version = version + 1 WHERE status = 'Pending'")
             .await;
+    }
+}
+
+/// One line of input.
+struct Typed<'a> {
+    answer: &'a str,
+    /// Told when the command has asked its question.
+    asked: Option<oneshot::Sender<()>>,
+}
+
+impl Input for Typed<'_> {
+    fn discard_waiting(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn read_line(&mut self) -> io::Result<Vec<u8>> {
+        if let Some(asked) = self.asked.take() {
+            asked.send(()).unwrap();
+        }
+        Ok(self.answer.into())
     }
 }
 
@@ -427,4 +527,132 @@ async fn failed_deletion_keeps_everything_and_records_no_jobs() {
     // Without the failure, the same deletion goes through.
     stack.services.user_service.delete_user(stack.admin, alice).await.unwrap();
     assert_eq!(stack.count_jobs("1 = 1").await, 2);
+}
+
+#[tokio::test]
+async fn leftovers_are_deleted_only_for_the_account_named() {
+    let stack = setup().await;
+    let alice = stack.add_user("alice").await;
+    let kept = stack.add_account(alice, "badger").await;
+    let named = stack.add_leftover(alice, "walrus").await;
+    let other = stack.add_leftover(alice, "ostrich").await;
+    let unrecognized = AccountToken::generate().id();
+    stack.services.raw_storage_service.put_if_absent(unrecognized, b"mail").await.unwrap();
+    let before = stack.files();
+
+    let (code, output, errors) = stack.leftovers(&[], "y\n").await;
+
+    assert_eq!((code, errors.as_str()), (ExitCode::SUCCESS, ""));
+    assert!(output.starts_with("2 deleted accounts still have mail in storage:\n"), "{output}");
+    for id in [named, other, unrecognized] {
+        assert!(output.contains(&format!("\n  {}  (folder {id})\n", AccountToken::new(id))), "{output}");
+    }
+    assert!(!output.contains(&kept.to_string()), "{output}");
+    assert!(stack.files() == before, "listing changes no file and no row");
+
+    let (code, output, errors) = stack.leftovers(&[named, unrecognized], "y\n").await;
+
+    let refusal = format!(
+        "Error: {} is unrecognized and can't be deleted here. Nothing was changed.\n",
+        AccountToken::new(unrecognized)
+    );
+    assert_eq!((code, output.as_str(), errors), (ExitCode::FAILURE, "", refusal));
+    assert!(stack.files() == before, "a refusal changes no file and no row");
+
+    let (code, output, errors) = stack.leftovers(&[named], "y\n").await;
+
+    assert_eq!((code, errors.as_str()), (ExitCode::SUCCESS, ""));
+    assert!(output.contains("\nQueued. "), "{output}");
+    assert_eq!(stack.has_files(named), (true, true), "the command itself deletes nothing");
+    assert_eq!(stack.count_jobs("job_type = 'cleanup_account'").await, 1);
+
+    stack.run_cleanups_until(0).await;
+
+    assert_eq!(stack.has_files(named), (false, false));
+    let mut left = before;
+    left.retain(|path, _| ["raw", "attachments"].iter().any(|kind| path.starts_with(stack.dir.path().join(kind))));
+    left.retain(|path, _| !path.iter().any(|part| part == named.to_string().as_str()));
+    let files = stack.files();
+    for (path, content) in &left {
+        assert_eq!(files.get(path), Some(content), "{}", path.display());
+    }
+    assert_eq!((stack.has_files(other), stack.has_files(unrecognized)), ((true, true), (true, false)));
+    stack.assert_mail_intact(alice, kept, "badger").await;
+
+    let (_, output, _) = stack.leftovers(&[], "y\n").await;
+    assert!(output.starts_with("1 deleted account still has mail in storage:\n"), "{output}");
+    assert!(!output.contains(&named.to_string()), "{output}");
+}
+
+/// The server holds the lock from before the command lists until the command
+/// has its answer and wants to queue.
+#[tokio::test]
+async fn leftovers_can_be_queued_while_the_server_writes() {
+    let stack = setup().await;
+    let alice = stack.add_user("alice").await;
+    stack.add_account(alice, "badger").await;
+    let leftover = stack.add_leftover(alice, "walrus").await;
+    let (writing, is_writing) = oneshot::channel();
+    let (asked, was_asked) = oneshot::channel();
+    let committed = Mutex::new(false);
+
+    let server = transaction(&**stack.repos.repository(), |tx| {
+        let jobs = stack.repos.job_repository().clone();
+        Box::pin(async move {
+            jobs.enqueue(tx, &CleanupAccountJob { account_id: 1 }).await?;
+            writing.send(()).unwrap();
+            was_asked.await.unwrap();
+            // Until the command's own transaction waits for the lock.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        })
+    });
+    let server = async {
+        server.await.unwrap();
+        *committed.lock().unwrap() = true;
+    };
+    let command = async {
+        is_writing.await.unwrap();
+        let result = stack
+            .leftovers_with(
+                &[leftover],
+                &mut Typed {
+                    answer: "y\n",
+                    asked: Some(asked),
+                },
+            )
+            .await;
+        assert!(*committed.lock().unwrap(), "the command waited for the server");
+        result
+    };
+    let ((), (code, _, errors)) = tokio::join!(server, command);
+
+    assert_eq!((code, errors.as_str()), (ExitCode::SUCCESS, ""));
+    assert_eq!(stack.count_jobs("job_type = 'cleanup_account' AND status = 'Pending'").await, 2);
+}
+
+/// Without a server, SQLite's extra files would stay if it weren't.
+#[tokio::test]
+async fn leftovers_closes_the_database_however_it_ends() {
+    let stack = setup().await;
+    let alice = stack.add_user("alice").await;
+    let kept = stack.add_account(alice, "badger").await;
+    let leftover = stack.add_leftover(alice, "walrus").await;
+    stack.repos.repository().close().await.unwrap();
+    let database_files = || {
+        let entries = std::fs::read_dir(stack.dir.path()).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.filter(|name| name.starts_with("mailkeep.db")).collect::<Vec<_>>()
+    };
+    assert_eq!(database_files(), ["mailkeep.db"]);
+
+    for (delete, answer, code) in [
+        (vec![], "", ExitCode::SUCCESS),
+        (vec![kept], "", ExitCode::FAILURE),
+        (vec![leftover], "n\n", ExitCode::FAILURE),
+        (vec![leftover], "y\n", ExitCode::SUCCESS),
+    ] {
+        assert_eq!(stack.leftovers(&delete, answer).await.0, code, "{delete:?} {answer:?}");
+        assert_eq!(database_files(), ["mailkeep.db"], "{delete:?} {answer:?}");
+    }
 }

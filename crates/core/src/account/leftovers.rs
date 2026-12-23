@@ -12,7 +12,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use chrono::{DateTime, Utc};
@@ -40,6 +43,8 @@ pub trait LeftoverService: Send + Sync {
     /// Queue one cleanup for each account in `selection`, or none at all if any
     /// of them may no longer be deleted, which is an
     /// [`Error::LeftoverRefusal`].
+    ///
+    /// Nothing was queued after any error but [`Error::OutcomeUnknown`].
     async fn queue_cleanup(&self, selection: LeftoverSelection) -> Result<(), Error>;
 }
 
@@ -154,6 +159,12 @@ impl Leftovers {
         self.database_has_accounts && !self.storage_has_accounts
     }
 
+    /// Without any, it may be new or incomplete, and nothing can be deleted.
+    #[must_use]
+    pub fn database_has_accounts(&self) -> bool {
+        self.database_has_accounts
+    }
+
     /// Choose the accounts whose mail to delete. An ID given twice counts once.
     /// Without any ID the selection is empty, and queuing it does nothing.
     ///
@@ -243,7 +254,9 @@ impl LeftoverService for LeftoverServiceImpl {
     async fn queue_cleanup(&self, selection: LeftoverSelection) -> Result<(), Error> {
         // The server's writes wait while this transaction is open, so it reads
         // only the few jobs it needs.
-        with_transaction!(self, account_repository, job_repository, |tx| {
+        let committing = Arc::new(AtomicBool::new(false));
+        let is_ready = committing.clone();
+        let result = with_transaction!(self, account_repository, job_repository, |tx| {
             let current = account_repository.list_all_ids(tx).await?;
             if current.is_empty() {
                 return Err(LeftoverRefusal::NoAccounts.into());
@@ -274,7 +287,16 @@ impl LeftoverService for LeftoverServiceImpl {
                 };
                 job_repository.enqueue(tx, &job).await?;
             }
+            // From here on only the commit is left to fail.
+            is_ready.store(true, Ordering::Relaxed);
             Ok(())
+        });
+        result.map_err(|e| {
+            if committing.load(Ordering::Relaxed) {
+                Error::OutcomeUnknown(Box::new(e))
+            } else {
+                e
+            }
         })
     }
 }
@@ -436,6 +458,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        RepositoryError,
         account::{repository::MockAccountRepository, testing::recorded_job},
         jobs::{PRIORITY_USER, repository::MockJobRepository},
         message::MessageFlags,
@@ -459,6 +482,8 @@ mod tests {
         scan: StorageScan,
         /// Runs at the end of the storage scan.
         after_scan: Option<fn(&mut Self)>,
+        /// What fails with an error of the database: "begin" or "commit".
+        fails: Option<&'static str>,
         /// Every call made, in order.
         calls: Vec<String>,
     }
@@ -503,6 +528,13 @@ mod tests {
         fn cleanups(&self) -> Vec<AccountId> {
             let cleanups = self.jobs.iter().filter(|(job_type, _)| *job_type == CLEANUP);
             cleanups.map(|(_, job)| job.payload["account_id"].as_u64().unwrap()).collect()
+        }
+
+        fn fail(&self, call: &str) -> Result<(), Error> {
+            if self.fails == Some(call) {
+                return Err(RepositoryError::Busy("database is locked".into()).into());
+            }
+            Ok(())
         }
 
         fn share(self) -> Shared {
@@ -562,8 +594,9 @@ mod tests {
         }
 
         async fn commit(self: Box<Self>) -> Result<(), Error> {
-            self.0.lock().unwrap().calls.push("commit".into());
-            Ok(())
+            let mut world = self.0.lock().unwrap();
+            world.calls.push("commit".into());
+            world.fail("commit")
         }
 
         async fn rollback(self: Box<Self>) -> Result<(), Error> {
@@ -576,8 +609,9 @@ mod tests {
         let mut repository = MockRepository::new();
         let w = world.clone();
         repository.expect_begin().returning(move || {
+            let result = w.lock().unwrap().fail("begin");
             let tx = begin(&w, "begin");
-            Box::pin(async move { Ok(tx) })
+            Box::pin(async move { result.map(|()| tx) })
         });
         let w = world.clone();
         repository.expect_begin_read_only().returning(move || {
@@ -1164,5 +1198,22 @@ mod tests {
             assert!(!world.calls.iter().any(|call| call.starts_with("queue")));
             assert_eq!(world.calls.last().unwrap(), "rollback");
         }
+    }
+
+    /// Only a failed commit leaves open whether anything was queued.
+    #[tokio::test]
+    async fn an_error_tells_whether_the_outcome_is_known() {
+        let busy = |e: &Error| matches!(e, Error::RepositoryError(RepositoryError::Busy(_)));
+
+        let (result, world) = queue_after(|world| world.fails = Some("begin")).await;
+        assert!(busy(&result.unwrap_err()));
+        assert_eq!(world.lock().unwrap().cleanups(), [0; 0]);
+
+        let (result, world) = queue_after(|world| world.fails = Some("commit")).await;
+        match result {
+            Err(Error::OutcomeUnknown(cause)) => assert!(busy(&cause), "{cause:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(world.lock().unwrap().calls.last().unwrap(), "commit");
     }
 }

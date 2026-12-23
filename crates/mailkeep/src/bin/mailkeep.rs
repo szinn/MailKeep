@@ -18,7 +18,9 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(feature = "server")]
-async fn run_command() -> anyhow::Result<()> {
+async fn run_command() -> anyhow::Result<std::process::ExitCode> {
+    use std::process::ExitCode;
+
     use anyhow::Context;
     use mailkeep::{
         commands::{CommandLine, Commands},
@@ -33,9 +35,14 @@ async fn run_command() -> anyhow::Result<()> {
             let config = Config::load().context("Cannot load configuration")?;
             init_logging()?;
 
-            cmd_server(config).await
+            cmd_server(config).await?;
+            Ok(ExitCode::SUCCESS)
         }
-        Commands::Imap(args) => mailkeep::imap_inspect::run(args).await,
+        Commands::Imap(args) => {
+            mailkeep::imap_inspect::run(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Leftovers(args) => Ok(mailkeep::leftovers::run(args).await),
     }
 }
 
@@ -44,6 +51,7 @@ async fn cmd_server(config: mailkeep::config::Config) -> anyhow::Result<()> {
     use std::time::Duration;
 
     use anyhow::Context;
+    use mailkeep::config::database_url;
     use mk_core::{ExternalServicesBuilder, create_core_subsystem, create_services};
     use mk_database::{create_repository_service, open_database};
     use mk_frontend::server::create_frontend_subsystem;
@@ -53,8 +61,9 @@ async fn cmd_server(config: mailkeep::config::Config) -> anyhow::Result<()> {
 
     let span = tracing::span!(tracing::Level::TRACE, "MailKeep Startup").entered();
 
-    let database_path = format!("sqlite:///{}/mailkeep.db?mode=rwc", config.metadata_path.to_string_lossy());
-    let database = open_database(&database_path).await.context("Couldn't create database connection")?;
+    let database = open_database(&database_url(&config.metadata_path))
+        .await
+        .context("Couldn't create database connection")?;
     let repository_service = create_repository_service(database).await.context("Couldn't create database connection")?;
 
     let cipher_service = mk_core::crypto::create_cipher_service(&config.encryption_secret);

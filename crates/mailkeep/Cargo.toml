@@ -33,6 +33,7 @@ server = [
     "dep:mk-search",
     "dep:mk-storage",
     "dep:rpassword",
+    "dep:rustix",
     "dep:secrecy",
     "dep:serde",
     "dep:thiserror",
@@ -60,6 +61,7 @@ clap = { workspace = true, optional = true }
 config = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 rpassword = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
@@ -70,7 +72,12 @@ tracing-log = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
+mk-core = { workspace = true, features = ["test-support"] }
+
+async-trait.workspace = true
+chrono.workspace = true
 insta.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

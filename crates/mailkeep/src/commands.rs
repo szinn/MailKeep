@@ -1,3 +1,5 @@
+use mk_core::account::{AccountId, AccountToken};
+
 #[derive(Debug, clap::Parser)]
 #[command(
     name = "MailKeep",
@@ -33,7 +35,30 @@ pub enum Commands {
                       it.\n\nNote: Gmail and Fastmail require an app-specific password for IMAP."
     )]
     Imap(ImapArgs),
+
+    #[command(
+        display_order = 30,
+        about = "List or delete mail left behind by deleted accounts",
+        help_template = LEFTOVERS_HELP,
+        disable_version_flag = true
+    )]
+    Leftovers(LeftoversArgs),
 }
+
+// A template and not `long_about`, with which clap would put each option's
+// description on a line of its own.
+const LEFTOVERS_HELP: &str = "\
+List mail files left behind by deleted accounts, and delete them if asked.
+
+Without options this only lists and changes nothing. It's safe to run while
+the server is running.
+
+Only mail from accounts that this database shows were deleted can be deleted
+here. Anything else is listed as unrecognized and left alone.
+
+{usage-heading} {usage}
+
+{all-args}";
 
 #[derive(Debug, clap::Args)]
 pub struct ImapArgs {
@@ -58,4 +83,151 @@ pub enum TlsArg {
     Implicit,
     /// Upgrade a plaintext connection via STARTTLS (typically port 143)
     Starttls,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct LeftoversArgs {
+    /// Permanently delete the mail of these deleted accounts
+    #[arg(long, value_name = "ID", num_args = 1.., value_parser = parse_account_id)]
+    pub delete: Vec<AccountId>,
+    /// Don't ask for confirmation
+    #[arg(short, long, requires = "delete")]
+    pub yes: bool,
+}
+
+/// Reads an account ID, given as a token (`A_...`) or as the number that names
+/// its folder.
+///
+/// It must be written exactly as MailKeep writes it, also in capitals. The
+/// token decoder drops bits that don't fit, so a mistyped token could name
+/// another account.
+fn parse_account_id(text: &str) -> Result<AccountId, String> {
+    let from_token = AccountToken::parse(text).ok().filter(|token| token.to_string() == text).map(|token| token.id());
+    let from_number = || text.parse().ok().filter(|id: &AccountId| id.to_string() == text);
+    from_token
+        .or_else(from_number)
+        .filter(|id| (1..=i64::MAX as u64).contains(id))
+        .ok_or_else(|| "not an account ID. Copy it from the list, either the A_... form or the folder number".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{Parser, error::ErrorKind};
+
+    use super::*;
+
+    const TOKEN: &str = "A_KYW2RCUH7U6FW";
+    const NUMBER: &str = "3482910577120948213";
+    const ID: AccountId = 3_482_910_577_120_948_213;
+
+    fn parse(args: &[&str]) -> Result<LeftoversArgs, clap::Error> {
+        let command_line = CommandLine::try_parse_from(["mailkeep", "leftovers"].iter().chain(args))?;
+        match command_line.command {
+            Commands::Leftovers(args) => Ok(args),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn assert_rejected(args: &[&str], kind: ErrorKind) -> String {
+        let error = parse(args).expect_err(&format!("{args:?} must be rejected"));
+        assert_eq!((error.kind(), error.exit_code()), (kind, 2), "{args:?}");
+        error.to_string()
+    }
+
+    #[test]
+    fn leftovers_has_the_approved_help() {
+        for flag in ["--help", "-h"] {
+            let help = parse(&[flag]).unwrap_err();
+            assert_eq!(help.exit_code(), 0);
+            insta::allow_duplicates! {
+                insta::assert_snapshot!(help, @"
+                List mail files left behind by deleted accounts, and delete them if asked.
+
+                Without options this only lists and changes nothing. It's safe to run while
+                the server is running.
+
+                Only mail from accounts that this database shows were deleted can be deleted
+                here. Anything else is listed as unrecognized and left alone.
+
+                Usage: mailkeep leftovers [OPTIONS]
+
+                Options:
+                      --delete <ID>...  Permanently delete the mail of these deleted accounts
+                  -y, --yes             Don't ask for confirmation
+                  -h, --help            Print help
+                ");
+            }
+        }
+    }
+
+    #[test]
+    fn leftovers_is_in_the_command_list() {
+        let help = CommandLine::try_parse_from(["mailkeep", "--help"]).unwrap_err().to_string();
+        assert!(help.contains("\n  leftovers  List or delete mail left behind by deleted accounts\n"), "{help}");
+    }
+
+    #[test]
+    fn leftovers_only_lists_unless_told_to_delete() {
+        let args = parse(&[]).unwrap();
+        assert_eq!((args.delete, args.yes), (vec![], false));
+    }
+
+    #[test]
+    fn an_id_is_a_token_or_a_number() {
+        for args in [
+            &["--delete", TOKEN, "7", "-y"][..],
+            &["--delete", NUMBER, "--delete", "7", "--yes"],
+            &["-y", "--delete", TOKEN, "7"],
+        ] {
+            let args = parse(args).unwrap();
+            assert_eq!((args.delete, args.yes), (vec![ID, 7], true));
+        }
+        assert!(!parse(&["--delete", TOKEN]).unwrap().yes);
+        assert_eq!(parse(&["--delete", "9223372036854775807"]).unwrap().delete, [i64::MAX as u64]);
+    }
+
+    #[test]
+    fn delete_needs_an_id_and_yes_needs_delete() {
+        assert_rejected(&["--delete"], ErrorKind::InvalidValue);
+        assert_rejected(&["--delete", "--yes"], ErrorKind::InvalidValue);
+        assert_rejected(&["--delete="], ErrorKind::ValueValidation);
+        assert_rejected(&["--yes"], ErrorKind::MissingRequiredArgument);
+        // Not taken for something to delete.
+        assert_rejected(&[TOKEN], ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn an_id_must_be_written_as_mailkeep_writes_it() {
+        // The decoder drops the bits of the first letter that don't fit, so
+        // this one names the same account as `TOKEN`.
+        let mistyped = "A_SYW2RCUH7U6FW";
+        assert_eq!(AccountToken::parse(mistyped).unwrap().id(), ID);
+
+        for id in [
+            mistyped,
+            "a_kyw2rcuh7u6fw",
+            "A_kyw2rcuh7u6fw",
+            "KYW2RCUH7U6FW",
+            "A_KYW2RCUH7U6F",
+            "A_KYW2RCUH7U6FWW",
+            "A_",
+            "A_YYYYYYYYYYYYY",
+            "U_KYW2RCUH7U6FW",
+            " 7",
+            "7 ",
+            "007",
+            "+7",
+            "0",
+            "7,000",
+            "9223372036854775808",
+            "18446744073709551623",
+            "raw/7",
+            "\u{0667}",
+        ] {
+            let error = assert_rejected(&["--delete", "8", id], ErrorKind::ValueValidation);
+            assert!(error.contains("not an account ID"), "{error}");
+        }
+        // Would be an option of its own.
+        assert_rejected(&["--delete", "-7"], ErrorKind::UnknownArgument);
+    }
 }

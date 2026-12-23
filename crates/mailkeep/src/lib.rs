@@ -7,6 +7,8 @@ pub mod error;
 #[cfg(feature = "server")]
 pub mod imap_inspect;
 #[cfg(feature = "server")]
+pub mod leftovers;
+#[cfg(feature = "server")]
 pub mod logging;
 #[cfg(feature = "server")]
 pub mod runtime;

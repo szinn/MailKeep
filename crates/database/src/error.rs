@@ -62,6 +62,23 @@ mod sqlite_busy {
     pub const BUSY_SNAPSHOT: &str = "517";
 }
 
+/// SQLite result codes for writing to a database that can only be read, for
+/// example because it belongs to another user. All are variants of 8,
+/// `SQLITE_READONLY`. The one for a database file that was moved isn't here.
+mod sqlite_read_only {
+    pub const READONLY: &str = "8";
+    /// The `-shm` file can't be recovered after a crash.
+    pub const RECOVERY: &str = "264";
+    /// The `-shm` file can't be locked.
+    pub const CANTLOCK: &str = "520";
+    /// An unfinished transaction can't be undone.
+    pub const ROLLBACK: &str = "776";
+    /// The `-shm` file can't be created.
+    pub const CANTINIT: &str = "1288";
+    /// Files beside the database can't be created.
+    pub const DIRECTORY: &str = "1544";
+}
+
 /// 26: `SQLITE_NOTADB` — the file isn't a SQLite database.
 const SQLITE_NOTADB: &str = "26";
 
@@ -130,6 +147,15 @@ pub fn handle_dberr(error: DbErr) -> RepositoryError {
                 tracing::warn!(error_code = %code, error = %error, "Database busy/locked — transient, will retry");
                 RepositoryError::Busy(db_err.message().to_string())
             }
+            sqlite_read_only::READONLY
+            | sqlite_read_only::RECOVERY
+            | sqlite_read_only::CANTLOCK
+            | sqlite_read_only::ROLLBACK
+            | sqlite_read_only::CANTINIT
+            | sqlite_read_only::DIRECTORY => {
+                tracing::error!(error_code = %code, error = %error, "Database can't be written to");
+                RepositoryError::ReadOnly
+            }
             _ => {
                 tracing::error!(error_code = %code, error = %error, "Unhandled database error code");
                 RepositoryError::Database(error.to_string())
@@ -143,7 +169,7 @@ pub fn handle_dberr(error: DbErr) -> RepositoryError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt, time::Duration};
 
     use sea_orm::{ConnectOptions, ConnectionTrait, Database};
     use sqlx::sqlite::SqliteSynchronous;
@@ -165,5 +191,39 @@ mod tests {
 
         assert!(matches!(error, RepositoryError::Busy(_)), "{error:?}");
         assert_eq!(error.to_string(), "Database busy: database is locked");
+    }
+
+    #[tokio::test]
+    async fn a_database_that_cannot_be_written_to_is_read_only() {
+        let cases = [
+            ("DELETE", "test.sqlite", 0o444, sqlite_read_only::READONLY),
+            // SQLite can't create its own files beside the database.
+            ("DELETE", "", 0o555, sqlite_read_only::DIRECTORY),
+            ("WAL", "", 0o555, sqlite_read_only::DIRECTORY),
+        ];
+        for (journal, protected, mode, code) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.sqlite");
+            let url = |mode| format!("sqlite://{}?mode={mode}", path.display());
+            let owner = Database::connect(url("rwc")).await.unwrap();
+            let setup = format!("PRAGMA journal_mode = {journal}; CREATE TABLE t (id INTEGER)");
+            owner.execute_unprepared(&setup).await.unwrap();
+            owner.close().await.unwrap();
+            let protected = dir.path().join(protected);
+            std::fs::set_permissions(&protected, Permissions::from_mode(mode)).unwrap();
+
+            let error = match Database::connect(url("rw")).await {
+                Ok(other) => other.execute_unprepared("INSERT INTO t VALUES (1)").await.unwrap_err(),
+                Err(e) => e,
+            };
+            // Lets the folder be deleted.
+            std::fs::set_permissions(&protected, Permissions::from_mode(0o755)).unwrap();
+
+            let (DbErr::Exec(RuntimeErr::SqlxError(cause)) | DbErr::Query(RuntimeErr::SqlxError(cause))) = &error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(cause.as_database_error().unwrap().code().unwrap(), code, "{journal}");
+            assert!(matches!(handle_dberr(error), RepositoryError::ReadOnly), "{journal}");
+        }
     }
 }

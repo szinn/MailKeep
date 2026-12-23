@@ -3857,6 +3857,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
+ "mailkeep",
  "mk-core",
  "mk-database",
  "mk-imap",
@@ -4412,6 +4413,8 @@ name = "mailkeep"
 version = "0.1.15"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "chrono",
  "clap",
  "config",
  "insta",
@@ -4425,8 +4428,10 @@ dependencies = [
  "mk-search",
  "mk-storage",
  "rpassword",
+ "rustix",
  "secrecy",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-graceful-shutdown",
