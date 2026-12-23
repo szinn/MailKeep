@@ -9,6 +9,8 @@ pub enum ErrorKind {
     InvalidInput,
     /// Malformed request data.
     BadRequest,
+    /// The caller isn't allowed to do this.
+    Forbidden,
     /// Internal or infrastructure error.
     Internal,
     /// Service temporarily unavailable (transient — DB or storage unreachable).
@@ -25,6 +27,10 @@ pub enum Error {
 
     #[error("Validation error: {0}")]
     Validation(String),
+
+    /// The caller isn't allowed to do this. Holds the message to show.
+    #[error("{0}")]
+    Forbidden(String),
 
     #[error("Invalid transaction type")]
     InvalidTransactionType,
@@ -86,6 +92,7 @@ impl Error {
         match self {
             Self::InvalidId(_) | Self::InvalidPageSize(_) | Self::InvalidToken(_) => ErrorKind::BadRequest,
             Self::Validation(_) => ErrorKind::InvalidInput,
+            Self::Forbidden(_) => ErrorKind::Forbidden,
             Self::InvalidTransactionType
             | Self::Infrastructure(_)
             | Self::CryptoError(_)
@@ -192,6 +199,14 @@ mod tests {
         assert!(!Error::RepositoryError(RepositoryError::NotFound).is_transient());
         assert!(!Error::RepositoryError(RepositoryError::Constraint("dup".into())).is_transient());
         assert!(!Error::RepositoryError(RepositoryError::Database("boom".into())).is_transient());
+    }
+
+    #[test]
+    fn forbidden_shows_only_its_message() {
+        let e = Error::Forbidden("Insufficient permissions".into());
+        assert_eq!(e.to_string(), "Insufficient permissions");
+        assert_eq!(e.kind(), ErrorKind::Forbidden);
+        assert!(!e.is_transient());
     }
 
     #[test]

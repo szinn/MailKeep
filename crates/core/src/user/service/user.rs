@@ -3,8 +3,11 @@ use std::sync::Arc;
 use crate::{
     Error, RepositoryError,
     account::record_account_cleanup,
-    repository::RepositoryService,
-    user::{NewUser, User, UserId, UserToken},
+    repository::{RepositoryService, Transaction},
+    user::{
+        NewUser, User, UserId, UserRepository, UserToken,
+        permissions::{check_can_delete, check_can_edit, check_can_manage_users, insufficient_permissions},
+    },
     with_read_only_transaction, with_transaction,
 };
 
@@ -23,19 +26,25 @@ pub trait UserService: Send + Sync {
     /// Deletes the user, their accounts and their sessions, and records the
     /// jobs that remove the accounts' stored mail, atomically.
     ///
+    /// Fails with [`Error::Forbidden`], changing nothing, if the user with id
+    /// `caller_id` may not delete them.
+    ///
     /// Returns the ids of the deleted sessions. The web session layer also
     /// holds sessions in memory, so the caller must evict these ids from it;
     /// otherwise it can write those sessions back to the database.
-    async fn delete_user(&self, id: UserId) -> Result<Vec<String>, Error>;
+    async fn delete_user(&self, caller_id: UserId, id: UserId) -> Result<Vec<String>, Error>;
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, Error>;
     async fn find_by_token(&self, token: UserToken) -> Result<Option<User>, Error>;
     async fn find_by_username(&self, username: &str) -> Result<Option<User>, Error>;
     /// Removes the user's SSO link and deletes their sessions, atomically.
     ///
+    /// Fails with [`Error::Forbidden`], changing nothing, if the user with id
+    /// `caller_id` may not edit them.
+    ///
     /// Returns the ids of the deleted sessions. The web session layer also
     /// holds sessions in memory, so the caller must evict these ids from it;
     /// otherwise those sessions stay signed in.
-    async fn clear_oidc_identity(&self, id: UserId) -> Result<Vec<String>, Error>;
+    async fn clear_oidc_identity(&self, caller_id: UserId, id: UserId) -> Result<Vec<String>, Error>;
 }
 
 pub(crate) struct UserServiceImpl {
@@ -46,6 +55,28 @@ impl UserServiceImpl {
     pub(crate) fn new(repository_service: Arc<RepositoryService>) -> Self {
         Self { repository_service }
     }
+}
+
+/// Loads the user making a change and the one it is made to, in the change's
+/// own transaction so that their roles are the current ones. Only an admin gets
+/// as far as the target.
+///
+/// The SQLite pool has a single connection, so transactions queue and neither
+/// row can change before this one writes. Postgres or MySQL would also need to
+/// lock both rows here.
+async fn load_caller_and_target(
+    tx: &dyn Transaction,
+    user_repository: &dyn UserRepository,
+    caller_id: UserId,
+    target_id: UserId,
+) -> Result<(User, User), Error> {
+    let caller = user_repository.find_by_id(tx, caller_id).await?.ok_or_else(insufficient_permissions)?;
+    check_can_manage_users(&caller)?;
+    let target = user_repository
+        .find_by_id(tx, target_id)
+        .await?
+        .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
+    Ok((caller, target))
 }
 
 #[async_trait::async_trait]
@@ -73,12 +104,10 @@ impl UserService for UserServiceImpl {
         with_read_only_transaction!(self, user_repository, |tx| user_repository.list_users(tx, start_id, page_size).await)
     }
 
-    async fn delete_user(&self, id: UserId) -> Result<Vec<String>, Error> {
+    async fn delete_user(&self, caller_id: UserId, id: UserId) -> Result<Vec<String>, Error> {
         with_transaction!(self, user_repository, session_repository, account_repository, job_repository, |tx| {
-            let user = user_repository
-                .find_by_id(tx, id)
-                .await?
-                .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
+            let (caller, user) = load_caller_and_target(tx, &*user_repository, caller_id, id).await?;
+            check_can_delete(&caller, &user)?;
 
             // The account rows go with the user, so list them first.
             for account in account_repository.list_for_user(tx, id).await? {
@@ -103,8 +132,11 @@ impl UserService for UserServiceImpl {
         with_read_only_transaction!(self, user_repository, |tx| user_repository.find_by_username(tx, &username).await)
     }
 
-    async fn clear_oidc_identity(&self, id: UserId) -> Result<Vec<String>, Error> {
+    async fn clear_oidc_identity(&self, caller_id: UserId, id: UserId) -> Result<Vec<String>, Error> {
         with_transaction!(self, user_repository, session_repository, |tx| {
+            let (caller, user) = load_caller_and_target(tx, &*user_repository, caller_id, id).await?;
+            check_can_edit(&caller, &user)?;
+
             user_repository.clear_oidc_identity(tx, id).await?;
             session_repository.delete_by_user_id(tx, id).await
         })
@@ -129,7 +161,8 @@ mod tests {
         auth::repository::MockSessionRepository,
         jobs::repository::MockJobRepository,
         repository::testing::{TxLog, recording_repository},
-        user::{NewUser, User, UserToken, repository::user::MockUserRepository},
+        types::Capability,
+        user::{NewUser, User, UserId, UserToken, repository::user::MockUserRepository},
     };
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
@@ -185,6 +218,28 @@ mod tests {
             Box::pin(async move { Ok(accounts) })
         });
         account_repo
+    }
+
+    /// The Super Admin who deletes and unlinks users in these tests.
+    const CALLER: UserId = 1;
+
+    fn user_with_role(id: UserId, role: &[Capability]) -> User {
+        User::fake(id, format!("user{id}"), "hash", format!("user{id}@example.com"), role.iter().copied().collect())
+    }
+
+    /// Finds only the given users, each by their own id.
+    fn user_repo_finding(users: Vec<User>) -> MockUserRepository {
+        let mut user_repo = MockUserRepository::new();
+        user_repo.expect_find_by_id().returning(move |_, id| {
+            let user = users.iter().find(|user| user.id == id).cloned();
+            Box::pin(async move { Ok(user) })
+        });
+        user_repo
+    }
+
+    /// Finds `CALLER` and an ordinary user with id 7.
+    fn user_repo_with_caller_and_user() -> MockUserRepository {
+        user_repo_finding(vec![user_with_role(CALLER, &[Capability::SuperAdmin]), user_with_role(7, &[])])
     }
 
     fn database_error() -> Error {
@@ -298,14 +353,9 @@ mod tests {
 
     // ─── delete_user ─────────────────────────────────────────────────────────
 
-    /// Finds and deletes the user with id 7.
+    /// Finds and deletes the user with id 7, for `CALLER`.
     fn user_repo_with_deletable_user() -> MockUserRepository {
-        let user = User::fake(7, "alice", "hash", "alice@example.com", HashSet::new());
-        let mut user_repo = MockUserRepository::new();
-        user_repo.expect_find_by_id().withf(|_, id| *id == 7).returning(move |_, _| {
-            let user = user.clone();
-            Box::pin(async move { Ok(Some(user)) })
-        });
+        let mut user_repo = user_repo_with_caller_and_user();
         user_repo
             .expect_delete_user()
             .withf(|_, user| user.id == 7)
@@ -325,7 +375,7 @@ mod tests {
         let log = Arc::new(TxLog::default());
         let svc = create_recording_service(user_repo_with_deletable_user(), session_repo, &log);
 
-        let result = svc.delete_user(7).await;
+        let result = svc.delete_user(CALLER, 7).await;
 
         assert_eq!(result.unwrap(), vec!["sess-1".to_owned(), "sess-2".to_owned()]);
         assert_eq!(log.commits.load(Ordering::SeqCst), 1);
@@ -341,7 +391,7 @@ mod tests {
         let log = Arc::new(TxLog::default());
         let svc = create_recording_service(user_repo_with_deletable_user(), session_repo, &log);
 
-        let result = svc.delete_user(7).await;
+        let result = svc.delete_user(CALLER, 7).await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
         assert_eq!(log.commits.load(Ordering::SeqCst), 0);
@@ -350,12 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_user_error_rolls_back() {
-        let user = User::fake(7, "alice", "hash", "alice@example.com", HashSet::new());
-        let mut user_repo = MockUserRepository::new();
-        user_repo.expect_find_by_id().returning(move |_, _| {
-            let user = user.clone();
-            Box::pin(async move { Ok(Some(user)) })
-        });
+        let mut user_repo = user_repo_with_caller_and_user();
         user_repo.expect_delete_user().returning(|_, _| Box::pin(async { Err(database_error()) }));
         let mut session_repo = MockSessionRepository::new();
         // Either order is fine, as the transaction undoes both.
@@ -363,7 +408,7 @@ mod tests {
         let log = Arc::new(TxLog::default());
         let svc = create_recording_service(user_repo, session_repo, &log);
 
-        let result = svc.delete_user(7).await;
+        let result = svc.delete_user(CALLER, 7).await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
         assert_eq!(log.commits.load(Ordering::SeqCst), 0);
@@ -372,14 +417,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_user_not_found_deletes_no_sessions() {
-        let mut user_repo = MockUserRepository::new();
-        user_repo.expect_find_by_id().returning(|_, _| Box::pin(async { Ok(None) }));
+        let user_repo = user_repo_with_caller_and_user();
         let mut session_repo = MockSessionRepository::new();
         session_repo.expect_delete_by_user_id().times(0);
         let log = Arc::new(TxLog::default());
         let svc = create_recording_service(user_repo, session_repo, &log);
 
-        let result = svc.delete_user(999).await;
+        let result = svc.delete_user(CALLER, 999).await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound))));
         assert_eq!(log.commits.load(Ordering::SeqCst), 0);
@@ -390,12 +434,7 @@ mod tests {
         let recorded = RecordedCleanups::default();
         let expected = [(11, 0), (11, 10), (12, 0), (12, 10)];
 
-        let user = User::fake(7, "alice", "hash", "alice@example.com", HashSet::new());
-        let mut user_repo = MockUserRepository::new();
-        user_repo.expect_find_by_id().returning(move |_, _| {
-            let user = user.clone();
-            Box::pin(async move { Ok(Some(user)) })
-        });
+        let mut user_repo = user_repo_with_caller_and_user();
         let seen = recorded.clone();
         user_repo.expect_delete_user().times(1).returning(move |_, user| {
             // The account rows go with the user, so it would be too late now.
@@ -408,7 +447,7 @@ mod tests {
         let accounts = accounts_of_user(&[(11, true), (12, false)]);
         let svc = create_deletion_service(user_repo, session_repo, accounts, cleanup_job_repository(&recorded), &log);
 
-        svc.delete_user(7).await.unwrap();
+        svc.delete_user(CALLER, 7).await.unwrap();
 
         assert_eq!(*recorded.lock().unwrap(), expected);
         assert_eq!(log.commits.load(Ordering::SeqCst), 1);
@@ -430,23 +469,149 @@ mod tests {
         let cases = [(list_fails(), MockJobRepository::new()), (accounts_of_user(&[(11, true)]), enqueue_fails())];
 
         for (account_repo, job_repo) in cases {
-            let user = User::fake(7, "alice", "hash", "alice@example.com", HashSet::new());
-            let mut user_repo = MockUserRepository::new();
-            user_repo.expect_find_by_id().returning(move |_, _| {
-                let user = user.clone();
-                Box::pin(async move { Ok(Some(user)) })
-            });
+            let mut user_repo = user_repo_with_caller_and_user();
             user_repo.expect_delete_user().times(0);
             let mut session_repo = MockSessionRepository::new();
             session_repo.expect_delete_by_user_id().times(0);
             let log = Arc::new(TxLog::default());
             let svc = create_deletion_service(user_repo, session_repo, account_repo, job_repo, &log);
 
-            let result = svc.delete_user(7).await;
+            let result = svc.delete_user(CALLER, 7).await;
 
             assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
             assert_eq!(log.commits.load(Ordering::SeqCst), 0);
             assert_eq!(log.rollbacks.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    // ─── who may delete and unlink whom ──────────────────────────────────────
+
+    const SUPER_ADMIN: UserId = 1;
+    const ADMIN: UserId = 2;
+    const OTHER_ADMIN: UserId = 3;
+    const USER: UserId = 4;
+    const OTHER_USER: UserId = 5;
+    const MISSING: UserId = 99;
+
+    fn user_repo_with_every_role() -> MockUserRepository {
+        user_repo_finding(vec![
+            user_with_role(SUPER_ADMIN, &[Capability::SuperAdmin]),
+            user_with_role(ADMIN, &[Capability::Admin]),
+            user_with_role(OTHER_ADMIN, &[Capability::Admin]),
+            user_with_role(USER, &[]),
+            user_with_role(OTHER_USER, &[]),
+        ])
+    }
+
+    /// A service that can only look users up: its mocks panic on a deletion,
+    /// an account listing, a cleanup job or a session change.
+    fn create_refusing_service(log: &Arc<TxLog>) -> UserServiceImpl {
+        create_deletion_service(
+            user_repo_with_every_role(),
+            MockSessionRepository::new(),
+            MockAccountRepository::new(),
+            MockJobRepository::new(),
+            log,
+        )
+    }
+
+    #[track_caller]
+    fn assert_refused(result: &Result<Vec<String>, Error>, message: &str, log: &TxLog, case: &str) {
+        assert!(matches!(result, Err(Error::Forbidden(m)) if m == message), "{case}: {result:?}");
+        assert_eq!(log.commits.load(Ordering::SeqCst), 0, "{case}");
+        assert_eq!(log.rollbacks.load(Ordering::SeqCst), 1, "{case}");
+    }
+
+    #[tokio::test]
+    async fn test_delete_user_refusals_write_nothing() {
+        let not_admin = "Insufficient permissions";
+        let own = "You cannot delete your own account";
+        let super_admin = "Cannot delete the Super Admin user";
+        for (caller, target, message) in [
+            (SUPER_ADMIN, SUPER_ADMIN, own),
+            (ADMIN, ADMIN, own),
+            (ADMIN, OTHER_ADMIN, "Only Super Admin can delete an Admin user"),
+            (ADMIN, SUPER_ADMIN, super_admin),
+            (USER, USER, not_admin),
+            (USER, OTHER_USER, not_admin),
+            (USER, ADMIN, not_admin),
+            (USER, SUPER_ADMIN, not_admin),
+            (USER, MISSING, not_admin),
+            (MISSING, USER, not_admin),
+            (MISSING, MISSING, not_admin),
+        ] {
+            let log = Arc::new(TxLog::default());
+            let result = create_refusing_service(&log).delete_user(caller, target).await;
+            assert_refused(&result, message, &log, &format!("{caller} deleting {target}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_clear_oidc_identity_refusals_write_nothing() {
+        let not_admin = "Insufficient permissions";
+        for (caller, target, message) in [
+            (ADMIN, OTHER_ADMIN, "Only Super Admin can edit an Admin user"),
+            (ADMIN, SUPER_ADMIN, "Only Super Admin can edit a Super Admin user"),
+            (USER, USER, not_admin),
+            (USER, OTHER_USER, not_admin),
+            (USER, ADMIN, not_admin),
+            (USER, SUPER_ADMIN, not_admin),
+            (USER, MISSING, not_admin),
+            (MISSING, USER, not_admin),
+            (MISSING, MISSING, not_admin),
+        ] {
+            let log = Arc::new(TxLog::default());
+            let result = create_refusing_service(&log).clear_oidc_identity(caller, target).await;
+            assert_refused(&result, message, &log, &format!("{caller} unlinking {target}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_allowed_deletions_and_unlinks_go_through() {
+        let session_repo = |target| {
+            let mut session_repo = MockSessionRepository::new();
+            session_repo
+                .expect_delete_by_user_id()
+                .withf(move |_, id| *id == target)
+                .times(1)
+                .returning(|_, _| Box::pin(async { Ok(vec![]) }));
+            session_repo
+        };
+
+        for (caller, target) in [(SUPER_ADMIN, ADMIN), (SUPER_ADMIN, USER), (ADMIN, USER)] {
+            let mut user_repo = user_repo_with_every_role();
+            user_repo
+                .expect_delete_user()
+                .withf(move |_, user| user.id == target)
+                .times(1)
+                .returning(|_, user| Box::pin(async move { Ok(user) }));
+            let log = Arc::new(TxLog::default());
+            let svc = create_recording_service(user_repo, session_repo(target), &log);
+
+            svc.delete_user(caller, target).await.unwrap();
+
+            assert_eq!(log.commits.load(Ordering::SeqCst), 1, "{caller} deleting {target}");
+        }
+
+        for (caller, target) in [
+            (SUPER_ADMIN, SUPER_ADMIN),
+            (SUPER_ADMIN, ADMIN),
+            (SUPER_ADMIN, USER),
+            (ADMIN, ADMIN),
+            (ADMIN, USER),
+        ] {
+            let mut user_repo = user_repo_with_every_role();
+            user_repo
+                .expect_clear_oidc_identity()
+                .withf(move |_, id| *id == target)
+                .times(1)
+                .returning(|_, _| Box::pin(async { Ok(()) }));
+            let log = Arc::new(TxLog::default());
+            let svc = create_recording_service(user_repo, session_repo(target), &log);
+
+            svc.clear_oidc_identity(caller, target).await.unwrap();
+
+            assert_eq!(log.commits.load(Ordering::SeqCst), 1, "{caller} unlinking {target}");
         }
     }
 
@@ -656,7 +821,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_clear_oidc_identity_returns_deleted_session_ids() {
-        let mut user_repo = MockUserRepository::new();
+        let mut user_repo = user_repo_with_caller_and_user();
         user_repo
             .expect_clear_oidc_identity()
             .withf(|_, id| *id == 7)
@@ -671,7 +836,7 @@ mod tests {
         let log = Arc::new(TxLog::default());
         let svc = create_recording_service(user_repo, session_repo, &log);
 
-        let result = svc.clear_oidc_identity(7).await;
+        let result = svc.clear_oidc_identity(CALLER, 7).await;
 
         assert_eq!(result.unwrap(), vec!["sess-1".to_owned(), "sess-2".to_owned()]);
         assert_eq!(log.commits.load(Ordering::SeqCst), 1);
@@ -680,7 +845,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_clear_oidc_identity_session_delete_error_rolls_back() {
-        let mut user_repo = MockUserRepository::new();
+        let mut user_repo = user_repo_with_caller_and_user();
         user_repo.expect_clear_oidc_identity().returning(|_, _| Box::pin(async { Ok(()) }));
         let mut session_repo = MockSessionRepository::new();
         session_repo
@@ -689,7 +854,7 @@ mod tests {
         let log = Arc::new(TxLog::default());
         let svc = create_recording_service(user_repo, session_repo, &log);
 
-        let result = svc.clear_oidc_identity(7).await;
+        let result = svc.clear_oidc_identity(CALLER, 7).await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
         assert_eq!(log.commits.load(Ordering::SeqCst), 0);
@@ -697,8 +862,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_clear_oidc_identity_not_found_changes_nothing() {
+        let log = Arc::new(TxLog::default());
+        let svc = create_recording_service(user_repo_with_caller_and_user(), MockSessionRepository::new(), &log);
+
+        let result = svc.clear_oidc_identity(CALLER, 999).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound))));
+        assert_eq!(log.commits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn test_clear_oidc_identity_link_clear_error_keeps_sessions() {
-        let mut user_repo = MockUserRepository::new();
+        let mut user_repo = user_repo_with_caller_and_user();
         user_repo
             .expect_clear_oidc_identity()
             .returning(|_, _| Box::pin(async { Err(database_error()) }));
@@ -707,7 +883,7 @@ mod tests {
         let log = Arc::new(TxLog::default());
         let svc = create_recording_service(user_repo, session_repo, &log);
 
-        let result = svc.clear_oidc_identity(7).await;
+        let result = svc.clear_oidc_identity(CALLER, 7).await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
         assert_eq!(log.commits.load(Ordering::SeqCst), 0);

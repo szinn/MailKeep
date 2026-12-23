@@ -1,6 +1,10 @@
 use dioxus::prelude::*;
 #[cfg(feature = "server")]
-use mk_core::{CoreServices, types::Capability, user::NewUser};
+use mk_core::{
+    CoreServices,
+    types::Capability,
+    user::{NewUser, check_can_update},
+};
 #[cfg(feature = "server")]
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
@@ -176,21 +180,18 @@ pub(crate) async fn admin_update_user(
         .map_err(to_server_err)?
         .ok_or_else(|| ServerFnError::new("User not found"))?;
 
-    if user.capabilities.contains(&Capability::SuperAdmin) && !actor.permissions.contains("SuperAdmin") {
-        return Err(ServerFnError::new("Only Super Admin can edit a Super Admin user"));
-    }
+    let caller = core_services
+        .user_service
+        .find_by_id(actor.id())
+        .await
+        .map_err(to_server_err)?
+        .ok_or_else(|| ServerFnError::new("Insufficient permissions"))?;
 
     let new_caps: HashSet<Capability> = parse_capabilities(&capabilities)?;
 
-    if new_caps.contains(&Capability::SuperAdmin) && !user.capabilities.contains(&Capability::SuperAdmin) {
-        return Err(ServerFnError::new("Cannot assign Super Admin role"));
-    }
-    if user.capabilities.contains(&Capability::SuperAdmin) && !new_caps.contains(&Capability::SuperAdmin) {
-        return Err(ServerFnError::new("Cannot remove Super Admin role"));
-    }
-    if new_caps.contains(&Capability::Admin) && !actor.permissions.contains("SuperAdmin") {
-        return Err(ServerFnError::new("Only Super Admin can assign Admin role"));
-    }
+    // The save below fails if the target has changed since it was loaded, so
+    // this check still holds then.
+    check_can_update(&caller, &user, &new_caps).map_err(to_server_err)?;
 
     let full_name = full_name.trim().to_string();
     if full_name.is_empty() {
@@ -234,7 +235,9 @@ pub(crate) async fn admin_clear_user_sso(token: String) -> Result<(), ServerFnEr
 
     // Turn away non-admins before the lookup, so they can't learn which users
     // exist.
-    check_can_clear_sso(&actor.permissions, false).map_err(ServerFnError::new)?;
+    if !actor.permissions.contains("SuperAdmin") && !actor.permissions.contains("Admin") {
+        return Err(ServerFnError::new("Insufficient permissions"));
+    }
 
     let user_token: UserToken = token.parse().map_err(|_| ServerFnError::new("Invalid user token"))?;
 
@@ -245,26 +248,9 @@ pub(crate) async fn admin_clear_user_sso(token: String) -> Result<(), ServerFnEr
         .map_err(to_server_err)?
         .ok_or_else(|| ServerFnError::new("User not found"))?;
 
-    check_can_clear_sso(&actor.permissions, user.capabilities.contains(&Capability::SuperAdmin)).map_err(ServerFnError::new)?;
-
-    clear_sso_and_end_sessions(&core_services, auth_session.session.get_store(), &actor.username, &user)
+    clear_sso_and_end_sessions(&core_services, auth_session.session.get_store(), &actor, &user)
         .await
         .map_err(to_server_err)
-}
-
-/// Admins may clear an SSO link, but only a Super Admin may clear a Super
-/// Admin's. The error is the message to show.
-#[cfg(feature = "server")]
-fn check_can_clear_sso(actor_permissions: &HashSet<String>, target_is_super_admin: bool) -> Result<(), &'static str> {
-    if actor_permissions.contains("SuperAdmin") {
-        Ok(())
-    } else if !actor_permissions.contains("Admin") {
-        Err("Insufficient permissions")
-    } else if target_is_super_admin {
-        Err("Only Super Admin can edit a Super Admin user")
-    } else {
-        Ok(())
-    }
 }
 
 #[post(
@@ -281,10 +267,6 @@ pub(crate) async fn admin_delete_user(token: String) -> Result<(), ServerFnError
         return Err(ServerFnError::new("Insufficient permissions"));
     }
 
-    if mk_core::user::UserToken::new(actor.id()).to_string() == token {
-        return Err(ServerFnError::new("You cannot delete your own account"));
-    }
-
     let user_token: UserToken = token.parse().map_err(|_| ServerFnError::new("Invalid user token"))?;
 
     let user = core_services
@@ -294,11 +276,7 @@ pub(crate) async fn admin_delete_user(token: String) -> Result<(), ServerFnError
         .map_err(to_server_err)?
         .ok_or_else(|| ServerFnError::new("User not found"))?;
 
-    if user.capabilities.contains(&Capability::SuperAdmin) {
-        return Err(ServerFnError::new("Cannot delete the Super Admin user"));
-    }
-
-    delete_user_and_end_sessions(&core_services, auth_session.session.get_store(), &actor.username, &user)
+    delete_user_and_end_sessions(&core_services, auth_session.session.get_store(), &actor, &user)
         .await
         .map_err(to_server_err)
 }
@@ -913,30 +891,6 @@ fn UserModal(
                     }
                 }
             }
-        }
-    }
-}
-
-#[cfg(all(test, feature = "server"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn check_can_clear_sso_covers_every_actor_and_target() {
-        const NOT_ADMIN: Result<(), &str> = Err("Insufficient permissions");
-        const NEEDS_SUPER: Result<(), &str> = Err("Only Super Admin can edit a Super Admin user");
-
-        // (actor permissions, result for an ordinary target, for a Super Admin)
-        let cases: [(&[&str], _, _); 4] = [
-            (&[], NOT_ADMIN, NOT_ADMIN),
-            (&["Admin"], Ok(()), NEEDS_SUPER),
-            (&["SuperAdmin"], Ok(()), Ok(())),
-            (&["Admin", "SuperAdmin"], Ok(()), Ok(())),
-        ];
-        for (permissions, ordinary, super_admin) in cases {
-            let actor: HashSet<String> = permissions.iter().map(ToString::to_string).collect();
-            assert_eq!(check_can_clear_sso(&actor, false), ordinary, "{permissions:?} clearing an ordinary user");
-            assert_eq!(check_can_clear_sso(&actor, true), super_admin, "{permissions:?} clearing a Super Admin");
         }
     }
 }

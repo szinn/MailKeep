@@ -21,7 +21,7 @@ use mk_core::{
     message::{Message, MessageFlags, ParsedMessage},
     repository::{RepositoryService, transaction},
     test_support::{default_external_services_builder, test_cipher_service},
-    types::EmailAddress,
+    types::{Capabilities, Capability, EmailAddress},
     user::{NewUser, UserId},
 };
 use mk_database::{create_repository_service, open_database};
@@ -43,6 +43,8 @@ struct Stack {
     /// Accounts whose sync was stopped, in order.
     stopped: Arc<Mutex<Vec<AccountId>>>,
     dir: TempDir,
+    /// The Super Admin who deletes users.
+    admin: UserId,
 }
 
 async fn setup() -> Stack {
@@ -77,6 +79,7 @@ async fn setup() -> Stack {
     .unwrap();
     mk_core::register_handlers(&services);
     let indexer = create_search_subsystem(&services, index.clone());
+    let admin = add_user(&services, "admin", HashSet::from([Capability::SuperAdmin])).await;
 
     Stack {
         services,
@@ -86,14 +89,19 @@ async fn setup() -> Stack {
         indexer,
         stopped,
         dir,
+        admin,
     }
+}
+
+async fn add_user(services: &CoreServices, username: &str, capabilities: Capabilities) -> UserId {
+    let email = format!("{username}@example.com");
+    let new_user = NewUser::new(username, "password-hash", email, capabilities, "Test User", false).unwrap();
+    services.user_service.add_user(new_user).await.unwrap().id
 }
 
 impl Stack {
     async fn add_user(&self, username: &str) -> UserId {
-        let email = format!("{username}@example.com");
-        let new_user = NewUser::new(username, "password-hash", email, HashSet::new(), "Test User", false).unwrap();
-        self.services.user_service.add_user(new_user).await.unwrap().id
+        add_user(&self.services, username, HashSet::new()).await
     }
 
     /// Adds an account holding one message, found by searching for `word`, with
@@ -262,7 +270,7 @@ async fn deleting_a_user_removes_all_their_mail_and_nobody_elses() {
     stack.services.account_service.disable(alice, old).await.unwrap();
     assert_eq!(stack.indexed(), 3);
 
-    stack.services.user_service.delete_user(alice).await.unwrap();
+    stack.services.user_service.delete_user(stack.admin, alice).await.unwrap();
 
     // The deletion itself only records the jobs: two per account.
     assert_eq!(stack.count_jobs("job_type = 'cleanup_account'").await, 4);
@@ -368,7 +376,7 @@ async fn upgrading_rebuilds_the_index_without_deleted_users_mail() {
 
     // No worker runs here, so like an earlier release this removes the rows and
     // leaves the search entry.
-    stack.services.user_service.delete_user(alice).await.unwrap();
+    stack.services.user_service.delete_user(stack.admin, alice).await.unwrap();
     assert_eq!(stack.indexed(), 3);
 
     // Version 1 is what earlier releases wrote.
@@ -404,7 +412,7 @@ async fn failed_deletion_keeps_everything_and_records_no_jobs() {
             .await;
 
         let error = if deleted == "user" {
-            stack.services.user_service.delete_user(alice).await.map(|_| ()).unwrap_err()
+            stack.services.user_service.delete_user(stack.admin, alice).await.map(|_| ()).unwrap_err()
         } else {
             stack.services.account_service.delete_account(alice, account).await.unwrap_err()
         };
@@ -418,6 +426,6 @@ async fn failed_deletion_keeps_everything_and_records_no_jobs() {
     }
 
     // Without the failure, the same deletion goes through.
-    stack.services.user_service.delete_user(alice).await.unwrap();
+    stack.services.user_service.delete_user(stack.admin, alice).await.unwrap();
     assert_eq!(stack.count_jobs("1 = 1").await, 2);
 }

@@ -6,14 +6,15 @@ use std::collections::HashSet;
 use chrono::{Duration, Utc};
 use mk_core::{
     auth::NewSession,
+    types::Capability,
     user::{NewUser, User},
 };
 
 use crate::{context::TestContext, setup};
 
-async fn make_user(ctx: &TestContext, username: &str) -> User {
+async fn make_user(ctx: &TestContext, username: &str, capabilities: HashSet<Capability>) -> User {
     let email = format!("{username}@example.com");
-    let new_user = NewUser::new(username, "password-hash", email, HashSet::new(), "Test User", false).unwrap();
+    let new_user = NewUser::new(username, "password-hash", email, capabilities, "Test User", false).unwrap();
     ctx.services.user_service.add_user(new_user).await.unwrap()
 }
 
@@ -25,13 +26,13 @@ async fn make_session(ctx: &TestContext, id: &str, user: &User) {
 #[tokio::test]
 async fn deleting_a_user_deletes_only_their_sessions() {
     let ctx = setup().await;
-    let alice = make_user(&ctx, "alice").await;
-    let bob = make_user(&ctx, "bob").await;
+    let alice = make_user(&ctx, "alice", HashSet::from([Capability::Admin])).await;
+    let bob = make_user(&ctx, "bob", HashSet::new()).await;
     make_session(&ctx, "alice-phone", &alice).await;
     make_session(&ctx, "bob-laptop", &bob).await;
     make_session(&ctx, "bob-phone", &bob).await;
 
-    let mut deleted = ctx.services.user_service.delete_user(bob.id).await.unwrap();
+    let mut deleted = ctx.services.user_service.delete_user(alice.id, bob.id).await.unwrap();
 
     deleted.sort();
     assert_eq!(deleted, ["bob-laptop", "bob-phone"]);

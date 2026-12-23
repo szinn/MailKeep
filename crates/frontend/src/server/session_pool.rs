@@ -52,32 +52,33 @@ fn session_user_id(session: &str) -> Option<UserId> {
 
 /// Clears a user's SSO link and ends all of their sessions.
 ///
-/// `actor` is the username recorded in the audit log, which is written as soon
-/// as the link is cleared, even if ending the sessions then fails.
+/// Fails, changing nothing, if `actor` may not edit the user. The audit log is
+/// written as soon as the link is cleared, even if ending the sessions then
+/// fails.
 pub(crate) async fn clear_sso_and_end_sessions(
     core_services: &CoreServices,
     session_store: &SessionStore<BackendSessionPool>,
-    actor: &str,
+    actor: &AuthUser,
     user: &User,
 ) -> Result<(), Error> {
-    let first_ids = core_services.user_service.clear_oidc_identity(user.id).await?;
-    tracing::info!(actor = %actor, target = %user.username, user_id = user.id, "Cleared SSO link");
+    let first_ids = core_services.user_service.clear_oidc_identity(actor.id(), user.id).await?;
+    tracing::info!(actor = %actor.username, target = %user.username, user_id = user.id, "Cleared SSO link");
     end_remaining_sessions(core_services, session_store, user.id, &first_ids, None).await
 }
 
 /// Deletes a user and ends all of their sessions.
 ///
-/// `actor` is the username recorded in the audit log. Once the user is deleted
-/// this succeeds even if ending the sessions then fails: users are looked up on
-/// every request, so a leftover session is anonymous.
+/// Fails, changing nothing, if `actor` may not delete the user. Once the user
+/// is deleted this succeeds even if ending the sessions then fails: users are
+/// looked up on every request, so a leftover session is anonymous.
 pub(crate) async fn delete_user_and_end_sessions(
     core_services: &CoreServices,
     session_store: &SessionStore<BackendSessionPool>,
-    actor: &str,
+    actor: &AuthUser,
     user: &User,
 ) -> Result<(), Error> {
-    let first_ids = core_services.user_service.delete_user(user.id).await?;
-    tracing::info!(actor = %actor, target = %user.username, user_id = user.id, "Deleted user");
+    let first_ids = core_services.user_service.delete_user(actor.id(), user.id).await?;
+    tracing::info!(actor = %actor.username, target = %user.username, user_id = user.id, "Deleted user");
     // A failure has already been logged.
     let _ = end_remaining_sessions(core_services, session_store, user.id, &first_ids, None).await;
     Ok(())
@@ -311,6 +312,7 @@ mod tests {
     const ALICE: UserId = 1;
     const BOB: UserId = 2;
     const CAROL: UserId = 3;
+    const DAVE: UserId = 4;
 
     /// Everyone's starting password.
     const PASSWORD: &str = "old password";
@@ -340,13 +342,15 @@ mod tests {
         /// Users that have changed since the start.
         changed_users: Mutex<HashMap<UserId, User>>,
         removed_users: Mutex<HashSet<UserId>>,
+        /// Makes this user an Admin just before the next save of any user.
+        promote_before_save: Mutex<Option<UserId>>,
         /// Makes the next user lookup fail.
         fail_next_lookup: Mutex<bool>,
     }
 
     impl FakeDb {
-        /// Alice starts as an Admin, Bob as an ordinary user and Carol as a
-        /// Super Admin.
+        /// Alice and Dave start as Admins, Bob as an ordinary user and Carol as
+        /// a Super Admin.
         fn user(&self, id: UserId) -> Option<User> {
             if self.removed_users.lock().unwrap().contains(&id) {
                 return None;
@@ -358,13 +362,14 @@ mod tests {
                 ALICE => ("alice", HashSet::from([Capability::Admin])),
                 BOB => ("bob", HashSet::new()),
                 CAROL => ("carol", HashSet::from([Capability::SuperAdmin])),
+                DAVE => ("dave", HashSet::from([Capability::Admin])),
                 _ => panic!("unexpected user id {id}"),
             };
             Some(User::fake(id, name, PASSWORD_HASH.as_str(), format!("{name}@example.com"), capabilities))
         }
 
         fn user_by_name(&self, username: &str) -> Option<User> {
-            [ALICE, BOB, CAROL]
+            [ALICE, BOB, CAROL, DAVE]
                 .into_iter()
                 .filter_map(|id| self.user(id))
                 .find(|user| user.username.eq_ignore_ascii_case(username))
@@ -379,6 +384,13 @@ mod tests {
 
         /// Saves a user as the real repository does, rejecting a stale version.
         fn update_user(&self, user: User) -> Result<User, Error> {
+            let promoted = self.promote_before_save.lock().unwrap().take();
+            if let Some(id) = promoted {
+                self.edit_user(id, |user| {
+                    user.capabilities = HashSet::from([Capability::Admin]);
+                    user.version += 1;
+                });
+            }
             let stored = self.user(user.id).ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
             if stored.version != user.version {
                 return Err(Error::RepositoryError(RepositoryError::Conflict));
@@ -498,7 +510,7 @@ mod tests {
         });
         let fake = db.clone();
         repo.expect_list_users().returning(move |_, _, _| {
-            let users = [ALICE, BOB, CAROL].into_iter().filter_map(|id| fake.user(id)).collect();
+            let users = [ALICE, BOB, CAROL, DAVE].into_iter().filter_map(|id| fake.user(id)).collect();
             Box::pin(async move { Ok(users) })
         });
         let fake = db.clone();
@@ -631,7 +643,11 @@ mod tests {
 
         /// Calls `admin_delete_user` and returns its status and body.
         async fn try_delete(&self, cookie: &str, user_id: UserId) -> (StatusCode, String) {
-            let args = serde_json::json!({ "token": UserToken::new(user_id).to_string() });
+            self.try_delete_token(cookie, &UserToken::new(user_id).to_string()).await
+        }
+
+        async fn try_delete_token(&self, cookie: &str, token: &str) -> (StatusCode, String) {
+            let args = serde_json::json!({ "token": token });
             self.call("/api/v1/admin/users/delete", cookie, args).await
         }
 
@@ -724,6 +740,30 @@ mod tests {
 
     async fn save(auth_session: AuthSession) {
         auth_session.session.update();
+    }
+
+    /// Returns both strings that parse to a user's token.
+    fn token_spellings(user_id: UserId) -> [String; 2] {
+        let token = UserToken::new(user_id).to_string();
+        // Parsing drops the top bit of the first digit.
+        let other_spelling = token.replacen("U_Y", "U_T", 1);
+        assert_ne!(other_spelling, token);
+        assert_eq!(other_spelling.parse::<UserToken>().unwrap().id(), user_id);
+        [token, other_spelling]
+    }
+
+    /// Asserts that a request was refused with exactly `message`.
+    fn assert_refused((status, body): (StatusCode, String), message: &str) {
+        assert_ne!(status, StatusCode::OK, "expected: {message}");
+        assert!(body.contains(&format!("\"{message}\"")), "expected: {message}, got: {body}");
+    }
+
+    /// Asserts that no user, SSO link or session has been changed or deleted.
+    fn assert_nothing_changed(db: &FakeDb) {
+        assert!(db.changed_users.lock().unwrap().is_empty());
+        assert!(db.cleared_links.lock().unwrap().is_empty());
+        assert!(db.removed_users.lock().unwrap().is_empty());
+        assert_eq!(*db.deletes.lock().unwrap(), 0);
     }
 
     /// Starts a request that reads its session row before the first delete, but
@@ -1090,14 +1130,7 @@ mod tests {
 
     #[tokio::test]
     async fn setting_your_own_password_in_settings_keeps_the_current_session() {
-        let token = UserToken::new(CAROL).to_string();
-        // Parsing drops the top bit of the first digit, so this is also
-        // Carol's token.
-        let other_spelling = token.replacen("U_Y", "U_T", 1);
-        assert_ne!(other_spelling, token);
-        assert_eq!(other_spelling.parse::<UserToken>().unwrap().id(), CAROL);
-
-        for token in [token, other_spelling] {
+        for token in token_spellings(CAROL) {
             let db = Arc::new(FakeDb::default());
             let app = TestApp::start(&db).await;
             let carol_laptop = app.sign_in(CAROL).await;
@@ -1151,6 +1184,223 @@ mod tests {
         assert!(db.user(BOB).unwrap().check_password(NEW_PASSWORD));
         assert_eq!(app.whoami(&bob_phone).await, "anonymous");
         assert_eq!(app.whoami(&bob_laptop).await, "bob");
+    }
+
+    // ─── who may act on whom ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn admin_cannot_take_over_another_admin() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let dave = app.sign_in(DAVE).await;
+
+        let result = app.try_admin_update(&alice, &UserToken::new(DAVE).to_string(), &[], Some(NEW_PASSWORD)).await;
+
+        assert_refused(result, "Only Super Admin can edit an Admin user");
+        assert_nothing_changed(&db);
+        assert_eq!(app.whoami(&dave).await, "dave");
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_edit_unlink_or_delete_another_admin() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let dave = app.sign_in(DAVE).await;
+
+        for token in token_spellings(DAVE) {
+            for role in [&["Admin"][..], &[]] {
+                let result = app.try_admin_update(&alice, &token, role, None).await;
+                assert_refused(result, "Only Super Admin can edit an Admin user");
+            }
+        }
+        assert_refused(app.try_clear(&alice, DAVE).await, "Only Super Admin can edit an Admin user");
+        assert_refused(app.try_delete(&alice, DAVE).await, "Only Super Admin can delete an Admin user");
+
+        assert_nothing_changed(&db);
+        assert_eq!(app.whoami(&dave).await, "dave");
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_edit_a_super_admin() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let carol = app.sign_in(CAROL).await;
+
+        for role in [&["SuperAdmin"][..], &[]] {
+            let result = app.try_admin_update(&alice, &UserToken::new(CAROL).to_string(), role, Some(NEW_PASSWORD)).await;
+            assert_refused(result, "Only Super Admin can edit a Super Admin user");
+        }
+
+        assert_nothing_changed(&db);
+        assert_eq!(app.whoami(&carol).await, "carol");
+    }
+
+    #[tokio::test]
+    async fn super_admin_can_edit_demote_unlink_and_delete_an_admin() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let carol = app.sign_in(CAROL).await;
+        let dave_token = UserToken::new(DAVE).to_string();
+
+        let (status, body) = app.try_admin_update(&carol, &dave_token, &["Admin"], None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let dave = db.user(DAVE).unwrap();
+        assert_eq!(dave.full_name, "New Name");
+        assert_eq!(dave.capabilities, HashSet::from([Capability::Admin]));
+
+        app.clear(&carol, DAVE).await;
+        assert_eq!(*db.cleared_links.lock().unwrap(), [DAVE]);
+
+        let (status, body) = app.try_admin_update(&carol, &dave_token, &[], Some(NEW_PASSWORD)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let dave = db.user(DAVE).unwrap();
+        assert!(dave.capabilities.is_empty());
+        assert!(dave.check_password(NEW_PASSWORD));
+
+        let (status, body) = app.try_admin_update(&carol, &dave_token, &["Admin"], None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = app.try_delete(&carol, DAVE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(*db.removed_users.lock().unwrap(), HashSet::from([DAVE]));
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_promote_a_user() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+
+        let result = app.try_admin_update(&alice, &UserToken::new(BOB).to_string(), &["Admin"], None).await;
+
+        assert_refused(result, "Only Super Admin can assign Admin role");
+        assert_nothing_changed(&db);
+    }
+
+    #[tokio::test]
+    async fn nobody_can_assign_super_admin_together_with_admin() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+
+        for (caller, target) in [(ALICE, BOB), (ALICE, ALICE), (CAROL, BOB), (CAROL, DAVE)] {
+            let cookie = app.sign_in(caller).await;
+            let token = UserToken::new(target).to_string();
+            let result = app.try_admin_update(&cookie, &token, &["Admin", "SuperAdmin"], Some(NEW_PASSWORD)).await;
+            assert_refused(result, "Cannot assign Super Admin role");
+        }
+
+        assert_nothing_changed(&db);
+    }
+
+    #[tokio::test]
+    async fn unknown_capability_is_refused() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+
+        for (caller, target) in [(ALICE, BOB), (CAROL, DAVE)] {
+            let cookie = app.sign_in(caller).await;
+            let token = UserToken::new(target).to_string();
+            let result = app.try_admin_update(&cookie, &token, &["Owner"], Some(NEW_PASSWORD)).await;
+            assert_refused(result, "Unknown capability: Owner");
+        }
+
+        assert_nothing_changed(&db);
+    }
+
+    #[tokio::test]
+    async fn user_promoted_between_the_check_and_the_save_is_not_changed() {
+        for password in [None, Some(NEW_PASSWORD)] {
+            let db = Arc::new(FakeDb::default());
+            let app = TestApp::start(&db).await;
+            let alice = app.sign_in(ALICE).await;
+            let bob_phone = app.sign_in(BOB).await;
+            *db.promote_before_save.lock().unwrap() = Some(BOB);
+
+            let result = app.try_admin_update(&alice, &UserToken::new(BOB).to_string(), &[], password).await;
+
+            assert_refused(result, "Conflict Error");
+            let bob = db.user(BOB).unwrap();
+            // Only the promotion was saved.
+            assert_eq!(bob.version, 1);
+            assert_eq!(bob.capabilities, HashSet::from([Capability::Admin]));
+            assert_eq!(bob.full_name, "");
+            assert_eq!(bob.email_address.as_str(), "bob@example.com");
+            assert_eq!(bob.password_hash, *PASSWORD_HASH);
+            assert_eq!(*db.deletes.lock().unwrap(), 0);
+            assert_eq!(app.whoami(&bob_phone).await, "bob");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_can_save_their_own_name_and_password_and_keeps_their_role() {
+        for token in token_spellings(ALICE) {
+            let db = Arc::new(FakeDb::default());
+            let app = TestApp::start(&db).await;
+            let alice_laptop = app.sign_in(ALICE).await;
+            let alice_phone = app.sign_in(ALICE).await;
+
+            let (status, body) = app.try_admin_update(&alice_laptop, &token, &["Admin"], Some(NEW_PASSWORD)).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let alice = db.user(ALICE).unwrap();
+            assert_eq!(alice.full_name, "New Name");
+            assert!(alice.check_password(NEW_PASSWORD));
+            assert!(!alice.change_password_on_login);
+            assert_eq!(alice.capabilities, HashSet::from([Capability::Admin]));
+            assert_eq!(app.whoami(&alice_laptop).await, "alice");
+            assert_eq!(app.whoami(&alice_phone).await, "anonymous");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_demote_themselves() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+
+        for token in token_spellings(ALICE) {
+            let result = app.try_admin_update(&alice, &token, &[], None).await;
+            assert_refused(result, "Only Super Admin can remove Admin role");
+        }
+
+        assert_nothing_changed(&db);
+    }
+
+    #[tokio::test]
+    async fn nobody_can_delete_themselves() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+
+        for user_id in [ALICE, CAROL] {
+            let cookie = app.sign_in(user_id).await;
+            for token in token_spellings(user_id) {
+                let result = app.try_delete_token(&cookie, &token).await;
+                assert_refused(result, "You cannot delete your own account");
+            }
+        }
+
+        assert_nothing_changed(&db);
+    }
+
+    #[tokio::test]
+    async fn non_admin_is_refused_before_any_lookup() {
+        const UNKNOWN: UserId = 99;
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let bob = app.sign_in(BOB).await;
+
+        // `FakeDb::user` panics if the unknown user is looked up.
+        for user_id in [UNKNOWN, ALICE, BOB] {
+            let token = UserToken::new(user_id).to_string();
+            let update = app.try_admin_update(&bob, &token, &[], Some(NEW_PASSWORD)).await;
+            assert_refused(update, "Insufficient permissions");
+            assert_refused(app.try_clear(&bob, user_id).await, "Insufficient permissions");
+            assert_refused(app.try_delete(&bob, user_id).await, "Insufficient permissions");
+        }
+
+        assert_nothing_changed(&db);
     }
 
     // ─── perform_login and change_initial_password ───────────────────────────
