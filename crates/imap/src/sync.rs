@@ -9,7 +9,7 @@
 //!
 //! Both share `sync_folder` (see `folder_sync`), which reads the folder's saved
 //! position itself, so that neither task holds one that is out of date, and the
-//! `backoff_delay` exponential-backoff reconnect: retry forever, and reset on
+//! exponential-backoff reconnect ([`Retries`]): retry forever, and reset on
 //! success. Each reports to a [`TaskStatus`] of its own. Cancellation breaks
 //! both promptly (IDLE sends DONE then logs out).
 
@@ -52,8 +52,8 @@ pub(crate) struct AccountHandle {
 /// `min(5s · 2^(n-1), 300s)`. `n` is 1-based (the first failure waits 5s).
 /// This 1-based curve is intentional and gentler than the spec's `5s ·
 /// 2^attempt` (first retry 5s, not 10s) — do not "correct" it back to a 0-based
-/// exponent. A success resets the counter; both the poll and IDLE tasks use
-/// this.
+/// exponent. Both the poll and IDLE tasks use this, through
+/// [`Retries`].
 fn backoff_delay(consecutive_failures: u32) -> Duration {
     // Exponent is (failures - 1); guard the n == 0 case (no failure yet → 5s).
     let exponent = consecutive_failures.saturating_sub(1).min(6);
@@ -61,14 +61,56 @@ fn backoff_delay(consecutive_failures: u32) -> Duration {
     Duration::from_secs(secs.min(300))
 }
 
+/// The failures of a task since its last complete pass. They decide when it
+/// reports `Error` and, separately, how soon it tries again: a server that
+/// limits each connection makes every pass fail, but each one gets further.
+#[derive(Debug, Default)]
+struct Retries {
+    failures: u32,
+    /// The failures in a row that got nowhere.
+    without_progress: u32,
+}
+
+impl Retries {
+    /// A pass was complete.
+    fn completed(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A pass failed. Returns how long to wait before the next.
+    fn failed(&mut self, progressed: bool) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        self.without_progress = if progressed { 0 } else { self.without_progress.saturating_add(1) };
+        backoff_delay(self.without_progress)
+    }
+}
+
+/// Why a task's pass failed.
+#[derive(Debug)]
+struct PassFailure {
+    error: Error,
+    /// Whether every folder that failed still got further
+    /// ([`SyncFailure::progressed`](crate::folder_sync::SyncFailure)). Mail in
+    /// the other folders says nothing about those, and one that is refused for
+    /// good must not be asked for every few seconds.
+    progressed: bool,
+}
+
+/// A failure that has nothing to do with a folder, such as a lost connection.
+impl From<Error> for PassFailure {
+    fn from(error: Error) -> Self {
+        Self { error, progressed: false }
+    }
+}
+
 /// Poll-sync an account's folders on its own connection.
 ///
 /// Runs an initial pass immediately, then loops: a pass over each polled folder
 /// ([`sync_all`]) followed by a cancellation-aware wait before the next. On a
 /// successful pass it waits `poll_interval`; if connecting or any folder failed
-/// it waits `backoff_delay(consecutive_failures)` and reconnects, retrying
-/// forever. After several consecutive failures the task's status becomes
-/// `Error` ([`TaskStatus::failed`]); a successful pass resets the counter and
+/// it waits as long as [`Retries`] says and reconnects, retrying forever. After
+/// several consecutive failures the task's status becomes
+/// `Error` ([`TaskStatus::failed`]); a successful pass resets the counters and
 /// restores `Idle`. The decrypted credentials live in `creds` and are dropped
 /// when this future ends.
 #[allow(clippy::too_many_arguments)]
@@ -93,42 +135,57 @@ pub(crate) async fn poll_task(
 
     let context = SyncContext {
         account_id,
-        account_label: account_label.clone(),
+        account_label,
         ingest,
         folders,
         messages,
         unreadable,
         clock: Arc::new(Utc::now),
-        status: status.clone(),
+        status,
     };
-    let mut memory = SyncMemory::default();
-    let mut failures: u32 = 0;
+    let (mut memory, mut retries) = (SyncMemory::default(), Retries::default());
 
     loop {
-        status.connecting().await;
-
         let connect = || connect_and_login(&server, &creds, tls.clone());
-        let pass = sync_all(connect, &context, &folders_cfg, &mut memory, &cancel).await;
-
-        let wait = match pass {
-            Ok(()) => {
-                // Success resets the failure counter and restores Idle.
-                failures = 0;
-                status.completed().await;
-                poll_interval
-            }
-            Err(e) => {
-                failures = failures.saturating_add(1);
-                tracing::warn!(account = %account_label, failures, error = %e, "poll pass failed");
-                status.failed(&e, failures).await;
-                backoff_delay(failures)
-            }
-        };
+        let wait = poll_pass(connect, &context, &folders_cfg, poll_interval, &mut memory, &mut retries, &cancel).await;
 
         // Cancellation-aware wait before the next pass.
         tokio::select! {
             () = cancel.cancelled() => break,
             () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+/// One pass of the poll task, with its status. Returns how long to wait before
+/// the next.
+async fn poll_pass<T, C, F>(
+    connect: C,
+    context: &SyncContext,
+    folders: &[FolderConfig],
+    poll_interval: Duration,
+    memory: &mut SyncMemory,
+    retries: &mut Retries,
+    cancel: &CancellationToken,
+) -> Duration
+where
+    T: Transport,
+    C: Fn() -> F + Send + Sync,
+    F: Future<Output = Result<Session<T>, Error>> + Send,
+{
+    context.status.connecting().await;
+    match sync_all(connect, context, folders, memory, cancel).await {
+        Ok(()) => {
+            retries.completed();
+            context.status.completed().await;
+            poll_interval
+        }
+        Err(PassFailure { error, progressed }) => {
+            let wait = retries.failed(progressed);
+            let failures = retries.failures;
+            tracing::warn!(account = %context.account_label, failures, %error, "poll pass failed");
+            context.status.failed(&error, failures).await;
+            wait
         }
     }
 }
@@ -151,10 +208,10 @@ enum IdleEnd {
 /// (recovering the session), logs out, and returns.
 ///
 /// Connection/protocol failures reconnect with the shared exponential backoff
-/// ([`backoff_delay`]); after several consecutive failures the task's status
+/// ([`Retries`]); after several consecutive failures the task's status
 /// becomes `Error` ([`TaskStatus::failed`]), though retries continue, and a
-/// complete fetch resets the counter. The decrypted credentials in `creds` drop
-/// when this future ends.
+/// complete fetch resets the counters. The decrypted credentials in `creds`
+/// drop when this future ends.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn idle_task(
     account_id: AccountId,
@@ -172,62 +229,71 @@ pub(crate) async fn idle_task(
 ) {
     let context = SyncContext {
         account_id,
-        account_label: account_label.clone(),
+        account_label,
         ingest,
         folders,
         messages,
         unreadable,
         clock: Arc::new(Utc::now),
-        status: status.clone(),
+        status,
     };
-    let mut memory = SyncMemory::default();
-    let mut failures: u32 = 0;
+    let (mut memory, mut retries) = (SyncMemory::default(), Retries::default());
 
-    loop {
-        if cancel.is_cancelled() {
+    while !cancel.is_cancelled() {
+        let connect = || connect_and_login(&server, &creds, tls.clone());
+        let Some(wait) = idle_pass(connect, &context, &folder, &mut memory, &mut retries, &cancel).await else {
             break;
+        };
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep(wait) => {}
         }
+    }
+}
 
-        status.connecting().await;
-
-        // `Err` counts as a failure and forces a backoff + reconnect.
-        let outcome: Result<IdleEnd, Error> = async {
-            let session = connect_and_login(&server, &creds, tls.clone()).await?;
-            idle_on(session, &context, &folder, &mut memory, &mut failures, &cancel).await
-        }
-        .await;
-
-        match outcome {
-            Ok(IdleEnd::Cancelled) => break,
-            Ok(IdleEnd::ConnectionUsedUp) => {
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    () = tokio::time::sleep(backoff_delay(0)) => {}
-                }
-            }
-            Err(e) => {
-                failures = failures.saturating_add(1);
-                tracing::warn!(account = %account_label, failures, folder = %folder.path, error = %e, "IDLE connection failed");
-                status.failed(&e, failures).await;
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    () = tokio::time::sleep(backoff_delay(failures)) => {}
-                }
-            }
+/// One connection of the IDLE task, with its status. Returns how long to wait
+/// before the next, or `None` if the task was cancelled.
+async fn idle_pass<T, C, F>(
+    connect: C,
+    context: &SyncContext,
+    folder: &FolderConfig,
+    memory: &mut SyncMemory,
+    retries: &mut Retries,
+    cancel: &CancellationToken,
+) -> Option<Duration>
+where
+    T: Transport,
+    C: Fn() -> F + Send + Sync,
+    F: Future<Output = Result<Session<T>, Error>> + Send,
+{
+    context.status.connecting().await;
+    let outcome = match connect().await {
+        Ok(session) => idle_on(session, context, folder, memory, retries, cancel).await,
+        Err(e) => Err(e.into()),
+    };
+    match outcome {
+        Ok(IdleEnd::Cancelled) => None,
+        Ok(IdleEnd::ConnectionUsedUp) => Some(backoff_delay(0)),
+        Err(PassFailure { error, progressed }) => {
+            let wait = retries.failed(progressed);
+            let failures = retries.failures;
+            tracing::warn!(account = %context.account_label, failures, folder = %folder.path, %error, "IDLE connection failed");
+            context.status.failed(&error, failures).await;
+            Some(wait)
         }
     }
 }
 
 /// One connection's lifetime: loops fetch→IDLE→fetch until cancelled or a
-/// reconnect is needed. Resets `failures` after each complete fetch.
+/// reconnect is needed. Resets `retries` after each complete fetch.
 async fn idle_on<T: Transport>(
     mut session: Session<T>,
     context: &SyncContext,
     folder: &FolderConfig,
     memory: &mut SyncMemory,
-    failures: &mut u32,
+    retries: &mut Retries,
     cancel: &CancellationToken,
-) -> Result<IdleEnd, Error> {
+) -> Result<IdleEnd, PassFailure> {
     // Longest a single IDLE may sit before we DONE and re-issue it. RFC 2177
     // advises ≤29 minutes to avoid being logged off by inactivity timeouts.
     const IDLE_TIMEOUT: Duration = Duration::from_mins(29);
@@ -238,11 +304,14 @@ async fn idle_on<T: Transport>(
             return Ok(IdleEnd::Cancelled);
         }
 
-        let connection = sync_folder(&mut session, context, folder, memory).await.map_err(|failure| failure.error)?;
+        let connection = sync_folder(&mut session, context, folder, memory).await.map_err(|failure| PassFailure {
+            error: failure.error,
+            progressed: failure.progressed,
+        })?;
 
-        // A fetch pass succeeded: reset failures and report Idle while
-        // parked in IDLE.
-        *failures = 0;
+        // A fetch pass succeeded: forget earlier failures and report Idle
+        // while parked in IDLE.
+        retries.completed();
         context.status.completed().await;
 
         if connection != ConnectionState::Ready {
@@ -265,7 +334,7 @@ async fn idle_on<T: Transport>(
                     // EXISTS / new data / keepalive-timeout: re-fetch.
                     if let Err(e) = res {
                         drop(stop);
-                        return Err(Error::Infrastructure(format!("IMAP IDLE wait failed: {e}")));
+                        return Err(Error::Infrastructure(format!("IMAP IDLE wait failed: {e}")).into());
                     }
                     false
                 }
@@ -298,7 +367,7 @@ async fn sync_all<T, C, F>(
     folders: &[FolderConfig],
     memory: &mut SyncMemory,
     cancel: &CancellationToken,
-) -> Result<(), Error>
+) -> Result<(), PassFailure>
 where
     T: Transport,
     C: Fn() -> F + Send + Sync,
@@ -306,7 +375,7 @@ where
 {
     let account = context.account_label.as_str();
     let mut session = Some(connect().await?);
-    let mut first_error = None;
+    let (mut first_error, mut progressed) = (None, true);
     for folder in folders {
         if cancel.is_cancelled() {
             break;
@@ -318,6 +387,7 @@ where
                 Err(e) => {
                     tracing::warn!(account, error = %e, "could not reconnect for the remaining folders");
                     first_error.get_or_insert(e);
+                    progressed = false;
                     break;
                 }
             },
@@ -340,6 +410,7 @@ where
                     e => {
                         tracing::warn!(account, folder = %folder.path, error = %e, "folder sync failed");
                         first_error.get_or_insert(e);
+                        progressed &= failure.progressed;
                     }
                 }
             }
@@ -351,15 +422,18 @@ where
     {
         tracing::debug!(account, ?e, "IMAP logout failed after poll pass");
     }
-    first_error.map_or(Ok(()), Err)
+    first_error.map_or(Ok(()), |error| Err(PassFailure { error, progressed }))
 }
 
 #[cfg(test)]
 mod tests {
-    use mk_core::ErrorKind;
+    use mk_core::{ErrorKind, imap::SyncState};
 
     use super::*;
-    use crate::test_server::{Reply, TestArchive, TestServer, folder, hang_up_after, in_time};
+    use crate::{
+        status::account_status,
+        test_server::{Command, Folders, Reply, TestArchive, TestServer, folder, hang_up_after, in_time, message},
+    };
 
     #[test]
     fn backoff_delay_follows_5s_doubling_with_300s_cap() {
@@ -386,7 +460,8 @@ mod tests {
         let folders = [folder(1, "Archive"), folder(2, "Drafts"), folder(3, "Sent")];
         let context = archive.context();
         let (mut memory, cancel) = (SyncMemory::default(), CancellationToken::new());
-        in_time(sync_all(|| server.connect(), &context, &folders, &mut memory, &cancel)).await
+        let pass = in_time(sync_all(|| server.connect(), &context, &folders, &mut memory, &cancel)).await;
+        pass.map_err(|failure| failure.error)
     }
 
     fn three_folders() -> TestServer {
@@ -545,7 +620,8 @@ mod tests {
         async fn pass(&mut self) -> Result<(), Error> {
             let cancel = CancellationToken::new();
             let connect = || self.server.connect();
-            in_time(sync_all(connect, &self.context, &self.folders, &mut self.memory, &cancel)).await
+            let pass = in_time(sync_all(connect, &self.context, &self.folders, &mut self.memory, &cancel)).await;
+            pass.map_err(|failure| failure.error)
         }
 
         /// Returns how many passes it took.
@@ -685,14 +761,14 @@ mod tests {
         });
         let (context, cancel) = (archive.context(), CancellationToken::new());
         let folder = folder(1, "Archive");
-        let (mut memory, mut failures) = (SyncMemory::default(), 0);
+        let (mut memory, mut retries) = (SyncMemory::default(), Retries::default());
 
         // The last ones find nothing new.
         let mut idled = 0;
         for _ in 0..20 {
             let session = server.connect().await.unwrap();
-            let result = in_time(idle_on(session, &context, &folder, &mut memory, &mut failures, &cancel)).await;
-            idled += u32::from(result.err().unwrap().to_string().contains("IDLE"));
+            let result = in_time(idle_on(session, &context, &folder, &mut memory, &mut retries, &cancel)).await;
+            idled += u32::from(result.err().unwrap().error.to_string().contains("IDLE"));
             if idled == 3 {
                 break;
             }
@@ -715,9 +791,9 @@ mod tests {
                 server.script(|_, command| (command.text == "IDLE").then(|| Reply::close("")));
                 let session = server.connect().await.unwrap();
                 let (context, cancel) = (archive.context(), CancellationToken::new());
-                let (folder, mut memory, mut failures) = (folder(1, "Archive"), SyncMemory::default(), 0);
-                let result = in_time(idle_on(session, &context, &folder, &mut memory, &mut failures, &cancel)).await;
-                assert!(result.err().unwrap().to_string().contains("IDLE"));
+                let (folder, mut memory, mut retries) = (folder(1, "Archive"), SyncMemory::default(), Retries::default());
+                let result = in_time(idle_on(session, &context, &folder, &mut memory, &mut retries, &cancel)).await;
+                assert!(result.err().unwrap().error.to_string().contains("IDLE"));
             } else {
                 Polling::new(&server, &archive).pass().await.unwrap();
             }
@@ -752,5 +828,297 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::NotFound);
         assert!(!server.take_commands().iter().any(|command| command == "SELECT \"Archive\""));
         assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (false, true, true));
+    }
+
+    // --- How soon a failing task tries again ---
+
+    const POLL_INTERVAL: Duration = Duration::from_hours(1);
+
+    /// One of an account's tasks, without the waiting between its passes.
+    struct Task {
+        idle: bool,
+        server: TestServer,
+        context: SyncContext,
+        folders: Vec<FolderConfig>,
+        memory: SyncMemory,
+        retries: Retries,
+    }
+
+    impl Task {
+        /// The IDLE task has only the first folder.
+        fn new(idle: bool, server: &TestServer, archive: &TestArchive, folders: &[&str]) -> Self {
+            Self {
+                idle,
+                server: server.clone(),
+                context: archive.context(),
+                folders: (1..).zip(folders).map(|(id, path)| folder(id, path)).collect(),
+                memory: SyncMemory::default(),
+                retries: Retries::default(),
+            }
+        }
+
+        /// Returns how many seconds the task would wait, and its state.
+        async fn pass(&mut self) -> (u64, SyncState) {
+            let (cancel, connect) = (CancellationToken::new(), || self.server.connect());
+            let (context, memory, retries) = (&self.context, &mut self.memory, &mut self.retries);
+            let wait = if self.idle {
+                in_time(idle_pass(connect, context, &self.folders[0], memory, retries, &cancel)).await.unwrap()
+            } else {
+                in_time(poll_pass(connect, context, &self.folders, POLL_INTERVAL, memory, retries, &cancel)).await
+            };
+            let status = account_status(std::slice::from_ref(&self.context.status)).await;
+            (wait.as_secs(), status.state)
+        }
+
+        /// The task gets nowhere: it reports `Error` after 5 failures, and the
+        /// delay grows to 5 minutes.
+        async fn assert_stuck(&mut self) {
+            for (n, delay) in (1..).zip([5, 10, 20, 40, 80, 160, 300, 300, 300]) {
+                let (wait, state) = self.pass().await;
+                assert_eq!(wait, delay, "idle {}, failure {n}", self.idle);
+                assert_eq!(state == SyncState::Error, n >= 5, "idle {}, failure {n}", self.idle);
+            }
+        }
+    }
+
+    /// Adds a message to a folder whenever it is selected.
+    fn deliver(folders: &mut Folders, command: &Command, to: &str) {
+        if command.text.starts_with("SELECT") && command.folder == to {
+            let mail = folders.get_mut(to).unwrap();
+            let next = mail.last().map_or(1, |uid| uid + 1);
+            mail.insert(next);
+        }
+    }
+
+    #[test]
+    fn only_progress_or_a_complete_pass_resets_the_delay() {
+        let mut retries = Retries::default();
+        let mut wait = |progressed| retries.failed(progressed).as_secs();
+        assert_eq!([wait(false), wait(false), wait(false)], [5, 10, 20]);
+        assert_eq!([wait(true), wait(true)], [5, 5]);
+        assert_eq!([wait(false), wait(false)], [5, 10]);
+        assert_eq!(retries.failures, 7, "progress is no complete pass");
+
+        retries.completed();
+        assert_eq!((retries.failures, retries.failed(false).as_secs()), (0, 5));
+    }
+
+    #[tokio::test]
+    async fn a_folder_refused_for_good_is_asked_for_less_and_less() {
+        // As a whole, or only its messages.
+        for command in ["SELECT", "UID FETCH"] {
+            for idle in [false, true] {
+                let (server, archive) = (three_folders(), TestArchive::default());
+                server.script(move |folders, received| {
+                    // The other folders get mail on every pass.
+                    deliver(folders, received, "Drafts");
+                    deliver(folders, received, "Sent");
+                    (received.folder == "Archive" && received.text.starts_with(command)).then(|| Reply::tagged("", REFUSED))
+                });
+                let mut task = Task::new(idle, &server, &archive, &["Archive", "Drafts", "Sent"]);
+
+                task.assert_stuck().await;
+
+                assert_eq!(archive.position(1), 0);
+                assert_eq!(archive.position(2), if idle { 0 } else { 14 });
+            }
+        }
+    }
+
+    /// Drafts gets further on every pass before the server hangs up.
+    #[tokio::test]
+    async fn another_failing_folder_that_gets_further_does_not_reset_the_delay() {
+        for folders in [["Archive", "Drafts"], ["Drafts", "Archive"]] {
+            let server = TestServer::new([("Archive", 1..=5), ("Drafts", 1..=2000)]);
+            let archive = TestArchive::default();
+            let mut limited = hang_up_after(70);
+            server.script(move |folders, command| {
+                if command.is_fetch() && command.folder == "Archive" {
+                    return Some(Reply::tagged("", REFUSED));
+                }
+                limited(folders, command)
+            });
+
+            Task::new(false, &server, &archive, &folders).assert_stuck().await;
+
+            assert!(archive.position(if folders[0] == "Drafts" { 1 } else { 2 }) >= 9 * 69);
+        }
+    }
+
+    /// The server sends messages 5 to 1 on every pass, and 1 can't be stored.
+    #[tokio::test]
+    async fn repeated_downloads_do_not_reset_the_delay() {
+        for idle in [false, true] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+            server.script(|_, command| command.is_fetch().then(|| Reply::tagged((1..=5).rev().map(message).collect::<String>(), "OK")));
+            archive.fail_to_store(Some(1));
+
+            Task::new(idle, &server, &archive, &["Archive"]).assert_stuck().await;
+
+            assert_eq!(archive.stored_log().len(), 9 * 4);
+        }
+    }
+
+    /// The connection closes on message 5, which can't be recorded either.
+    /// Before each attempt, another message shows that the server sends mail.
+    #[tokio::test]
+    async fn a_message_that_only_shows_the_server_works_does_not_reset_the_delay() {
+        for idle in [false, true] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=10)]), TestArchive::default());
+            archive.set_position(1, 1, 10);
+            archive.add_locations(1, 1, (1..=10).filter(|uid| *uid != 5));
+            archive.set_needs_check(1);
+            archive.fail_to_record(true);
+            server.script(|_, command| (command.is_fetch() && command.uids.contains(&5)).then(|| Reply::close("")));
+
+            Task::new(idle, &server, &archive, &["Archive"]).assert_stuck().await;
+
+            assert_eq!(archive.stored_log(), [] as [u32; 0]);
+            assert!(server.take_commands().iter().any(|command| command.starts_with("UID FETCH 10 ")));
+        }
+    }
+
+    /// Everything is downloaded again, however far each pass gets.
+    #[tokio::test]
+    async fn a_uidvalidity_that_keeps_changing_does_not_reset_the_delay() {
+        for idle in [false, true] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=400)]), TestArchive::default());
+            archive.set_position(1, 1, 400);
+            let (mut limited, mut uidvalidity) = (hang_up_after(70), 1);
+            server.script(move |folders, command| {
+                if command.text.starts_with("SELECT") {
+                    uidvalidity += 1;
+                    let text = format!("* OK [UIDVALIDITY {uidvalidity}] valid\r\n* OK [UIDNEXT 401] next\r\n");
+                    return Some(Reply::tagged(text, "OK selected"));
+                }
+                limited(folders, command)
+            });
+
+            Task::new(idle, &server, &archive, &["Archive"]).assert_stuck().await;
+
+            assert_eq!(archive.position(1), 70);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_connections_is_asked_less_and_less() {
+        for idle in [false, true] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            server.limit_connections(0);
+            Task::new(idle, &server, &archive, &["Archive"]).assert_stuck().await;
+        }
+    }
+
+    /// Archive gets further on every pass, but the server allows only one
+    /// connection at a time, so Drafts never has its turn.
+    #[tokio::test]
+    async fn a_refused_reconnect_does_not_reset_the_delay() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=2000), ("Drafts", 1..=5)]), TestArchive::default());
+        server.script(hang_up_after(70));
+        let mut task = Task::new(false, &server, &archive, &["Archive", "Drafts"]);
+        let mut waits = vec![];
+        for _ in 0..4 {
+            server.limit_connections(server.connections() + 1);
+            waits.push(task.pass().await.0);
+        }
+        assert_eq!(waits, [5, 10, 20, 40]);
+        assert!(archive.position(1) >= 4 * 69);
+    }
+
+    /// New mail, and mail skipped by earlier versions.
+    #[tokio::test]
+    async fn a_limit_per_connection_does_not_slow_down_a_download() {
+        for skipped in [false, true] {
+            for idle in [false, true] {
+                let (server, archive) = (TestServer::new([("Archive", 1..=1400)]), TestArchive::default());
+                archive.parse_nothing();
+                if skipped {
+                    archive.set_position(1, 1, 1400);
+                    archive.set_needs_check(1);
+                }
+                let mut limited = hang_up_after(70);
+                server.script(move |folders, command| {
+                    // The folder is complete once the client enters IDLE.
+                    if command.text == "IDLE" {
+                        return Some(Reply::close(""));
+                    }
+                    limited(folders, command)
+                });
+                let mut task = Task::new(idle, &server, &archive, &["Archive"]);
+
+                let mut passes = 0;
+                while archive.stored_log().len() < 1400 {
+                    passes += 1;
+                    assert!(passes <= 30, "stored {}", archive.stored_log().len());
+                    let (wait, state) = task.pass().await;
+                    let complete = !idle && wait == POLL_INTERVAL.as_secs();
+                    assert!(wait == 5 || complete, "skipped {skipped}, idle {idle}, pass {passes}: waits {wait} s");
+                    assert_eq!(state == SyncState::Error, passes >= 5 && archive.stored_log().len() < 1400);
+                }
+
+                assert_eq!(archive.stored_log(), uids(1..=1400));
+                assert_eq!(archive.unreadable(), []);
+                assert!(passes >= 20);
+            }
+        }
+    }
+
+    /// A new message says nothing about the check that keeps failing, but it
+    /// does move the folder's position.
+    #[tokio::test]
+    async fn a_failing_check_slows_down_until_something_new_arrives() {
+        for idle in [false, true] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+            archive.set_position(1, 1, 5);
+            archive.set_needs_check(1);
+            let refuse_check = |command: &Command| command.text.starts_with("UID SEARCH UID 1:").then(|| Reply::tagged("", REFUSED));
+            server.script(move |_, command| refuse_check(command));
+            let mut task = Task::new(idle, &server, &archive, &["Archive"]);
+            assert_eq!([task.pass().await.0, task.pass().await.0, task.pass().await.0], [5, 10, 20]);
+
+            server.script(move |folders, command| {
+                folders.get_mut("Archive").unwrap().insert(6);
+                refuse_check(command)
+            });
+
+            assert_eq!([task.pass().await.0, task.pass().await.0, task.pass().await.0], [5, 5, 10]);
+        }
+    }
+
+    /// Message 1 is unreadable, and the server refuses to send more than 150
+    /// messages per connection.
+    #[tokio::test]
+    async fn an_unreadable_message_does_not_stop_a_server_that_limits_connections() {
+        for idle in [false, true] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=400)]), TestArchive::default());
+            let (mut connection, mut left) = (0, 0);
+            server.script(move |folders, command| {
+                if command.text == "IDLE" {
+                    return Some(Reply::close(""));
+                }
+                if command.connection != connection {
+                    (connection, left) = (command.connection, 150);
+                }
+                if !command.is_fetch() {
+                    return None;
+                }
+                let asked = folders["Archive"].range(command.uids.clone()).copied();
+                let sent: Vec<u32> = asked.clone().filter(|uid| *uid != 1).take(left).collect();
+                left -= sent.len();
+                let end = if sent.len() == asked.count() { "OK" } else { REFUSED };
+                Some(Reply::tagged(sent.into_iter().map(message).collect::<String>(), end))
+            });
+            let mut task = Task::new(idle, &server, &archive, &["Archive"]);
+
+            for _ in 0..12 {
+                task.pass().await;
+            }
+
+            assert_eq!((archive.position(1), archive.unreadable_uids()), (400, vec![1]), "idle {idle}");
+            assert!(archive.synced(1));
+            assert_eq!(archive.stored(1), uids(2..=400));
+            // Only the first batch was sent twice.
+            assert!(archive.stored_log().len() <= 399 + 150, "{}", archive.stored_log().len());
+        }
     }
 }

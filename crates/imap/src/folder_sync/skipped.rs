@@ -20,8 +20,9 @@ use crate::commands::{self, Found, Transport};
 /// `pass` has just completed on this connection. The folder's `needs_check` is
 /// cleared only when every message the server has is accounted for. Until then,
 /// each pass goes on where the last one stopped (see
-/// [`SkippedMail`](super::SkippedMail)).
-pub(super) async fn fetch_skipped<T: Transport>(session: &mut Session<T>, pass: Pass<'_>) -> Result<(), SyncFailure> {
+/// [`SkippedMail`](super::SkippedMail)). Sets `progressed` if it stored a
+/// message that the task hadn't stored before.
+pub(super) async fn fetch_skipped<T: Transport>(session: &mut Session<T>, pass: Pass<'_>, progressed: &mut bool) -> Result<(), SyncFailure> {
     let Pass {
         context,
         folder,
@@ -75,7 +76,9 @@ pub(super) async fn fetch_skipped<T: Transport>(session: &mut Session<T>, pass: 
     .await;
     // Count what arrived before a failure too.
     let check = memory.skipped_mail.entry(key).or_default();
-    check.fetched += check.stored.len() - stored_before;
+    let new = check.stored.len() - stored_before;
+    *progressed |= new > 0;
+    check.fetched += new;
     let fetched = check.fetched;
     result?;
 

@@ -53,9 +53,10 @@ pub(crate) struct SyncContext {
 /// UIDs mean nothing under another one.
 #[derive(Debug, Default)]
 pub(crate) struct SyncMemory {
-    /// The UIDs of each folder's last batch that the connection closed on. They
-    /// are fetched one at a time from then on, so that one unreadable message
-    /// can't keep the rest of its batch from arriving.
+    /// The UIDs of each folder's last batch that the connection closed on, or
+    /// that the server refused the rest of. They are fetched one at a time from
+    /// then on, so that one unreadable message can't keep the rest of its batch
+    /// from arriving.
     one_at_a_time: HashMap<(FolderId, u32), RangeInclusive<u32>>,
     /// How often the connection closed on a message that was asked for alone,
     /// by UID.
@@ -101,6 +102,10 @@ pub(crate) enum ConnectionState {
 pub(crate) struct SyncFailure {
     pub error: Error,
     pub connection: ConnectionState,
+    /// Whether the pass got further than the ones before it: the saved position
+    /// moved, or the check for skipped mail stored a message for the first time
+    /// since the task started. Set by [`sync_folder`].
+    pub progressed: bool,
 }
 
 /// A failure of our own, between commands.
@@ -109,6 +114,7 @@ impl From<Error> for SyncFailure {
         Self {
             error,
             connection: ConnectionState::Ready,
+            progressed: false,
         }
     }
 }
@@ -124,6 +130,7 @@ impl SyncFailure {
         Self {
             error: Error::Infrastructure(text),
             connection: connection_after(error),
+            progressed: false,
         }
     }
 }
@@ -159,6 +166,20 @@ pub(crate) async fn sync_folder<T: Transport>(
     folder: &FolderConfig,
     memory: &mut SyncMemory,
 ) -> Result<ConnectionState, SyncFailure> {
+    let mut progressed = false;
+    let result = sync_from_saved(session, context, folder, memory, &mut progressed).await;
+    result.map_err(|failure| SyncFailure { progressed, ..failure })
+}
+
+/// Does the work of [`sync_folder`], and sets `progressed` as soon as the pass
+/// has got further than the ones before it.
+async fn sync_from_saved<T: Transport>(
+    session: &mut Session<T>,
+    context: &SyncContext,
+    folder: &FolderConfig,
+    memory: &mut SyncMemory,
+    progressed: &mut bool,
+) -> Result<ConnectionState, SyncFailure> {
     let account = context.account_label.as_str();
     let saved = context.folders.get_folder(context.account_id, folder.id).await?;
     let saved = saved.ok_or_else(|| Error::FolderRowNotFound(folder.path.clone()))?;
@@ -175,9 +196,8 @@ pub(crate) async fn sync_folder<T: Transport>(
     // meaningless. `handle_uidvalidity_change` resets the cursor and drops the
     // stale message locations; restart this pass from UID 1.
     let mut position = saved.last_uid;
-    if let Some(known) = saved.uidvalidity
-        && known != uidvalidity
-    {
+    let reset = saved.uidvalidity.is_some_and(|known| known != uidvalidity);
+    if reset {
         handle_uidvalidity_change(folder.id, uidvalidity, &context.folders, &context.messages).await?;
         position = 0;
     }
@@ -191,15 +211,16 @@ pub(crate) async fn sync_folder<T: Transport>(
 
     context.status.syncing().await;
 
-    // Nothing above `uidnext - 1` exists yet. Without UIDNEXT, list to the end.
+    // Nothing above `uidnext - 1` exists yet. Without UIDNEXT, or if it can't
+    // be right, list to the end.
     let first = position.saturating_add(1);
-    let last = selected.uidnext.map(|next| next.saturating_sub(1));
+    let last = selected.uidnext.filter(|next| *next > first).map(|next| next - 1);
     if let Some(uidnext) = selected.uidnext
         && uidnext < first
     {
         tracing::warn!(account, folder = %folder.path, uidnext, last_uid = position, "the server's UIDNEXT is below mail that was already seen");
     }
-    let listed: Vec<u32> = if last.is_some_and(|last| last < first) {
+    let listed: Vec<u32> = if selected.uidnext == Some(first) {
         vec![]
     } else {
         let found = commands::uid_search(session, first, last)
@@ -229,7 +250,10 @@ pub(crate) async fn sync_folder<T: Transport>(
         good_check: None,
         max_unchecked: FIRST_UNCHECKED,
     };
-    let mut stored = pass.fetch_listed(session).await?;
+    let result = pass.fetch_listed(session).await;
+    // After a reset, the messages may be ones that were downloaded before.
+    *progressed = !reset && pass.position > start;
+    let mut stored = result?;
     let (arrived, connection) = pass.try_again(session, records).await?;
     stored += arrived;
     let position = pass.position;
@@ -240,7 +264,11 @@ pub(crate) async fn sync_folder<T: Transport>(
         .folders
         .record_sync_progress(folder.id, uidvalidity, position, Some((context.clock)()))
         .await;
-    recorded.map_err(|error| SyncFailure { error, connection })?;
+    recorded.map_err(|error| SyncFailure {
+        error,
+        connection,
+        progressed: false,
+    })?;
     if stored == 0 {
         tracing::debug!(account, folder = %folder.path, last_uid = position, "folder sync: no new messages");
     } else {
@@ -255,7 +283,7 @@ pub(crate) async fn sync_folder<T: Transport>(
     }
 
     if saved.needs_check && connection == ConnectionState::Ready {
-        fetch_skipped(session, pass).await?;
+        fetch_skipped(session, pass, progressed).await?;
     }
     Ok(connection)
 }
@@ -1121,8 +1149,8 @@ mod tests {
         assert!(server.take_commands().iter().any(|command| command.starts_with("UID FETCH 1:200 ")));
     }
 
-    /// The server lost some mail, or gave out its UIDs again. The next message
-    /// may then get a UID below the position, so there must be a trace of it.
+    /// The server lost some mail, or gave out its UIDs again. There must be a
+    /// trace of it, since the next message may get a UID below the position.
     #[tokio::test]
     async fn a_uidnext_below_the_position_is_logged() {
         for (position, warnings) in [(400, 0), (401, 1)] {
@@ -1132,10 +1160,34 @@ mod tests {
 
             let result = sync_with(&mut session, &archive, position, &mut SyncMemory::default()).await;
 
-            assert_eq!(result.unwrap(), (position, 1), "nothing else changes");
-            assert_eq!(server.take_commands(), ["SELECT \"Archive\""]);
+            assert_eq!(result.unwrap(), (position, 1), "the position stays");
+            // `402:*` returns message 400, which must not be fetched.
+            let search = (warnings == 1).then_some("UID SEARCH UID 402:*");
+            let expected: Vec<&str> = std::iter::once("SELECT \"Archive\"").chain(search).collect();
+            assert_eq!(server.take_commands(), expected);
+            assert_eq!(archive.stored(1), [] as [u32; 0]);
+            assert!(archive.synced(1));
             assert_eq!(logs.with("WARN").len(), warnings);
             assert_eq!(logs.with("UIDNEXT").len(), warnings);
+        }
+    }
+
+    /// A UIDNEXT that is wrong must not hide new mail.
+    #[tokio::test]
+    async fn new_mail_is_found_despite_a_uidnext_below_the_position() {
+        for uidnext in [0, 1, 300, 398] {
+            let (server, archive) = (archive_server(), TestArchive::default());
+            server.script(move |_, command| {
+                let select = command.text.starts_with("SELECT");
+                select.then(|| Reply::tagged(format!("* OK [UIDVALIDITY 1] valid\r\n* OK [UIDNEXT {uidnext}] next\r\n"), "OK selected"))
+            });
+            let mut session = server.connect().await.unwrap();
+
+            let result = sync_with(&mut session, &archive, 398, &mut SyncMemory::default()).await;
+
+            assert_eq!(result.unwrap(), (400, 1));
+            assert_eq!(archive.stored(1), [399, 400]);
+            assert_eq!(server.take_commands()[1], "UID SEARCH UID 399:*");
         }
     }
 

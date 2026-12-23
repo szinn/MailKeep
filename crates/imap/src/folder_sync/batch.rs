@@ -150,10 +150,14 @@ impl Pass<'_> {
                 Ok(())
             };
             if let Err(failure) = result {
-                if let Err(e) = saved {
-                    tracing::warn!(account = %context.account_label, folder = %folder.path, error = %e, "could not save the sync position");
+                match saved {
+                    Ok(()) => self.position = reached,
+                    Err(e) => tracing::warn!(account = %context.account_label, folder = %folder.path, error = %e, "could not save the sync position"),
                 }
-                if failure.connection == ConnectionState::Closed && how == Fetch::Together {
+                // Also when the server only refused the rest: if it limits each
+                // connection, asking for the whole batch again would use up the
+                // next one on the same messages. `Unread` is our own failure.
+                if failure.connection != ConnectionState::Unread && how == Fetch::Together {
                     self.memory.one_at_a_time.insert((folder.id, uidvalidity), uids[0]..=uids[size - 1]);
                 }
                 return Err(failure);
@@ -203,7 +207,11 @@ impl Pass<'_> {
                     unreadable.remove(folder_id, uidvalidity, uid).await
                 }
             };
-            saved.map_err(|error| SyncFailure { error, connection })?;
+            saved.map_err(|error| SyncFailure {
+                error,
+                connection,
+                progressed: false,
+            })?;
             if connection == ConnectionState::Closed {
                 return Ok((arrived, connection));
             }
@@ -490,6 +498,7 @@ impl<'p, 'a> Batch<'p, 'a> {
                 .map_err(|error| SyncFailure {
                     error,
                     connection: ConnectionState::Unread,
+                    progressed: false,
                 })?;
             self.accounted.insert(uid);
             self.stored.insert(uid);
