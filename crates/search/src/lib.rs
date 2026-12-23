@@ -28,6 +28,8 @@ pub mod index;
 pub mod indexer;
 pub mod schema;
 pub mod service;
+#[cfg(test)]
+mod test_support;
 
 use std::{path::Path, sync::Arc};
 

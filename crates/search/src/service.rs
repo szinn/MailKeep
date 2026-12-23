@@ -23,9 +23,9 @@
 //!
 //! ## Mutex choice
 //!
-//! Writes (`delete_account`) lock the [`SearchIndex`]'s single shared writer
-//! via a `std::sync::Mutex`. The critical section is fully synchronous — a
-//! delete followed by a commit — with **no `.await` while the guard is held**,
+//! Writes (`delete_account`) go through [`SearchIndex::write`], which locks the
+//! single shared writer with a `std::sync::Mutex`. It is fully synchronous — a
+//! delete followed by a commit — with **no `.await` while the lock is held**,
 //! so a std mutex is the simplest correct choice; a `tokio::sync::Mutex` would
 //! buy nothing here.
 //!
@@ -485,15 +485,12 @@ impl SearchService for TantivySearchService {
 
     async fn delete_account(&self, account_id: AccountId) -> Result<(), Error> {
         let fields = self.index.fields();
-        let handle = self.index.writer();
-        // Short, fully-synchronous critical section: no `.await` while holding
-        // the writer lock (see module docs on the std-mutex choice).
-        let mut writer = handle
-            .lock()
-            .map_err(|_| Error::Infrastructure("search index writer lock poisoned".to_string()))?;
-        writer.delete_term(Term::from_field_u64(fields.account_id, account_id));
-        writer.commit().map_err(|e| tantivy_error(&e))?;
-        Ok(())
+        self.index
+            .write(|writer| {
+                writer.delete_term(Term::from_field_u64(fields.account_id, account_id));
+                Ok(())
+            })
+            .map_err(|e| index_error(&e))
     }
 }
 
@@ -631,10 +628,9 @@ mod tests {
     }
 
     fn index_message(index: &SearchIndex, msg: &Message, body: &str) {
-        let handle = index.writer();
-        let mut writer = handle.lock().unwrap();
-        writer.add_document(to_document(index.fields(), msg, body)).unwrap();
-        writer.commit().unwrap();
+        index
+            .write(|writer| writer.add_document(to_document(index.fields(), msg, body)).map(|_| ()))
+            .unwrap();
     }
 
     /// Persist a message row WITHOUT indexing it — used to prove the

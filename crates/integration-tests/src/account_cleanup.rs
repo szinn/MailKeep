@@ -192,10 +192,9 @@ impl Stack {
     /// Writes a search entry the way an indexer that had already read the
     /// message would.
     fn add_to_index(&self, message: &Message) {
-        let writer = self.index.writer();
-        let mut writer = writer.lock().unwrap();
-        writer.add_document(to_document(self.index.fields(), message, "late body")).unwrap();
-        writer.commit().unwrap();
+        self.index
+            .write(|writer| writer.add_document(to_document(self.index.fields(), message, "late body")).map(|_| ()))
+            .unwrap();
     }
 
     async fn assert_mail_intact(&self, user_id: UserId, account_id: AccountId, word: &str) {

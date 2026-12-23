@@ -3,7 +3,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
 use tantivy::{
@@ -22,10 +22,10 @@ const VERSION_FILE: &str = "schema_version";
 /// so the budget is fixed at construction rather than per-call.
 const WRITER_MEM_BUDGET_BYTES: usize = 15_000_000;
 
-/// Startup / index-management errors for the search adapter.
+/// Index-management errors for the search adapter.
 ///
-/// These never cross a `mk_core` port; they surface only from the factory and
-/// index-management calls, where the binary converts them via `?`.
+/// These never cross a `mk_core` port. The binary converts those of the factory
+/// via `?`; the adapter maps those of reads and writes to core errors.
 #[derive(thiserror::Error, Debug)]
 pub enum SearchIndexError {
     #[error("creating search index directory {dir}: {source}")]
@@ -43,6 +43,12 @@ pub enum SearchIndexError {
     #[error("creating index writer: {source}")]
     Writer { source: TantivyError },
 
+    #[error("writing to the index: {source}")]
+    Write { source: TantivyError },
+
+    #[error("index writer unusable after a panic; restart MailKeep")]
+    WriterPoisoned,
+
     #[error("creating index reader: {source}")]
     Reader { source: TantivyError },
 
@@ -54,10 +60,10 @@ pub enum SearchIndexError {
 ///
 /// Owns the **single shared [`IndexWriter`]** for the index directory. Tantivy
 /// allows only one writer per directory (a lock), and multiple subsystems need
-/// to write — the indexer's drain loop and the search service's
-/// `delete_account`. Both obtain the same writer via [`SearchIndex::writer`]
-/// and serialize their commits through its [`Mutex`]. Readers, by contrast, are
-/// cheap and created on demand via [`SearchIndex::reader`].
+/// to write — the indexer and the search service's `delete_account`. Both go
+/// through [`SearchIndex::write`], which serializes them and recovers the
+/// writer after an error. Readers, by contrast, are cheap and created on demand
+/// via [`SearchIndex::reader`].
 ///
 /// The `en_stem` tokenizer is registered on the underlying [`Index`] at open
 /// time, so any reader/writer/query built from it tokenizes the stemmed fields
@@ -66,8 +72,9 @@ pub struct SearchIndex {
     index: Index,
     fields: Fields,
     dir: PathBuf,
-    /// The one writer permitted for this directory, shared across subsystems.
-    writer: Arc<Mutex<IndexWriter>>,
+    /// The one writer permitted for this directory. `None` after a failed
+    /// rollback, until the next write opens it again.
+    writer: Mutex<Option<IndexWriter>>,
 }
 
 impl std::fmt::Debug for SearchIndex {
@@ -128,13 +135,13 @@ impl SearchIndex {
 
         // Construct the one-and-only writer up front so the directory lock is
         // held for the life of this handle and shared by every writer.
-        let writer = index.writer(WRITER_MEM_BUDGET_BYTES).map_err(|source| SearchIndexError::Writer { source })?;
+        let writer = open_writer(&index)?;
 
         Ok(Self {
             index,
             fields,
             dir: dir.to_path_buf(),
-            writer: Arc::new(Mutex::new(writer)),
+            writer: Mutex::new(Some(writer)),
         })
     }
 
@@ -170,17 +177,43 @@ impl SearchIndex {
             .map_err(|source| SearchIndexError::Reader { source })
     }
 
-    /// A clone of the handle to the single shared [`IndexWriter`].
+    /// Make `change` and commit it. The only way to write to the index.
     ///
-    /// Lock the returned [`Mutex`] to add/delete documents and commit. The
-    /// writer is created once in [`SearchIndex::open_or_create`]; every caller
-    /// shares it, so concurrent writers cannot deadlock on the directory lock.
-    /// Keep critical sections short and never hold the guard across an
-    /// `.await`.
-    #[must_use]
-    pub fn writer(&self) -> Arc<Mutex<IndexWriter>> {
-        Arc::clone(&self.writer)
+    /// On an error nothing of the change is kept. Tantivy reports the failure
+    /// of its indexing thread only once: after that it accepts documents and
+    /// commits, but throws the documents away. So the writer is rolled back,
+    /// which starts a new thread. If that fails too, the writer is closed, and
+    /// opened again before the next write.
+    ///
+    /// Blocks while another write is in progress. Keep `change` short.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchIndexError::Write`] if the change or its commit fails,
+    /// [`SearchIndexError::Writer`] if a closed writer can't be opened, and
+    /// [`SearchIndexError::WriterPoisoned`] after an earlier write panicked.
+    pub fn write(&self, change: impl FnOnce(&IndexWriter) -> tantivy::Result<()>) -> Result<(), SearchIndexError> {
+        let mut slot = self.writer.lock().map_err(|_| SearchIndexError::WriterPoisoned)?;
+        let mut writer = match slot.take() {
+            Some(writer) => writer,
+            None => open_writer(&self.index)?,
+        };
+        let result = change(&writer).and_then(|()| writer.commit());
+        // A writer that can't be rolled back must not be used again, not even
+        // for another rollback, which would panic.
+        if result.is_err()
+            && let Err(e) = writer.rollback()
+        {
+            tracing::warn!(error = %e, "can't roll back the search index after a failed write; will open it again for the next one");
+        } else {
+            *slot = Some(writer);
+        }
+        result.map(|_| ()).map_err(|source| SearchIndexError::Write { source })
     }
+}
+
+fn open_writer(index: &Index) -> Result<IndexWriter, SearchIndexError> {
+    index.writer(WRITER_MEM_BUDGET_BYTES).map_err(|source| SearchIndexError::Writer { source })
 }
 
 /// Remove every entry inside `dir` (files and subdirectories) while leaving the
@@ -245,7 +278,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::schema::{EN_STEM, to_document};
+    use crate::{
+        schema::{EN_STEM, to_document},
+        test_support::WriteFailure,
+    };
 
     fn message(id: u64, subject: &str, snippet: &str) -> Message {
         MessageBuilder::default()
@@ -261,6 +297,67 @@ mod tests {
             .size_bytes(1)
             .build()
             .unwrap()
+    }
+
+    fn add(si: &SearchIndex, msg: &Message, body: &str) -> Result<(), SearchIndexError> {
+        si.write(|writer| writer.add_document(to_document(si.fields(), msg, body)).map(|_| ()))
+    }
+
+    fn num_docs(si: &SearchIndex) -> u64 {
+        si.reader().unwrap().searcher().num_docs()
+    }
+
+    #[test]
+    fn failed_write_leaves_nothing_behind() {
+        let dir = TempDir::new().unwrap();
+        let si = SearchIndex::open_or_create(dir.path()).unwrap();
+        add(&si, &message(1, "first", ""), "body").unwrap();
+
+        let error = si
+            .write(|writer| {
+                writer.delete_all_documents()?;
+                writer.add_document(to_document(si.fields(), &message(2, "second", ""), "body"))?;
+                Err(TantivyError::SystemError("simulated".into()))
+            })
+            .unwrap_err();
+
+        assert!(error.to_string().contains("simulated"), "the original error is returned: {error}");
+        assert!(si.writer.lock().unwrap().is_some(), "rolled back, not closed");
+        add(&si, &message(3, "third", ""), "body").unwrap();
+        assert_eq!(num_docs(&si), 2, "the first and the third");
+    }
+
+    #[test]
+    fn writer_is_opened_again_after_a_failed_rollback() {
+        let dir = TempDir::new().unwrap();
+        let si = SearchIndex::open_or_create(dir.path()).unwrap();
+        add(&si, &message(1, "first", ""), "body").unwrap();
+
+        let failure = WriteFailure::gone(si.dir());
+        let error = add(&si, &message(2, "second", ""), "body").unwrap_err();
+        assert!(matches!(error, SearchIndexError::Write { .. }), "{error:?}");
+        assert!(si.writer.lock().unwrap().is_none(), "the rollback failed too");
+        for _ in 0..3 {
+            let error = add(&si, &message(2, "second", ""), "body").unwrap_err();
+            assert!(matches!(error, SearchIndexError::Writer { .. }), "{error:?}");
+        }
+        drop(failure);
+
+        add(&si, &message(3, "third", ""), "body").unwrap();
+        assert_eq!(num_docs(&si), 2, "the first and the third");
+    }
+
+    #[test]
+    fn every_write_fails_after_a_panic() {
+        let dir = TempDir::new().unwrap();
+        let si = SearchIndex::open_or_create(dir.path()).unwrap();
+        std::thread::scope(|scope| scope.spawn(|| si.write(|_| panic!("simulated"))).join().unwrap_err());
+
+        for _ in 0..2 {
+            let error = add(&si, &message(1, "first", ""), "body").unwrap_err();
+            assert!(matches!(error, SearchIndexError::WriterPoisoned), "{error:?}");
+        }
+        assert_eq!(num_docs(&si), 0);
     }
 
     #[test]
@@ -318,12 +415,8 @@ mod tests {
         let si = SearchIndex::open_or_create(dir.path()).unwrap();
         let fields = *si.fields();
 
-        let writer_handle = si.writer();
-        let mut writer = writer_handle.lock().unwrap();
         let msg = message(42, "Quarterly running report", "preview text");
-        writer.add_document(to_document(&fields, &msg, "the body content")).unwrap();
-        writer.commit().unwrap();
-        drop(writer);
+        add(&si, &msg, "the body content").unwrap();
 
         let reader = si.reader().unwrap();
         let searcher = reader.searcher();
@@ -345,14 +438,8 @@ mod tests {
 
         // Session 1: index and commit a document, then drop everything.
         let si = SearchIndex::open_or_create(dir.path()).unwrap();
-        let fields = *si.fields();
-        let writer_handle = si.writer();
-        let mut writer = writer_handle.lock().unwrap();
         let msg = message(77, "Persisted quarterly report", "durable preview");
-        writer.add_document(to_document(&fields, &msg, "on-disk body")).unwrap();
-        writer.commit().unwrap();
-        drop(writer);
-        drop(writer_handle);
+        add(&si, &msg, "on-disk body").unwrap();
         drop(si);
 
         // Session 2: a fresh open of the same directory must see the committed
@@ -416,12 +503,8 @@ mod tests {
         let si = SearchIndex::open_or_create(dir.path()).unwrap();
         let fields = *si.fields();
 
-        let writer_handle = si.writer();
-        let mut writer = writer_handle.lock().unwrap();
         let msg = message(1, "irrelevant", "snip");
-        writer.add_document(to_document(&fields, &msg, "running quickly through the park")).unwrap();
-        writer.commit().unwrap();
-        drop(writer);
+        add(&si, &msg, "running quickly through the park").unwrap();
 
         let reader = si.reader().unwrap();
         let searcher = reader.searcher();

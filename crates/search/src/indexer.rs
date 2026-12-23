@@ -28,10 +28,9 @@
 //! # Writer discipline
 //!
 //! There is exactly one [`tantivy::IndexWriter`] per index directory — the
-//! shared one owned by [`SearchIndex`]. Every critical section that holds its
-//! `std::sync::Mutex` guard is fully synchronous: the guard is dropped before
-//! any `.await`, so the subsystem future stays `Send` and callers never
-//! deadlock on the directory lock.
+//! shared one owned by [`SearchIndex`]. All writes go through
+//! [`SearchIndex::write`], which is fully synchronous: no lock is held across
+//! an `.await`, and a failed write leaves a working writer or none.
 
 use std::{borrow::Cow, collections::HashSet, sync::Arc, time::Duration};
 
@@ -168,6 +167,7 @@ impl Skipped {
             } else {
                 MIN_RETRY_DELAY
             };
+            debug_assert!(self.delay >= MIN_RETRY_DELAY, "a delay of {:?} would retry in a tight loop", self.delay);
             self.retry_at = Some(now + self.delay);
             tracing::warn!(
                 skipped = self.waiting.len(),
@@ -227,7 +227,6 @@ impl SearchSubsystem {
         }
         tracing::info!("search schema version changed; rebuilding index from source");
 
-        // Clear the whole index (synchronous writer critical section).
         self.clear_index()?;
 
         // Re-queue every message for indexing.
@@ -332,32 +331,28 @@ impl SearchSubsystem {
         }
     }
 
-    /// Delete every document from the index and commit. Synchronous writer
-    /// critical section: the guard never crosses an `.await`.
+    /// Delete every document from the index.
     fn clear_index(&self) -> Result<(), Error> {
-        let handle = self.index.writer();
-        let mut writer = handle.lock().map_err(|_| lock_poisoned())?;
-        writer.delete_all_documents().map_err(|e| tantivy_error(&e))?;
-        writer.commit().map_err(|e| tantivy_error(&e))?;
-        Ok(())
+        self.index
+            .write(|writer| writer.delete_all_documents().map(|_| ()))
+            .map_err(|e| index_error(&e))
     }
 
     /// Write one batch of documents — `delete_term(message_id)` then
-    /// `add_document` for each, followed by a single `commit`. The delete makes
+    /// `add_document` for each, in a single commit. The delete makes
     /// re-indexing idempotent: a message committed but not yet marked (e.g.
     /// after a crash) replaces its prior document instead of duplicating it.
-    /// Synchronous writer critical section: the guard never crosses an
-    /// `.await`.
     fn write_batch(&self, docs: Vec<(MessageId, tantivy::TantivyDocument)>) -> Result<(), Error> {
         let message_id_field = self.index.fields().message_id;
-        let handle = self.index.writer();
-        let mut writer = handle.lock().map_err(|_| lock_poisoned())?;
-        for (id, doc) in docs {
-            writer.delete_term(Term::from_field_u64(message_id_field, id));
-            writer.add_document(doc).map_err(|e| tantivy_error(&e))?;
-        }
-        writer.commit().map_err(|e| tantivy_error(&e))?;
-        Ok(())
+        self.index
+            .write(|writer| {
+                for (id, doc) in docs {
+                    writer.delete_term(Term::from_field_u64(message_id_field, id));
+                    writer.add_document(doc)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| index_error(&e))
     }
 
     /// Run the startup reconcile, then index until no message is pending except
@@ -451,19 +446,9 @@ fn html_to_text(html: &str) -> String {
     out
 }
 
-/// A poisoned writer lock is unrecoverable infrastructure state.
-fn lock_poisoned() -> Error {
-    Error::Infrastructure("search index writer lock poisoned".to_string())
-}
-
 /// Map an index-management failure to a core error.
 fn index_error(e: &crate::SearchIndexError) -> Error {
     Error::Infrastructure(format!("search index: {e}"))
-}
-
-/// Map a Tantivy engine failure to a core error.
-fn tantivy_error(e: &tantivy::TantivyError) -> Error {
-    Error::Infrastructure(format!("search engine: {e}"))
 }
 
 #[cfg(test)]
@@ -507,6 +492,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::{create_search_service, test_support::WriteFailure};
 
     /// A hand-rolled in-memory `RawStorageService`: canned plaintext keyed by
     /// `(account_id, content-hash hex)`. `get` returns the stored bytes,
@@ -688,10 +674,9 @@ mod tests {
     /// drain. Used to plant a doc that must survive (or be wiped by) a
     /// later operation.
     fn add_raw_doc(index: &SearchIndex, msg: &Message, body: &str) {
-        let handle = index.writer();
-        let mut writer = handle.lock().unwrap();
-        writer.add_document(to_document(index.fields(), msg, body)).unwrap();
-        writer.commit().unwrap();
+        index
+            .write(|writer| writer.add_document(to_document(index.fields(), msg, body)).map(|_| ()))
+            .unwrap();
     }
 
     /// Count of index documents whose `body`/`subject` matches `term`.
@@ -963,6 +948,110 @@ mod tests {
         assert_eq!(count_body_hits(&fx.index, fields.body, "trackerword"), 0, "script content is not indexed");
     }
 
+    // ─── Failed index writes ──────────────────────────────────────────────
+
+    const WRITE_FAILURES: [fn(&std::path::Path) -> WriteFailure; 2] = [WriteFailure::read_only, WriteFailure::gone];
+
+    /// Adds `count` readable messages whose body is `word`.
+    async fn add_messages(fx: &Fixture, account: u64, word: &str, count: usize) {
+        for i in 0..count {
+            let subject = format!("{word}{i}");
+            let raw = eml(&subject, word);
+            fx.storage.put(account, &raw);
+            seed_message(&fx.repo, account, &subject, &raw).await;
+        }
+    }
+
+    fn hits(fx: &Fixture, word: &str) -> usize {
+        count_body_hits(&fx.index, fx.index.fields().body, word)
+    }
+
+    #[tokio::test]
+    async fn failed_batch_is_indexed_once_writes_work_again() {
+        for fail in WRITE_FAILURES {
+            let fx = fixture().await;
+            let user = make_user(&fx.repo, "alice", "alice@example.com").await;
+            let account = make_account(&fx.repo, user, "Primary").await;
+            write_version(fx.index.dir()).unwrap();
+            add_messages(&fx, account, "early", 5).await;
+            fx.subsystem.reindex_to_idle().await.unwrap();
+            add_messages(&fx, account, "widget", 300).await;
+
+            let mut skipped = Skipped::default();
+            let failure = fail(fx.index.dir());
+            for _ in 0..3 {
+                fx.subsystem.index_pass(&mut skipped).await.unwrap_err();
+                assert_eq!(unindexed_ids(&fx.repo).await.len(), 300, "nothing is marked");
+            }
+            drop(failure);
+
+            assert_eq!(fx.subsystem.index_pass(&mut skipped).await.unwrap(), 300);
+            assert_eq!(hits(&fx, "widget"), 300, "every marked message is searchable");
+            assert_eq!(hits(&fx, "early"), 5);
+            add_messages(&fx, account, "late", 1).await;
+            fx.subsystem.index_pass(&mut skipped).await.unwrap();
+            assert_eq!(hits(&fx, "late"), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_clear_keeps_the_index_until_a_rebuild_succeeds() {
+        for fail in WRITE_FAILURES {
+            let fx = fixture().await;
+            let user = make_user(&fx.repo, "alice", "alice@example.com").await;
+            let account = make_account(&fx.repo, user, "Primary").await;
+            add_messages(&fx, account, "widget", 5).await;
+            fx.subsystem.reindex_to_idle().await.unwrap();
+            std::fs::write(fx.index.dir().join("schema_version"), "0").unwrap();
+
+            let failure = fail(fx.index.dir());
+            fx.subsystem.reconcile_on_startup().await.unwrap_err();
+            drop(failure);
+
+            // The server goes on with the existing index.
+            add_messages(&fx, account, "late", 5).await;
+            assert_eq!(fx.subsystem.index_pass(&mut Skipped::default()).await.unwrap(), 5);
+            assert_eq!(hits(&fx, "late"), 5);
+            assert_eq!(hits(&fx, "widget"), 5, "the failed clear must not be committed with later messages");
+
+            // The next start rebuilds.
+            assert!(needs_rebuild(fx.index.dir()));
+            fx.subsystem.reindex_to_idle().await.unwrap();
+            assert_eq!((hits(&fx, "widget"), hits(&fx, "late")), (5, 5));
+            assert!(!needs_rebuild(fx.index.dir()));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_account_deletion_loses_no_later_message() {
+        for fail in WRITE_FAILURES {
+            for pass_fails_first in [false, true] {
+                let fx = fixture().await;
+                let user = make_user(&fx.repo, "alice", "alice@example.com").await;
+                let account = make_account(&fx.repo, user, "Primary").await;
+                let deleted = make_account(&fx.repo, user, "Deleted").await;
+                write_version(fx.index.dir()).unwrap();
+                add_messages(&fx, deleted, "obsolete", 5).await;
+                fx.subsystem.reindex_to_idle().await.unwrap();
+                add_messages(&fx, account, "widget", 100).await;
+                let service = create_search_service(fx.index.clone(), fx.repo.clone());
+
+                let failure = fail(fx.index.dir());
+                if pass_fails_first {
+                    fx.subsystem.index_pass(&mut Skipped::default()).await.unwrap_err();
+                }
+                service.delete_account(deleted).await.unwrap_err();
+                drop(failure);
+
+                assert_eq!(fx.subsystem.index_pass(&mut Skipped::default()).await.unwrap(), 100);
+                assert_eq!(hits(&fx, "widget"), 100, "every marked message is searchable");
+                assert_eq!(hits(&fx, "obsolete"), 5, "the caller was told that the deletion failed");
+                service.delete_account(deleted).await.unwrap();
+                assert_eq!((hits(&fx, "widget"), hits(&fx, "obsolete")), (100, 0));
+            }
+        }
+    }
+
     // ─── The running subsystem, in paused time ────────────────────────────
     //
     // SQLite works on its own thread. Paused time doesn't wait for it and jumps
@@ -978,6 +1067,7 @@ mod tests {
         rows: Mutex<BTreeMap<MessageId, (Message, bool)>>,
         list_fails: AtomicBool,
         mark_fails: AtomicBool,
+        reset_fails: AtomicBool,
         /// When each pass started.
         passes: Mutex<Vec<Instant>>,
         /// While set, listing messages adds one with the next higher id.
@@ -1025,6 +1115,9 @@ mod tests {
         }
 
         async fn reset_all_indexed(&self, _: &dyn Transaction) -> Result<u64, Error> {
+            if self.reset_fails.load(Ordering::SeqCst) {
+                return Err(database_error());
+            }
             let mut rows = self.rows.lock().unwrap();
             rows.values_mut().for_each(|row| row.1 = false);
             Ok(rows.len() as u64)
@@ -1411,16 +1504,54 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn running_indexer_recovers_from_failed_writes_without_a_restart() {
+        for fail in WRITE_FAILURES {
+            let server = Server::new();
+            (1..=300).for_each(|id| server.add(id));
+            let failure = fail(server.index.dir());
+            let running = server.start();
+
+            server.at(5).await;
+            assert_eq!(server.marked(), [] as [u64; 0]);
+            drop(failure);
+            server.at(7).await;
+            assert_eq!(server.indexed().len(), 300);
+            running.stop().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn index_is_complete_after_a_restart_if_the_reset_failed() {
+        let server = Server::new();
+        (1..=5).for_each(|id| server.add(id));
+        let running = server.start();
+        server.at(1).await;
+        assert_eq!(server.indexed(), [1, 2, 3, 4, 5]);
+        running.stop().await;
+
+        // The index is cleared, but the rows stay marked.
+        std::fs::write(server.index.dir().join("schema_version"), "0").unwrap();
+        server.messages.reset_fails.store(true, Ordering::SeqCst);
+        let running = server.start();
+        server.add(6);
+        server.at(4).await;
+        assert!(server.searchable(6));
+        assert!(!server.searchable(1));
+        running.stop().await;
+
+        server.messages.reset_fails.store(false, Ordering::SeqCst);
+        let running = server.start();
+        server.at(5).await;
+        assert_eq!(server.indexed(), [1, 2, 3, 4, 5, 6]);
+        running.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn index_error_marks_nothing_and_skips_nothing() {
         let server = Server::new();
         server.add(1);
-        let writer = server.index.writer();
-        std::thread::spawn(move || {
-            let _guard = writer.lock().unwrap();
-            panic!("poison the lock");
-        })
-        .join()
-        .unwrap_err();
+        let index = server.index.clone();
+        std::thread::spawn(move || index.write(|_| panic!("poison the lock"))).join().unwrap_err();
         let running = server.start();
 
         server.at(5).await;
