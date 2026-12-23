@@ -66,6 +66,10 @@ pub trait JobRepository: Send + Sync {
     /// Fails, naming the job, if one can't be read. It is never left out.
     async fn list_by_type(&self, transaction: &dyn Transaction, job_type: &str, after: JobId, limit: u32) -> Result<Vec<JobRecord>, Error>;
 
+    /// The jobs of the given type that are waiting or running, in ascending ID
+    /// order. Fails, naming the job, if one can't be read.
+    async fn list_unfinished_by_type(&self, transaction: &dyn Transaction, job_type: &str) -> Result<Vec<JobRecord>, Error>;
+
     /// Delete completed or failed jobs older than the given cutoff.
     /// Returns the number of jobs deleted.
     ///

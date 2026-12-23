@@ -18,6 +18,18 @@ use crate::{
 /// A [`JobRecord`] read without panicking on bad data, unlike a [`Job`].
 struct JobRow(JobRecord);
 
+impl JobRow {
+    const COLUMNS: [jobs::Column; 7] = [
+        jobs::Column::Id,
+        jobs::Column::Payload,
+        jobs::Column::Status,
+        jobs::Column::ScheduledAt,
+        jobs::Column::StartedAt,
+        jobs::Column::CompletedAt,
+        jobs::Column::ErrorMessage,
+    ];
+}
+
 impl FromQueryResult for JobRow {
     fn from_query_result(res: &QueryResult, pre: &str) -> Result<Self, DbErr> {
         let id = res.try_get(pre, "id")?;
@@ -310,19 +322,28 @@ impl JobRepository for JobRepositoryAdapter {
         // key, so walking all pages reads the table once, not once per page.
         let rows = prelude::Jobs::find()
             .select_only()
-            .columns([
-                jobs::Column::Id,
-                jobs::Column::Payload,
-                jobs::Column::Status,
-                jobs::Column::ScheduledAt,
-                jobs::Column::StartedAt,
-                jobs::Column::CompletedAt,
-                jobs::Column::ErrorMessage,
-            ])
+            .columns(JobRow::COLUMNS)
             .filter(jobs::Column::JobType.eq(job_type))
             .filter(jobs::Column::Id.gt(after))
             .order_by_asc(jobs::Column::Id)
             .limit(u64::from(limit))
+            .into_model::<JobRow>()
+            .all(db_tx)
+            .await
+            .map_err(handle_dberr)?;
+
+        Ok(rows.into_iter().map(|row| row.0).collect())
+    }
+
+    async fn list_unfinished_by_type(&self, transaction: &dyn Transaction, job_type: &str) -> Result<Vec<JobRecord>, Error> {
+        let db_tx = TransactionImpl::get_db_transaction(transaction)?;
+
+        let rows = prelude::Jobs::find()
+            .select_only()
+            .columns(JobRow::COLUMNS)
+            .filter(jobs::Column::JobType.eq(job_type))
+            .filter(jobs::Column::Status.is_in([jobs::job_status_to_str(&JobStatus::Pending), jobs::job_status_to_str(&JobStatus::Running)]))
+            .order_by_asc(jobs::Column::Id)
             .into_model::<JobRow>()
             .all(db_tx)
             .await
@@ -728,6 +749,56 @@ mod tests {
         let tx = svc.repository().begin().await.unwrap();
         let result = svc.job_repository().list_by_type(&*tx, "test", 0, 0).await;
         assert!(matches!(result, Err(Error::InvalidPageSize(0))));
+    }
+
+    // ─── list_unfinished_by_type
+    // ──────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn list_unfinished_by_type_returns_waiting_and_running_jobs() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.job_repository();
+        let mut ids = vec![];
+        for _ in 0..4 {
+            ids.push(repo.enqueue_raw(&*tx, "test", serde_json::json!({}), 0).await.unwrap().id);
+        }
+        let delayed = repo
+            .enqueue_delayed(&*tx, "test", serde_json::json!({ "n": 1 }), 0, chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        repo.enqueue_raw(&*tx, "other", serde_json::json!({}), 0).await.unwrap();
+        let job = repo.claim_next(&*tx).await.unwrap().unwrap();
+        repo.complete(&*tx, job).await.unwrap();
+        let job = repo.claim_next(&*tx).await.unwrap().unwrap();
+        repo.fail_terminal(&*tx, job, "boom".into()).await.unwrap();
+        repo.claim_next(&*tx).await.unwrap().unwrap();
+
+        let jobs = repo.list_unfinished_by_type(&*tx, "test").await.unwrap();
+
+        let found: Vec<_> = jobs.iter().map(|job| (job.id, job.status.clone())).collect();
+        assert_eq!(
+            found,
+            [(ids[2], JobStatus::Running), (ids[3], JobStatus::Pending), (delayed.id, JobStatus::Pending)]
+        );
+        assert_eq!(jobs[2].payload, serde_json::json!({ "n": 1 }));
+    }
+
+    #[tokio::test]
+    async fn list_unfinished_by_type_fails_on_a_job_it_cannot_read() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.job_repository();
+        let id = repo.enqueue_raw(&*tx, "test", serde_json::json!({}), 0).await.unwrap().id;
+        jobs::Entity::update_many()
+            .col_expr(jobs::Column::Payload, Expr::value("{not json"))
+            .exec(TransactionImpl::get_db_transaction(&*tx).unwrap())
+            .await
+            .unwrap();
+
+        let error = repo.list_unfinished_by_type(&*tx, "test").await.unwrap_err();
+
+        assert!(error.to_string().contains(&format!("job {id}")), "{error}");
     }
 
     // ─── delete_old_jobs

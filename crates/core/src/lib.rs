@@ -20,7 +20,7 @@ pub mod user;
 use std::sync::Arc;
 
 use derive_builder::Builder;
-pub use error::{Error, ErrorKind, RepositoryError};
+pub use error::{Error, ErrorKind, LeftoverRefusal, RepositoryError};
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle};
 
 use crate::{

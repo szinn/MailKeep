@@ -1,3 +1,5 @@
+use crate::account::AccountToken;
+
 /// Categorizes errors for response mapping in adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -95,6 +97,9 @@ pub enum Error {
     #[error(transparent)]
     RepositoryError(#[from] RepositoryError),
 
+    #[error(transparent)]
+    LeftoverRefusal(#[from] LeftoverRefusal),
+
     #[cfg(any(test, feature = "test-support"))]
     #[error("Mock not configured: {0}")]
     MockNotConfigured(&'static str),
@@ -118,6 +123,7 @@ impl Error {
             Self::StorageUnavailable(_) => ErrorKind::ServiceUnavailable,
             Self::BlobNotFound { .. } | Self::FolderNotFound(_) | Self::FolderRowNotFound(_) | Self::AccountRowNotFound => ErrorKind::NotFound,
             Self::RepositoryError(e) => e.kind(),
+            Self::LeftoverRefusal(_) => ErrorKind::Conflict,
             Self::FrontendError(_) => ErrorKind::Internal,
             #[cfg(any(test, feature = "test-support"))]
             Self::MockNotConfigured(_) => ErrorKind::Internal,
@@ -182,6 +188,32 @@ impl RepositoryError {
     }
 }
 
+/// Why the mail left behind by an account may not be deleted. If one of the
+/// accounts named is refused, nothing is queued for any of them.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LeftoverRefusal {
+    /// With no accounts at all, any stored mail would look like a leftover.
+    #[error("The database has no accounts, so it may be new or incomplete. Nothing was changed.")]
+    NoAccounts,
+
+    /// Nothing in the database shows that this account was ever in it.
+    #[error("{0} is unrecognized and can't be deleted here. Nothing was changed.")]
+    Unrecognized(AccountToken),
+
+    /// There is no such mail, or the account still exists.
+    #[error("{0} has no leftover mail. Nothing was changed.")]
+    NoLeftoverMail(AccountToken),
+
+    /// A cleanup of this account is waiting or running.
+    #[error("{0} already has a cleanup waiting. Nothing was changed.")]
+    CleanupWaiting(AccountToken),
+
+    /// A link or a file is where this account's folder would be. Holds its
+    /// name, such as `raw/7`.
+    #[error("{account} can't be deleted here, because {item} is not a folder. Nothing was changed.")]
+    NotAFolder { account: AccountToken, item: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +267,30 @@ mod tests {
     fn storage_unavailable_kind_is_service_unavailable() {
         let e = Error::StorageUnavailable("x".into());
         assert_eq!(e.kind(), ErrorKind::ServiceUnavailable);
+    }
+
+    #[test]
+    fn leftover_refusals_have_the_approved_wording() {
+        let account = AccountToken::new(7);
+        let refusals = [
+            LeftoverRefusal::NoAccounts,
+            LeftoverRefusal::Unrecognized(account),
+            LeftoverRefusal::NoLeftoverMail(account),
+            LeftoverRefusal::CleanupWaiting(account),
+            LeftoverRefusal::NotAFolder { account, item: "raw/7".into() },
+        ];
+
+        let shown = refusals.map(|refusal| Error::from(refusal).to_string());
+
+        assert_eq!(
+            shown,
+            [
+                "The database has no accounts, so it may be new or incomplete. Nothing was changed.",
+                "A_YYYYYYYYYYYYA is unrecognized and can't be deleted here. Nothing was changed.",
+                "A_YYYYYYYYYYYYA has no leftover mail. Nothing was changed.",
+                "A_YYYYYYYYYYYYA already has a cleanup waiting. Nothing was changed.",
+                "A_YYYYYYYYYYYYA can't be deleted here, because raw/7 is not a folder. Nothing was changed.",
+            ]
+        );
     }
 }

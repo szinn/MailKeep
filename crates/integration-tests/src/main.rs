@@ -17,6 +17,9 @@ mod account_cleanup;
 mod ingest;
 
 #[cfg(feature = "sqlite")]
+mod leftovers;
+
+#[cfg(feature = "sqlite")]
 mod search;
 
 #[cfg(feature = "sqlite")]
