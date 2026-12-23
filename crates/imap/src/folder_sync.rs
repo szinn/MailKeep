@@ -397,9 +397,14 @@ async fn handle_uidvalidity_change(
 /// Archive holds messages 1-400, fetched as 1-200 and 201-400.
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
     use super::*;
     use crate::test_server::{
-        Command, Folders, Logs, Reply, Saved, TestArchive, TestServer, TestSession, cancel_when_idle, folder, in_time, message, stall_on,
+        Command, Folders, Logs, Reply, Saved, TestArchive, TestServer, TestSession, cancel_when_idle, deaf_server, folder, in_paused_time, in_time, message,
+        stall_on,
     };
 
     pub(super) const REFUSED: &str = "NO [UNAVAILABLE] refused";
@@ -1336,6 +1341,130 @@ mod tests {
 
         assert_eq!(archive.begun(), uids(1..=5));
         assert_eq!(archive.saved(), []);
+    }
+
+    // --- Silence ---
+
+    /// A pass on a new connection from the saved position, which may take
+    /// hours. Only for tests with paused time.
+    pub(super) async fn slow_sync(server: &TestServer, archive: &TestArchive, memory: &mut SyncMemory) -> Result<ConnectionState, SyncFailure> {
+        let mut session = server.connect().await.unwrap();
+        let folder = folder(1, "Archive");
+        let synced = in_paused_time(sync_folder(&mut session, &archive.context(), &folder, memory)).await;
+        synced.map(|synced| synced.connection)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_download_arrives_complete() {
+        let large = format!("Subject: large\r\n\r\n{}", "x".repeat(100_000));
+        // The second one byte by byte.
+        for (body, size) in [(large.as_str(), 1000), ("Subject: small\r\n\r\nhi", 1)] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=1)]), TestArchive::default());
+            let answer = format!("* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{body})\r\n", body.len());
+            server.script(move |_, command| {
+                command
+                    .is_fetch()
+                    .then(|| Reply::tagged(answer.clone(), "OK").in_pieces(size, Duration::from_secs(50)))
+            });
+            let started = Instant::now();
+
+            slow_sync(&server, &archive, &mut SyncMemory::default()).await.unwrap();
+
+            assert!(started.elapsed() > Duration::from_mins(45));
+            assert_eq!(archive.last_body(), body);
+            assert_eq!((archive.position(1), archive.synced(1)), (1, true));
+        }
+    }
+
+    /// Partway through the first message, and through message 251.
+    #[tokio::test(start_paused = true)]
+    async fn a_download_that_stops_saves_only_what_came_before() {
+        for (batch, range, last) in [(1, "1:200", 0), (2, "201:400", 250)] {
+            let (server, archive) = (archive_server(), TestArchive::default());
+            server.script(on_fetch(batch, move |folders, command| {
+                let next = last + 1;
+                let part = format!("* {next} FETCH (UID {next} BODY[] {{500}}\r\nabc");
+                Reply::stall(command.messages_except(folders, next..=u32::MAX) + &part)
+            }));
+            let mut memory = SyncMemory::default();
+            let started = Instant::now();
+
+            let failure = slow_sync(&server, &archive, &mut memory).await.unwrap_err();
+
+            assert_eq!(started.elapsed().as_secs(), 60);
+            assert_eq!(failure.connection, ConnectionState::Closed);
+            assert_eq!(failure.progressed, last > 0);
+            assert_eq!(archive.stored(1), uids(1..=last));
+            assert_eq!(archive.saved().is_empty(), last == 0);
+            assert_eq!(memory.one_at_a_time.len(), 1, "as when the connection closes");
+            let error = format!("Infrastructure error: UID FETCH {range} for \"Archive\" failed: mail.example.com:993 sent nothing for 60 seconds");
+            assert_stopped_at(&server, &archive, &failure, last, &error).await;
+        }
+    }
+
+    /// The server is slow too, but never for as long as the limit.
+    #[tokio::test(start_paused = true)]
+    async fn slow_saves_do_not_time_out_the_next_command() {
+        let (server, archive) = (archive_server(), TestArchive::default());
+        archive.save_slowly(Duration::from_mins(2));
+        archive.set_needs_check(1);
+        server.script(|folders, command| {
+            command
+                .is_fetch()
+                .then(|| Reply::tagged(command.messages_except(folders, 0..=0), "OK").after(Duration::from_secs(59)))
+        });
+
+        slow_sync(&server, &archive, &mut SyncMemory::default()).await.unwrap();
+
+        assert_complete(&archive);
+        assert!(!archive.needs_check(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_without_an_answer_times_out() {
+        for command in ["SELECT", "UID SEARCH"] {
+            let (server, archive) = (archive_server(), TestArchive::default());
+            server.script(move |_, received| received.text.starts_with(command).then(|| Reply::stall("")));
+
+            let failure = slow_sync(&server, &archive, &mut SyncMemory::default()).await.unwrap_err();
+
+            assert_eq!(failure.connection, ConnectionState::Closed);
+            let error = format!("Infrastructure error: {command} for \"Archive\" failed: mail.example.com:993 sent nothing for 60 seconds");
+            assert_stopped_at(&server, &archive, &failure, 0, &error).await;
+        }
+    }
+
+    /// Without the list, nobody knows whether the folder is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_folder_is_not_gone_if_the_list_times_out() {
+        let (server, archive) = (archive_server(), TestArchive::default());
+        server.script(|_, command| match command.text.as_str() {
+            "SELECT \"Archive\"" => Some(Reply::tagged("", REFUSED)),
+            _ => Some(Reply::stall("")),
+        });
+
+        let failure = slow_sync(&server, &archive, &mut SyncMemory::default()).await.unwrap_err();
+
+        assert_eq!(failure.connection, ConnectionState::Closed);
+        assert_eq!(failure.error.to_string(), REFUSED_ERROR);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_that_the_server_does_not_take_times_out() {
+        let archive = TestArchive::default();
+        let mut session = deaf_server().await;
+        let started = Instant::now();
+
+        let folder = folder(1, "Archive");
+        let synced = in_paused_time(sync_folder(&mut session, &archive.context(), &folder, &mut SyncMemory::default())).await;
+
+        let failure = synced.unwrap_err();
+        assert_eq!(started.elapsed().as_secs(), 60);
+        assert_eq!(failure.connection, ConnectionState::Closed);
+        assert_eq!(
+            failure.error.to_string(),
+            "Infrastructure error: SELECT for \"Archive\" failed: mail.example.com:993 sent nothing for 60 seconds"
+        );
     }
 
     // --- SELECT ---

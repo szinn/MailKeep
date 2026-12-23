@@ -10,6 +10,7 @@ mod connect;
 mod folder_sync;
 mod limits;
 mod probe;
+mod silence;
 mod status;
 mod subsystem;
 mod sync;

@@ -12,6 +12,10 @@ pub(crate) struct Limits {
     /// never answers leaves time for the others. TLS and signing in aren't part
     /// of it.
     pub address: Duration,
+    /// How long a signed-in connection may be silent while waiting for the
+    /// server, except in IDLE. Longer than `connect` and `listing`, so those
+    /// end first. See [`SilenceLimit`](crate::silence::SilenceLimit).
+    pub silence: Duration,
     /// Listing the folders, once signed in.
     pub listing: Duration,
     /// Logging out, or leaving IDLE and logging out, in total.
@@ -23,6 +27,7 @@ impl Default for Limits {
         Self {
             connect: Duration::from_secs(30),
             address: Duration::from_secs(10),
+            silence: Duration::from_secs(60),
             listing: Duration::from_secs(30),
             goodbye: Duration::from_secs(3),
         }

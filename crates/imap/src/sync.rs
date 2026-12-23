@@ -16,7 +16,7 @@
 //! parked IDLE sends `DONE` and logs out. It is no failure: it ends the task
 //! without a warning, a retry or a change of status.
 
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use async_imap::Session;
 use mk_core::{
@@ -26,9 +26,10 @@ use mk_core::{
 use rustls::ClientConfig;
 
 use crate::{
-    commands::{Transport, log_out},
+    commands::{CommandError, Transport, log_out, unless_cancelled},
     connect::connect_and_login,
     folder_sync::{ConnectionState, SyncContext, SyncMemory, sync_folder},
+    silence::{Parked, SilenceLimit},
 };
 
 /// Exponential-backoff delay for the n-th consecutive failure:
@@ -86,9 +87,7 @@ impl From<Error> for PassFailure {
     }
 }
 
-/// Connects, unless or until the sync is cancelled. If connecting fails at that
-/// very moment, for example because it timed out, cancelling wins, so that it
-/// isn't counted as a failure.
+/// Connects, unless or until the sync is cancelled.
 async fn connect_unless_cancelled<T, C, F>(connect: &C, context: &SyncContext) -> Result<Session<T>, Error>
 where
     T: Transport,
@@ -96,10 +95,7 @@ where
     F: Future<Output = Result<Session<T>, Error>> + Send,
 {
     // Boxed because it is large, and only needed until the task is connected.
-    match context.cancel.run_until_cancelled(Box::pin(connect())).await {
-        Some(connected) if !context.cancel.is_cancelled() => connected,
-        _ => Err(Error::Cancelled),
-    }
+    unless_cancelled(&context.cancel, Box::pin(connect())).await.unwrap_or(Err(Error::Cancelled))
 }
 
 /// Poll-sync an account's folders on its own connection.
@@ -200,13 +196,27 @@ pub(crate) async fn idle_task(context: SyncContext, server: ImapServerConfig, cr
     }
 }
 
+/// An error about a change to or from IDLE.
+fn idle_error(step: &str, error: async_imap::error::Error) -> Error {
+    let problem = match error {
+        // This is how async-imap reports a `BAD` answer to IDLE, with the
+        // server's text, or without any that the connection closed.
+        async_imap::error::Error::Io(e) if e.kind() == io::ErrorKind::ConnectionRefused => match e.to_string() {
+            text if text.is_empty() => CommandError::Disconnected("the connection closed".into()),
+            text => CommandError::Refused(format!("the server refused: {text}")),
+        },
+        other => other.into(),
+    };
+    Error::Infrastructure(format!("IMAP IDLE {step} failed: {problem}"))
+}
+
 /// One connection of the IDLE task, with its status. Returns how long to wait
 /// before the next, or `None` if the task was cancelled.
 async fn idle_pass<T, C, F>(connect: C, context: &SyncContext, folder: &FolderConfig, memory: &mut SyncMemory, retries: &mut Retries) -> Option<Duration>
 where
     T: Transport,
     C: Fn() -> F + Send + Sync,
-    F: Future<Output = Result<Session<T>, Error>> + Send,
+    F: Future<Output = Result<Session<SilenceLimit<T>>, Error>> + Send,
 {
     context.status.connecting().await;
     let outcome = match connect_unless_cancelled(&connect, context).await {
@@ -233,7 +243,7 @@ where
 /// tried again. The folder is up to date, so this isn't a failure, but IDLE
 /// needs a new connection.
 async fn idle_on<T: Transport>(
-    mut session: Session<T>,
+    mut session: Session<SilenceLimit<T>>,
     context: &SyncContext,
     folder: &FolderConfig,
     memory: &mut SyncMemory,
@@ -268,27 +278,29 @@ async fn idle_on<T: Transport>(
         // Enter IDLE. `idle()` consumes the session; `done()` returns
         // it.
         let mut handle = session.idle();
-        let entered = context.cancel.run_until_cancelled(handle.init()).await;
-        entered
-            .ok_or(Error::Cancelled)?
-            .map_err(|e| Error::Infrastructure(format!("IMAP IDLE init failed: {e}")))?;
+        let entered = unless_cancelled(&context.cancel, handle.init()).await;
+        entered.ok_or(Error::Cancelled)?.map_err(|e| idle_error("init", e))?;
 
-        // `wait_with_timeout` borrows `handle` mutably (the future is
-        // `+ '_`), so the future and stop source must be dropped before
-        // we can call `handle.done()` (which consumes `handle`).
+        // `parked` borrows `handle` mutably, and `wait_with_timeout` borrows
+        // `parked` (the future is `+ '_`), so all of them must be dropped
+        // before we can call `handle.done()` (which consumes `handle`).
         let cancelled = {
-            let (idle_fut, stop) = handle.wait_with_timeout(IDLE_TIMEOUT);
+            let mut parked = Parked::new(&mut handle);
+            let (idle_fut, stop) = parked.idle().wait_with_timeout(IDLE_TIMEOUT);
             tokio::pin!(idle_fut);
             let cancelled = tokio::select! {
+                // Cancelling wins if the connection breaks at the same moment,
+                // so that it isn't counted as a failure.
+                biased;
+                () = context.cancel.cancelled() => true,
                 res = &mut idle_fut => {
                     // EXISTS / new data / keepalive-timeout: re-fetch.
                     if let Err(e) = res {
                         drop(stop);
-                        return Err(Error::Infrastructure(format!("IMAP IDLE wait failed: {e}")).into());
+                        return Err(idle_error("wait", e).into());
                     }
                     false
                 }
-                () = context.cancel.cancelled() => true,
             };
             drop(stop);
             cancelled
@@ -307,10 +319,8 @@ async fn idle_on<T: Transport>(
         }
 
         // Recover the session by sending DONE.
-        let left = context.cancel.run_until_cancelled(handle.done()).await;
-        session = left
-            .ok_or(Error::Cancelled)?
-            .map_err(|e| Error::Infrastructure(format!("IMAP IDLE done failed: {e}")))?;
+        let left = unless_cancelled(&context.cancel, handle.done()).await;
+        session = left.ok_or(Error::Cancelled)?.map_err(|e| idle_error("done", e))?;
 
         // Loop: re-SELECT + fetch + re-enter IDLE.
     }
@@ -396,13 +406,17 @@ mod tests {
         imap::{SyncState, TlsMode},
     };
     use secrecy::SecretString;
-    use tokio::{io::DuplexStream, net::TcpListener};
+    use tokio::{
+        net::TcpListener,
+        time::{Instant, sleep},
+    };
 
     use super::*;
     use crate::{
         status::account_status,
         test_server::{
-            Command, Folders, Logs, Reply, TestArchive, TestServer, any_server_config, cancel_when_idle, folder, hang_up_after, in_time, message, stall_on,
+            Command, Folders, Logs, Reply, TestArchive, TestServer, TestSession, any_server_config, cancel_when_idle, folder, hang_up_after, in_paused_time,
+            in_time, message, stall_on,
         },
     };
 
@@ -804,7 +818,7 @@ mod tests {
     /// Runs a pass over Archive, Drafts and Sent, or Archive alone with IDLE,
     /// that is cancelled. The task has failed 4 times before, so one more
     /// failure would show. Returns the commands the server got.
-    async fn cancelled_pass<T: Transport, F: Future<Output = Result<Session<T>, Error>> + Send>(
+    async fn cancelled_pass<F: Future<Output = Result<TestSession, Error>> + Send>(
         idle: bool,
         server: &TestServer,
         context: &SyncContext,
@@ -844,7 +858,7 @@ mod tests {
 
             let connect = || async {
                 context.cancel.cancel();
-                std::future::pending::<Result<Session<DuplexStream>, Error>>().await
+                std::future::pending::<Result<TestSession, Error>>().await
             };
             let commands = cancelled_pass(idle, &server, &context, connect).await;
 
@@ -862,7 +876,7 @@ mod tests {
             let connect = || async {
                 tokio::task::yield_now().await;
                 context.cancel.cancel();
-                Err::<Session<DuplexStream>, _>(Error::Infrastructure("timed out".into()))
+                Err::<TestSession, _>(Error::Infrastructure("timed out".into()))
             };
             cancelled_pass(idle, &server, &context, connect).await;
         }
@@ -953,6 +967,30 @@ mod tests {
         assert_eq!(commands[commands.len() - 3..], ["IDLE", "DONE", "LOGOUT"]);
     }
 
+    /// Otherwise it would count as a failure. Repeated, since without a rule
+    /// either could win.
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_wins_over_a_parked_idle_that_breaks_at_the_same_moment() {
+        for _ in 0..20 {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            let context = archive.context();
+            let cancel = context.cancel.clone();
+            server.script(move |_, command| {
+                (command.text == "IDLE").then(|| {
+                    let cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        sleep(Duration::from_secs(1)).await;
+                        cancel.cancel();
+                    });
+                    // Two pieces of 20 bytes. The second can't be read.
+                    Reply::stall("+ idling..........\r\n* 1 FETCH (x\r\n* OK\r\n").in_pieces(20, Duration::from_secs(1))
+                })
+            });
+
+            cancelled_pass(true, &server, &context, || server.connect()).await;
+        }
+    }
+
     /// Entering IDLE, and leaving it for new mail.
     #[tokio::test]
     async fn cancelling_ends_a_stalled_change_to_or_from_idle() {
@@ -984,6 +1022,146 @@ mod tests {
 
             assert_eq!(commands.last().unwrap(), command);
         }
+    }
+
+    // --- Silence ---
+
+    /// The first IDLE ends with news after 25 minutes, and the second without
+    /// any after 29.
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_idle_outlasts_the_limit() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+        let mut idles = 0;
+        server.script(move |folders, command| {
+            idles += u32::from(command.text == "IDLE");
+            match (command.text.as_str(), idles) {
+                ("IDLE", 1) => {
+                    folders.get_mut("Archive").unwrap().insert(6);
+                    // Both lines have 12 bytes.
+                    Some(Reply::stall("+ idling 1\r\n* 6 EXISTS\r\n").in_pieces(12, Duration::from_mins(25)))
+                }
+                ("IDLE", 3) => Some(Reply::close("")),
+                _ => None,
+            }
+        });
+        let mut task = Task::new(true, &server, &archive, &["Archive"]);
+        let started = Instant::now();
+
+        in_paused_time(task.pass_without_limit()).await;
+
+        assert_eq!(started.elapsed().as_secs(), (25 + 29) * 60);
+        assert_eq!(archive.stored_log(), uids(1..=6));
+        let commands = server.take_commands();
+        let commands: Vec<_> = commands.iter().map(|command| command.split(' ').next().unwrap()).collect();
+        assert_eq!(
+            commands,
+            ["SELECT", "UID", "UID", "IDLE", "DONE", "SELECT", "UID", "UID", "IDLE", "DONE", "SELECT", "IDLE"]
+        );
+    }
+
+    /// The clock is on while the server hasn't agreed yet, and again from
+    /// `DONE`. async-imap goes on waiting after a `NO`.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_change_to_or_from_idle_times_out() {
+        for (command, answer, step) in [
+            ("IDLE", (|| Reply::stall("")) as fn() -> Reply, "init"),
+            ("IDLE", || Reply::tagged("", "NO not now"), "init"),
+            ("DONE", || Reply::stall(""), "done"),
+        ] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            server.script(move |_, received| {
+                let new_mail = || (received.text == "IDLE").then(|| Reply::stall("+ idling\r\n* 6 EXISTS\r\n"));
+                (received.text == command).then(answer).or_else(new_mail)
+            });
+            let mut task = Task::new(true, &server, &archive, &["Archive"]);
+            let started = Instant::now();
+
+            let wait = in_paused_time(task.pass_without_limit()).await;
+
+            assert_eq!((wait.as_secs(), started.elapsed().as_secs()), (5, 60));
+            assert_eq!(server.take_commands().last().unwrap(), command);
+            let status = account_status(std::slice::from_ref(&task.context.status)).await;
+            let error = format!("Infrastructure error: IMAP IDLE {step} failed: mail.example.com:993 sent nothing for 60 seconds");
+            assert_eq!(status.last_error, Some(error));
+        }
+    }
+
+    /// What the server sent may be somebody's mail.
+    #[tokio::test]
+    async fn an_idle_that_fails_says_why_without_the_servers_answer() {
+        const UNREADABLE: &str = "* 1 FETCH (secret\r\n";
+        const NOT_READ: &str = "the server sent an answer that couldn't be read";
+        for (command, answer, problem) in [
+            (
+                "IDLE",
+                (|| Reply::tagged(UNREADABLE, "OK")) as fn() -> Reply,
+                format!("init failed: {NOT_READ}"),
+            ),
+            (
+                "IDLE",
+                || Reply::tagged(format!("+ idling\r\n{UNREADABLE}"), "OK"),
+                format!("wait failed: {NOT_READ}"),
+            ),
+            ("DONE", || Reply::tagged(UNREADABLE, "OK"), format!("done failed: {NOT_READ}")),
+            (
+                "IDLE",
+                || Reply::tagged("", "BAD throttled"),
+                "init failed: the server refused: throttled".into(),
+            ),
+            ("IDLE", || Reply::close(""), "init failed: the connection closed".into()),
+        ] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            server.script(move |_, received| {
+                let new_mail = || (received.text == "IDLE").then(|| Reply::stall("+ idling\r\n* 6 EXISTS\r\n"));
+                (received.text == command).then(answer).or_else(new_mail)
+            });
+            let mut task = Task::new(true, &server, &archive, &["Archive"]);
+
+            task.pass().await;
+
+            let status = account_status(std::slice::from_ref(&task.context.status)).await;
+            assert_eq!(status.last_error, Some(format!("Infrastructure error: IMAP IDLE {problem}")));
+        }
+    }
+
+    /// Signing in works each time, which must not hide the error.
+    #[tokio::test(start_paused = true)]
+    async fn an_account_whose_server_goes_silent_keeps_its_error() {
+        for idle in [false, true] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            server.script(|_, command| command.text.starts_with("UID SEARCH").then(|| Reply::stall("")));
+            let mut task = Task::new(idle, &server, &archive, &["Archive"]);
+            let status = task.context.status.clone();
+
+            for (n, delay) in (1..).zip([5, 10, 20, 40, 80, 160, 300]) {
+                let during = async {
+                    sleep(Duration::from_secs(30)).await;
+                    account_status(std::slice::from_ref(&status)).await.state
+                };
+                let (wait, during) = in_paused_time(async { tokio::join!(task.pass_without_limit(), during) }).await;
+
+                assert_eq!(wait.as_secs(), delay);
+                assert_eq!(during, if n > 5 { SyncState::Error } else { SyncState::Syncing }, "attempt {n}");
+                let after = account_status(std::slice::from_ref(&status)).await;
+                assert_eq!(after.state == SyncState::Error, n >= 5, "attempt {n}");
+                assert_eq!(
+                    after.last_error.unwrap(),
+                    "Infrastructure error: UID SEARCH for \"Archive\" failed: mail.example.com:993 sent nothing for 60 seconds"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_folder_does_not_stop_the_others() {
+        let (server, archive) = (three_folders(), TestArchive::default());
+        server.script(|_, command| (command.folder == "Archive").then(|| Reply::stall("")));
+        let mut task = Task::new(false, &server, &archive, &["Archive", "Drafts", "Sent"]);
+
+        in_paused_time(task.pass_without_limit()).await;
+
+        assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (false, true, true));
+        assert_eq!(server.connections(), 2);
     }
 
     // --- Mail that arrives during the check for skipped mail ---
@@ -1057,17 +1235,21 @@ mod tests {
 
         /// Returns how many seconds the task would wait, and its state.
         async fn pass(&mut self) -> (u64, SyncState) {
+            let wait = in_time(self.pass_without_limit()).await;
+            let status = account_status(std::slice::from_ref(&self.context.status)).await;
+            (wait.as_secs(), status.state)
+        }
+
+        /// Returns how long the task would wait. Can hang.
+        async fn pass_without_limit(&mut self) -> Duration {
             let connect = || self.server.connect();
             let (context, memory, retries) = (&self.context, &mut self.memory, &mut self.retries);
             let wait = if self.idle {
-                in_time(idle_pass(connect, context, &self.folders[0], memory, retries)).await.unwrap()
+                idle_pass(connect, context, &self.folders[0], memory, retries).await
             } else {
-                in_time(poll_pass(connect, context, &self.folders, POLL_INTERVAL, memory, retries))
-                    .await
-                    .unwrap()
+                poll_pass(connect, context, &self.folders, POLL_INTERVAL, memory, retries).await
             };
-            let status = account_status(std::slice::from_ref(&self.context.status)).await;
-            (wait.as_secs(), status.state)
+            wait.unwrap()
         }
 
         /// The task gets nowhere: it reports `Error` after 5 failures, and the

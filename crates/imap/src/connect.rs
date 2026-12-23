@@ -29,13 +29,16 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use crate::{
     commands::{CommandError, Transport, reason_given},
     limits::{Limits, in_seconds},
+    silence::SilenceLimit,
 };
 
 /// The logged-in session type this adapter operates on. Both TLS paths converge
 /// here: implicit TLS wraps the socket up front, STARTTLS upgrades the same
 /// `TcpStream` in place, so in either case the transport is a rustls client
-/// stream over a tokio `TcpStream`.
-pub(crate) type ImapSession = Session<TlsStream<TcpStream>>;
+/// stream over a tokio `TcpStream`, with a limit on its silence.
+pub(crate) type ImapSession = Session<TlsTransport>;
+
+type TlsTransport<S = TcpStream> = SilenceLimit<TlsStream<S>>;
 
 /// Production rustls config trusting the Mozilla webpki root store.
 ///
@@ -158,11 +161,14 @@ impl<'a> Attempt<'a> {
 
     /// Perform the rustls handshake over `tcp`, validating the host against the
     /// cert.
-    async fn tls_handshake(&self, tcp: TcpStream, tls_config: Arc<ClientConfig>) -> Result<TlsStream<TcpStream>, Error> {
+    async fn tls_handshake<S: Transport>(&self, tcp: S, tls_config: Arc<ClientConfig>) -> Result<TlsTransport<S>, Error> {
         let host = &self.server.host;
         let server_name = ServerName::try_from(host.clone()).map_err(|e| Error::Infrastructure(format!("invalid IMAP server name {host:?}: {e}")))?;
-        self.step("the TLS handshake with", TlsConnector::from(tls_config).connect(server_name, tcp))
-            .await
+        let tls = self
+            .step("the TLS handshake with", TlsConnector::from(tls_config).connect(server_name, tcp))
+            .await?;
+        let server = format!("{}:{}", self.server.host, self.server.port);
+        Ok(SilenceLimit::new(tls, server, self.limits.silence))
     }
 
     /// Consume the untagged server greeting (`* OK ...`) that follows
@@ -173,7 +179,7 @@ impl<'a> Attempt<'a> {
 
     /// STARTTLS: read the greeting in plaintext, issue STARTTLS, then upgrade
     /// the same TCP stream to TLS in place.
-    async fn start_tls(&self, tcp: TcpStream, tls_config: Arc<ClientConfig>) -> Result<Client<TlsStream<TcpStream>>, Error> {
+    async fn start_tls(&self, tcp: TcpStream, tls_config: Arc<ClientConfig>) -> Result<Client<TlsTransport>, Error> {
         let mut plain = Client::new(tcp);
         self.read_greeting(&mut plain).await?;
         self.ask_for_tls(&mut plain).await?;
@@ -281,15 +287,89 @@ mod tests {
     use std::{sync::Mutex, time::Duration};
 
     use secrecy::SecretString;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::test_server::{Logs, Reply, TestServer, in_time};
+    use crate::{
+        commands::select,
+        folder_sync::{SyncMemory, sync_folder},
+        test_server::{Logs, Reply, TestArchive, TestServer, any_server_config, folder, in_paused_time, in_time, message},
+    };
 
     fn mail_server() -> ImapServerConfig {
         ImapServerConfig {
             host: "mail.example.com".into(),
             port: 993,
             tls: TlsMode::Tls,
+        }
+    }
+
+    /// Over a real TLS connection, however it began.
+    #[tokio::test]
+    async fn a_signed_in_connection_has_a_limit_on_its_silence() {
+        for tls in [TlsMode::Tls, TlsMode::StartTls] {
+            in_time(async {
+                let server = TestServer::new([("INBOX", 1..=1)]);
+                server.script(|_, command| command.text.starts_with("SELECT").then(|| Reply::stall("")));
+                let config = server.listen(tls).await;
+                let creds = ImapCredentials {
+                    username: "alice".into(),
+                    password: SecretString::from("pw"),
+                };
+                let limits = Limits {
+                    silence: Duration::from_secs(2),
+                    ..Limits::default()
+                };
+                let mut session = Box::pin(connect_and_login(&config, &creds, any_server_config(), limits)).await.unwrap();
+
+                let error = select(&mut session, &CancellationToken::new(), "INBOX").await.unwrap_err();
+
+                assert_eq!(error.to_string(), format!("127.0.0.1:{} sent nothing for 2 seconds", config.port));
+            })
+            .await;
+        }
+    }
+
+    /// Over TLS as in the app, since TLS decides when the clock sees data.
+    #[tokio::test(start_paused = true)]
+    async fn slow_downloads_and_slow_saves_work_over_tls() {
+        let body = format!("Subject: large\r\n\r\n{}", "x".repeat(100_000));
+        let large = format!("* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{body})\r\n", body.len());
+        let small: String = (1..=3).map(message).collect();
+        let message_size = small.len() / 3;
+        for (count, answer, size, every, save) in [
+            (1, large, 10_000, 50, 0),
+            // One message at a time. While each is saved, the server is silent
+            // for longer than the limit, but then the client waits for only 50
+            // seconds.
+            (3, small, message_size, 170, 120),
+        ] {
+            Box::pin(in_paused_time(async {
+                let (server, archive, config) = (TestServer::new([("Archive", 1..=count)]), TestArchive::default(), mail_server());
+                archive.save_slowly(Duration::from_secs(save));
+                server.script(move |_, command| {
+                    let reply = || Reply::tagged(answer.clone(), "OK").in_pieces(size, Duration::from_secs(every));
+                    command.is_fetch().then(reply)
+                });
+                // Holds less than one piece of the large message.
+                let (client, stream) = tokio::io::duplex(4096);
+                tokio::spawn(server.clone().serve_tls(stream, TlsMode::Tls, 1));
+                let creds = ImapCredentials {
+                    username: "alice".into(),
+                    password: SecretString::from("pw"),
+                };
+                let attempt = Attempt::new(&config, Limits::default());
+                let mut client = Client::new(attempt.tls_handshake(client, any_server_config()).await.unwrap());
+                attempt.read_greeting(&mut client).await.unwrap();
+                let mut session = attempt.sign_in(client, &creds).await.unwrap();
+
+                let synced = sync_folder(&mut session, &archive.context(), &folder(1, "Archive"), &mut SyncMemory::default()).await;
+
+                synced.unwrap();
+                assert_eq!(archive.stored_log(), (1..=count).collect::<Vec<_>>());
+                assert_eq!(archive.last_body().len(), if count == 1 { body.len() } else { "Subject: 3\r\n\r\nhi".len() });
+            }))
+            .await;
         }
     }
 

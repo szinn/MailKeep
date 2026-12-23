@@ -15,6 +15,7 @@ use std::{
 
 use async_imap::{Client, Session};
 use async_trait::async_trait;
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use mk_core::{
     Error, RepositoryError,
@@ -34,7 +35,7 @@ use rustls::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -45,9 +46,12 @@ use tracing::{
     subscriber::DefaultGuard,
 };
 
-use crate::{commands::Transport, folder_sync::SyncContext, limits::Limits, status::TaskStatus};
+use crate::{commands::Transport, folder_sync::SyncContext, limits::Limits, silence::SilenceLimit, status::TaskStatus};
 
-pub(crate) type TestSession = Session<DuplexStream>;
+pub(crate) type TestSession = Session<TestTransport>;
+
+/// With the real limit on silence.
+type TestTransport = SilenceLimit<DuplexStream>;
 
 /// The UIDs in each folder.
 pub(crate) type Folders = BTreeMap<String, BTreeSet<u32>>;
@@ -93,6 +97,9 @@ pub(crate) struct Reply {
     end: End,
     /// How long the server takes before it sends any of it.
     delay: Duration,
+    /// It is sent in pieces of this many bytes, with this much time between
+    /// them.
+    pieces: Option<(usize, Duration)>,
 }
 
 enum End {
@@ -108,6 +115,7 @@ impl Reply {
             untagged: untagged.into(),
             end: End::Tagged(end.into()),
             delay: Duration::ZERO,
+            pieces: None,
         }
     }
 
@@ -117,6 +125,7 @@ impl Reply {
             untagged: untagged.into(),
             end: End::Close,
             delay: Duration::ZERO,
+            pieces: None,
         }
     }
 
@@ -127,11 +136,20 @@ impl Reply {
             untagged: untagged.into(),
             end: End::Stall,
             delay: Duration::ZERO,
+            pieces: None,
         }
     }
 
     pub(crate) fn after(self, delay: Duration) -> Self {
         Self { delay, ..self }
+    }
+
+    /// Sends the whole answer in pieces of `size` bytes, one `every` so often.
+    pub(crate) fn in_pieces(self, size: usize, every: Duration) -> Self {
+        Self {
+            pieces: Some((size, every)),
+            ..self
+        }
     }
 }
 
@@ -152,6 +170,31 @@ fn unquote(string: &str) -> String {
 /// Fails a test that hangs.
 pub(crate) async fn in_time<F: Future>(test: F) -> F::Output {
     tokio::time::timeout(Duration::from_secs(10), test).await.expect("the test hung")
+}
+
+/// Fails a test with paused time that hangs. Such a test may wait for hours.
+pub(crate) async fn in_paused_time<F: Future>(test: F) -> F::Output {
+    tokio::time::timeout(Duration::from_hours(1000), test).await.expect("the test hung")
+}
+
+fn limited(stream: DuplexStream) -> TestTransport {
+    SilenceLimit::new(stream, "mail.example.com:993".into(), Limits::default().silence)
+}
+
+/// A session with a server that accepts the sign-in, and then takes no more
+/// data.
+pub(crate) async fn deaf_server() -> TestSession {
+    let (client, server) = tokio::io::duplex(8);
+    tokio::spawn(async move {
+        let mut server = BufReader::new(server);
+        let mut login = String::new();
+        server.read_line(&mut login).await.unwrap();
+        let tag = login.split(' ').next().unwrap();
+        server.write_all(format!("{tag} OK\r\n").as_bytes()).await.unwrap();
+        // Keeps the connection open.
+        std::future::pending::<()>().await;
+    });
+    Client::new(limited(client)).login("alice", "pw").await.map_err(|(e, _)| e).unwrap()
 }
 
 /// A script for a server that never answers commands starting with `command`,
@@ -272,10 +315,10 @@ impl TestServer {
     }
 
     /// A client that hasn't signed in yet.
-    pub(crate) fn client(&self, connection: usize) -> Client<DuplexStream> {
+    pub(crate) fn client(&self, connection: usize) -> Client<TestTransport> {
         let (client, server) = tokio::io::duplex(64 * 1024);
         tokio::spawn(self.clone().serve(server, connection));
-        Client::new(client)
+        Client::new(limited(client))
     }
 
     /// Listens on a real port, with TLS from the start or after `STARTTLS`.
@@ -299,7 +342,7 @@ impl TestServer {
         }
     }
 
-    async fn serve_tls(self, mut stream: TcpStream, tls: TlsMode, connection: usize) {
+    pub(crate) async fn serve_tls(self, mut stream: impl Transport, tls: TlsMode, connection: usize) {
         const GREETING: &[u8] = b"* OK ready\r\n";
 
         if tls == TlsMode::StartTls {
@@ -340,7 +383,23 @@ impl TestServer {
             if !reply.delay.is_zero() {
                 tokio::time::sleep(reply.delay).await;
             }
-            if writer.write_all(out.as_bytes()).await.is_err() || close {
+            let (size, every) = reply.pieces.unwrap_or((out.len().max(1), Duration::ZERO));
+            let mut sent = Ok(());
+            for (n, piece) in out.as_bytes().chunks(size).enumerate() {
+                if n > 0 {
+                    tokio::time::sleep(every).await;
+                }
+                sent = async {
+                    writer.write_all(piece).await?;
+                    // TLS keeps what the connection has no room for.
+                    writer.flush().await
+                }
+                .await;
+                if sent.is_err() {
+                    break;
+                }
+            }
+            if sent.is_err() || close {
                 break;
             }
         }
@@ -494,7 +553,11 @@ struct Records {
     begun: Vec<u32>,
     /// Cancels while that message is being saved.
     cancels_during: Option<(u32, CancellationToken)>,
+    /// How long each save takes.
+    saves_for: Duration,
     stored: Vec<(FolderId, u32)>,
+    /// The last message stored.
+    last_body: Bytes,
     saved: Vec<Saved>,
     /// The UIDVALIDITY and position in each folder's row. A folder that isn't
     /// here is new: it has no UIDVALIDITY yet, and starts at 0.
@@ -544,6 +607,16 @@ impl TestArchive {
     /// a while longer.
     pub(crate) fn cancel_during(&self, uid: u32, cancel: &CancellationToken) {
         self.0.lock().unwrap().cancels_during = Some((uid, cancel.clone()));
+    }
+
+    /// Makes each save take this long.
+    pub(crate) fn save_slowly(&self, time: Duration) {
+        self.0.lock().unwrap().saves_for = time;
+    }
+
+    /// The last message stored.
+    pub(crate) fn last_body(&self) -> Bytes {
+        self.0.lock().unwrap().last_body.clone()
     }
 
     /// Every message that storage began to save, finished or not.
@@ -728,11 +801,14 @@ pub(crate) fn folder(id: FolderId, path: &str) -> FolderConfig {
 #[async_trait]
 impl IngestService for TestArchive {
     async fn ingest_raw(&self, request: IngestRequest) -> Result<IngestResult, Error> {
-        let cancel = {
+        let (cancel, saves_for) = {
             let mut records = self.0.lock().unwrap();
             records.begun.push(request.uid);
-            records.cancels_during.take_if(|(uid, _)| *uid == request.uid)
+            (records.cancels_during.take_if(|(uid, _)| *uid == request.uid), records.saves_for)
         };
+        if !saves_for.is_zero() {
+            tokio::time::sleep(saves_for).await;
+        }
         if let Some((_, cancel)) = cancel {
             cancel.cancel();
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -742,6 +818,7 @@ impl IngestService for TestArchive {
             return Err(Error::Infrastructure("disk full".into()));
         }
         records.stored.push((request.folder_id, request.uid));
+        records.last_body = request.raw_bytes.clone();
         if !records.parses_nothing {
             records.locations.insert((request.folder_id, request.uidvalidity, request.uid));
         }

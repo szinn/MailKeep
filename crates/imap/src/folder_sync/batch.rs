@@ -549,8 +549,8 @@ mod tests {
     use super::*;
     use crate::{
         folder_sync::tests::{
-            REFUSED, REFUSED_ERROR, archive_server, assert_complete, assert_only_100_is_missing, assert_stopped_at, close_at, fetched, on_fetch, sync, sync_at,
-            sync_cancelled, sync_with, uids,
+            REFUSED, REFUSED_ERROR, archive_server, assert_complete, assert_only_100_is_missing, assert_stopped_at, close_at, fetched, on_fetch, slow_sync,
+            sync, sync_at, sync_cancelled, sync_with, uids,
         },
         test_server::{Command, Folders, Reply, TestArchive, TestServer, message, stall_on},
     };
@@ -637,6 +637,103 @@ mod tests {
         assert_eq!(archive.unreadable_uids(), [101]);
         assert_eq!(archive.unreadable()[0].attempts, 1);
         assert_eq!(fetched(&server), ["100"]);
+    }
+
+    // --- Silence ---
+
+    /// A script that goes silent at `uid` whenever it is asked for.
+    fn go_silent_at(uid: u32) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send {
+        move |folders, command| (command.is_fetch() && command.uids.contains(&uid)).then(|| Reply::stall(command.messages_except(folders, uid..=u32::MAX)))
+    }
+
+    /// As when the connection closes on it.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_that_times_out_twice_is_recorded_if_others_arrive() {
+        let (server, archive) = (archive_server(), TestArchive::default());
+        let mut memory = SyncMemory::default();
+        server.script(go_silent_at(100));
+
+        // On the batch, then once on the message alone.
+        for _ in 0..2 {
+            let failure = slow_sync(&server, &archive, &mut memory).await.unwrap_err();
+            assert_eq!(failure.connection, ConnectionState::Closed);
+            assert_eq!((archive.unreadable(), archive.position(1)), (vec![], 99));
+        }
+        server.take_commands();
+
+        slow_sync(&server, &archive, &mut memory).await.unwrap_err();
+
+        assert_eq!(fetched(&server), ["99", "100"], "the check comes first");
+        assert_eq!((archive.unreadable_uids(), archive.position(1)), (vec![100], 100));
+        assert_eq!(
+            archive.unreadable()[0].last_error,
+            "Infrastructure error: UID FETCH 100:100 for \"Archive\" failed: mail.example.com:993 sent nothing for 60 seconds"
+        );
+
+        slow_sync(&server, &archive, &mut memory).await.unwrap();
+        assert_only_100_is_missing(&archive);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_is_always_silent_records_nothing() {
+        let (server, archive) = (archive_server(), TestArchive::default());
+        let mut memory = SyncMemory::default();
+        server.script(|_, command| command.is_fetch().then(|| Reply::stall("")));
+
+        for _ in 0..10 {
+            slow_sync(&server, &archive, &mut memory).await.unwrap_err();
+        }
+
+        assert_eq!((archive.unreadable(), archive.saved()), (vec![], vec![]));
+        server.script(|_, _| None);
+        slow_sync(&server, &archive, &mut memory).await.unwrap();
+        assert_complete(&archive);
+    }
+
+    /// The connection closed on message 100 before. Now the check that the
+    /// server sends mail goes silent, so nothing is known about 100.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_that_times_out_counts_against_itself() {
+        let (server, archive, mut memory) = (archive_server(), TestArchive::default(), SyncMemory::default());
+        server.script(close_at(100));
+        for _ in 0..2 {
+            slow_sync(&server, &archive, &mut memory).await.unwrap_err();
+        }
+        server.script(go_silent_at(99));
+
+        let failure = slow_sync(&server, &archive, &mut memory).await.unwrap_err();
+
+        assert_eq!(failure.connection, ConnectionState::Closed);
+        assert_eq!((archive.unreadable(), archive.position(1)), (vec![], 99));
+        assert_eq!(memory.closed_on, [((1, 1, 100), 1), ((1, 1, 99), 1)].into());
+        assert_eq!(memory.failed_checks, [((1, 1, 99), 1)].into());
+        server.script(|_, _| None);
+        slow_sync(&server, &archive, &mut memory).await.unwrap();
+        assert_complete(&archive);
+    }
+
+    /// Like a closed connection: it is tried again later, and the pass is
+    /// complete.
+    #[tokio::test(start_paused = true)]
+    async fn a_due_message_that_times_out_does_not_fail_the_pass() {
+        let (server, archive, now) = (archive_server(), TestArchive::default(), Utc::now());
+        archive.set_position(1, 1, 400);
+        archive.set_time(now);
+        for uid in [100, 101] {
+            archive.add_unreadable(1, 1, uid, now - hours(2)).await;
+        }
+        server.script(go_silent_at(100));
+
+        let connection = slow_sync(&server, &archive, &mut SyncMemory::default()).await.unwrap();
+
+        assert_eq!((archive.position(1), connection), (400, ConnectionState::Closed));
+        assert!(archive.synced(1));
+        let tries: Vec<_> = archive
+            .unreadable()
+            .iter()
+            .map(|record| (record.uid, record.attempts, record.next_try_at))
+            .collect();
+        assert_eq!(tries, [(100, 2, now + hours(2)), (101, 1, now - hours(1))]);
     }
 
     // --- Unreadable messages ---

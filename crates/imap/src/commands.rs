@@ -22,7 +22,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::limits::in_seconds;
+use crate::{limits::in_seconds, silence::Silence};
 
 /// Any stream an IMAP session can run over.
 pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Debug + Send {}
@@ -36,8 +36,8 @@ pub(crate) enum CommandError {
     Refused(String),
     /// The server gave a reason in `* BYE` and closed the connection.
     HungUp(String),
-    /// The connection closed without a reason, or sent something unreadable. It
-    /// can't be used again.
+    /// The connection closed without a reason, went silent, or sent something
+    /// unreadable. It can't be used again.
     Disconnected(String),
     /// It failed, though the server didn't refuse. The connection still works.
     Failed(String),
@@ -48,6 +48,9 @@ pub(crate) enum CommandError {
 
 impl CommandError {
     pub(crate) fn from_io(error: &io::Error) -> Self {
+        if let Some(silence) = Silence::find(error) {
+            return Self::Disconnected(silence.to_string());
+        }
         // async-imap reports an answer it can't parse as `Other`, with the
         // answer in the text. That can be somebody's mail, so leave it out.
         if error.kind() == io::ErrorKind::Other {
@@ -74,6 +77,13 @@ impl std::fmt::Display for CommandError {
             Self::Cancelled => f.write_str("cancelled"),
         }
     }
+}
+
+/// Does `work`, unless or until `cancel` is cancelled. If both happen at the
+/// same moment, cancelling wins, so that a timeout then isn't counted as a
+/// failure.
+pub(crate) async fn unless_cancelled<R>(cancel: &CancellationToken, work: impl Future<Output = R>) -> Option<R> {
+    cancel.run_until_cancelled(work).await.filter(|_| !cancel.is_cancelled())
 }
 
 /// The answers to one command, up to the final one.
@@ -118,7 +128,7 @@ pub(crate) fn reason_given<'a>(outcome: &'a Outcome<'_>) -> &'a str {
 
 impl<'a, T: Transport> Answers<'a, T> {
     async fn request(session: &'a mut Session<T>, cancel: &CancellationToken, command: &str) -> Result<Self, CommandError> {
-        let sent = cancel.run_until_cancelled(session.run_command(command)).await;
+        let sent = unless_cancelled(cancel, session.run_command(command)).await;
         let tag = sent.ok_or(CommandError::Cancelled)??;
         Ok(Self {
             session,
@@ -140,7 +150,7 @@ impl<'a, T: Transport> Answers<'a, T> {
     /// no more of them, even if they have already arrived.
     async fn next<R>(&mut self, pick: fn(&Response<'_>) -> Option<R>) -> Result<Option<R>, CommandError> {
         loop {
-            let read = self.cancel.run_until_cancelled(self.session.read_response()).await;
+            let read = unless_cancelled(&self.cancel, self.session.read_response()).await;
             let answer = match read.ok_or(CommandError::Cancelled)? {
                 Ok(Some(answer)) => answer,
                 Ok(None) => return Err(self.closed(CommandError::Disconnected("the connection closed".into()))),
@@ -476,7 +486,7 @@ mod tests {
     use std::borrow::Cow;
 
     use super::*;
-    use crate::test_server::{Reply, TestServer, in_time, message};
+    use crate::test_server::{Reply, TestServer, TestSession, deaf_server, in_paused_time, in_time, message};
 
     // The commands as these tests use them: nothing is cancelled, except where
     // a test says so.
@@ -499,7 +509,7 @@ mod tests {
 
     /// A session with a folder of 3 messages selected, on a server that gives
     /// `untagged` and `end` as its answer to everything after that.
-    async fn answering(untagged: &'static str, end: Option<&'static str>) -> Session<tokio::io::DuplexStream> {
+    async fn answering(untagged: &'static str, end: Option<&'static str>) -> TestSession {
         let server = TestServer::new([("Archive", 1..=3)]);
         let mut session = server.connect().await.unwrap();
         select(&mut session, "Archive").await.unwrap();
@@ -592,6 +602,39 @@ mod tests {
             assert_eq!(super::select(&mut session, &cancel, "Archive").await.unwrap_err(), CommandError::Cancelled);
             tokio::task::yield_now().await;
             assert_eq!(server.take_commands(), [] as [String; 0]);
+        })
+        .await;
+    }
+
+    /// Such as one during the last moment before a stop.
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_wins_over_silence_at_the_same_moment() {
+        in_paused_time(async {
+            // `None` if the server doesn't even take the command.
+            for command in [Some("SELECT"), None] {
+                let server = TestServer::new([("Archive", 1..=3)]);
+                server.script(|_, _| Some(Reply::stall("")));
+                let mut session = if command.is_some() {
+                    server.connect().await.unwrap()
+                } else {
+                    deaf_server().await
+                };
+                let cancel = CancellationToken::new();
+                let started = tokio::time::Instant::now();
+
+                let error = tokio::select! {
+                    biased;
+                    () = async {
+                        tokio::time::sleep(Duration::from_mins(1)).await;
+                        cancel.cancel();
+                        std::future::pending::<()>().await;
+                    } => unreachable!(),
+                    selected = super::select(&mut session, &cancel, "Archive") => selected.unwrap_err(),
+                };
+
+                assert_eq!(error, CommandError::Cancelled);
+                assert_eq!(started.elapsed().as_secs(), 60);
+            }
         })
         .await;
     }

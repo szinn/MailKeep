@@ -105,7 +105,7 @@ mod tests {
     use crate::{
         folder_sync::{
             ConnectionState, SyncFailure, SyncMemory, sync_folder,
-            tests::{REFUSED, REFUSED_ERROR, archive_server, close_at, fetched, sync_cancelled, uids},
+            tests::{REFUSED, REFUSED_ERROR, archive_server, close_at, fetched, slow_sync, sync_cancelled, uids},
         },
         test_server::{Command, Logs, Reply, Saved, TestArchive, TestServer, folder, hang_up_after, in_time, message, stall_on},
     };
@@ -476,6 +476,30 @@ mod tests {
 
         assert_eq!(pass(&server, &archive, &mut memory).await.unwrap(), ConnectionState::Ready);
         assert_eq!(archive.stored_log(), [5]);
+        assert_finished(&archive);
+    }
+
+    /// Silence partway through message 71 is like a closed connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_that_times_out_goes_on_in_the_next_pass() {
+        let (server, archive) = (archive_server(), archive_without(1..=400));
+        archive.parse_nothing();
+        server.script(|folders, command| {
+            command
+                .is_fetch()
+                .then(|| Reply::stall(command.messages_except(folders, 71..=u32::MAX) + "* 71 FETCH (UID 71 BODY[] {500}\r\nabc"))
+        });
+        let mut memory = SyncMemory::default();
+
+        let failure = slow_sync(&server, &archive, &mut memory).await.unwrap_err();
+
+        assert_eq!(failure.connection, ConnectionState::Closed);
+        assert!(failure.progressed && archive.needs_check(1));
+        assert_eq!(archive.row(1), Some((1, 400)));
+
+        server.script(|_, _| None);
+        slow_sync(&server, &archive, &mut memory).await.unwrap();
+        assert_eq!(archive.stored_log(), uids(1..=400), "nothing is downloaded twice");
         assert_finished(&archive);
     }
 
