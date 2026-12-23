@@ -4,7 +4,7 @@ use mk_core::{CoreServices, types::Capability, user::NewUser};
 #[cfg(feature = "server")]
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
-    crate::server::{AuthSession, clear_sso_and_end_sessions},
+    crate::server::{AuthSession, clear_sso_and_end_sessions, delete_user_and_end_sessions},
     std::{collections::HashSet, sync::Arc},
 };
 
@@ -290,9 +290,9 @@ pub(crate) async fn admin_delete_user(token: String) -> Result<(), ServerFnError
         return Err(ServerFnError::new("Cannot delete the Super Admin user"));
     }
 
-    core_services.user_service.delete_user(user.id).await.map_err(to_server_err)?;
-
-    Ok(())
+    delete_user_and_end_sessions(&core_services, auth_session.session.get_store(), &actor.username, &user)
+        .await
+        .map_err(to_server_err)
 }
 
 #[post(

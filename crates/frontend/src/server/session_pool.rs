@@ -52,18 +52,6 @@ fn session_user_id(session: &str) -> Option<UserId> {
 
 /// Clears a user's SSO link and ends all of their sessions.
 ///
-/// `axum_session` keeps live sessions in memory and writes them back to the
-/// database, so each deleted session is also evicted from `session_store`.
-/// The second pass catches a request that was loading or saving a session
-/// during the first.
-///
-/// One race remains: a login or request that reads its state before the clear
-/// and saves it after the second pass can leave a live session. The library
-/// has no hook to prevent this.
-///
-/// Evicting a session that is in use makes `axum_session` log "Session data
-/// unexpectedly missing" at WARN. That is expected.
-///
 /// `actor` is the username recorded in the audit log, which is written as soon
 /// as the link is cleared, even if ending the sessions then fails.
 pub(crate) async fn clear_sso_and_end_sessions(
@@ -74,19 +62,61 @@ pub(crate) async fn clear_sso_and_end_sessions(
 ) -> Result<(), Error> {
     let first_ids = core_services.user_service.clear_oidc_identity(user.id).await?;
     tracing::info!(actor = %actor, target = %user.username, "Cleared SSO link");
-    evict_sessions(session_store, &first_ids);
+    end_remaining_sessions(core_services, session_store, user.id, &first_ids).await
+}
 
-    let second_pass = core_services.auth_service.delete_by_user_id(user.id).await;
+/// Deletes a user and ends all of their sessions.
+///
+/// `actor` is the username recorded in the audit log. Once the user is deleted
+/// this succeeds even if ending the sessions then fails: users are looked up on
+/// every request, so a leftover session is anonymous.
+pub(crate) async fn delete_user_and_end_sessions(
+    core_services: &CoreServices,
+    session_store: &SessionStore<BackendSessionPool>,
+    actor: &str,
+    user: &User,
+) -> Result<(), Error> {
+    let first_ids = core_services.user_service.delete_user(user.id).await?;
+    tracing::info!(actor = %actor, target = %user.username, "Deleted user");
+    // A failure has already been logged.
+    let _ = end_remaining_sessions(core_services, session_store, user.id, &first_ids).await;
+    Ok(())
+}
+
+/// Finishes ending a user's sessions, after a first pass has deleted the rows
+/// of `first_ids`.
+///
+/// `axum_session` keeps live sessions in memory and writes them back to the
+/// database, so each deleted session is also evicted from `session_store`.
+/// The second pass catches a request that was loading or saving a session
+/// during the first.
+///
+/// One race remains: a login or request that reads its state before the first
+/// pass and saves it after the second can leave a live session. The library
+/// has no hook to prevent this.
+async fn end_remaining_sessions(
+    core_services: &CoreServices,
+    session_store: &SessionStore<BackendSessionPool>,
+    user_id: UserId,
+    first_ids: &[String],
+) -> Result<(), Error> {
+    evict_sessions(session_store, first_ids);
+
+    let second_pass = core_services.auth_service.delete_by_user_id(user_id).await;
     // A session loaded just before the first delete can be back in memory
     // without a row, so the first ids are evicted again whatever the result.
-    evict_sessions(session_store, &first_ids);
+    evict_sessions(session_store, first_ids);
     let second_ids = second_pass.inspect_err(|e| {
-        tracing::error!(error = %e, target = %user.username, "SSO link was cleared, but the second pass of ending sessions failed");
+        tracing::error!(error = %e, user_id, "The second pass of ending a user's sessions failed");
     })?;
     evict_sessions(session_store, &second_ids);
     Ok(())
 }
 
+/// Removes sessions from the session layer's memory.
+///
+/// Evicting a session that is in use makes `axum_session` log "Session data
+/// unexpectedly missing" at WARN. That is expected.
 fn evict_sessions(session_store: &SessionStore<BackendSessionPool>, session_ids: &[String]) {
     for id in session_ids {
         // The only error is that the session isn't in memory.
@@ -393,6 +423,11 @@ mod tests {
             fake.cleared_links.lock().unwrap().push(id);
             Box::pin(async { Ok(()) })
         });
+        let fake = db.clone();
+        repo.expect_delete_user().returning(move |_, user| {
+            fake.removed_users.lock().unwrap().insert(user.id);
+            Box::pin(async move { Ok(user) })
+        });
         repo
     }
 
@@ -429,6 +464,7 @@ mod tests {
                 .route("/login/{id}", get(login))
                 .route("/whoami", get(whoami))
                 .route("/hold", get(hold_open))
+                .route("/save", get(save))
                 .merge(Router::new().register_server_functions().with_state(FullstackState::headless()))
                 .layer(Extension(pool.core_services.clone()))
                 .layer(Extension(hold.clone()))
@@ -473,6 +509,19 @@ mod tests {
         async fn try_clear(&self, cookie: &str, user_id: UserId) -> (StatusCode, String) {
             let args = serde_json::json!({ "token": UserToken::new(user_id).to_string() });
             self.call("/api/v1/admin/users/clear-sso", cookie, args).await
+        }
+
+        /// Calls `admin_delete_user` and returns its status and body.
+        async fn try_delete(&self, cookie: &str, user_id: UserId) -> (StatusCode, String) {
+            let args = serde_json::json!({ "token": UserToken::new(user_id).to_string() });
+            self.call("/api/v1/admin/users/delete", cookie, args).await
+        }
+
+        /// Sends a request that writes its session row, from memory if the
+        /// session is still there. An evicted session comes back as a new,
+        /// anonymous one, which `FakeDb::session_ids` doesn't count.
+        async fn save(&self, cookie: &str) {
+            self.send("/save", Some(cookie)).await;
         }
 
         /// Calls `list_users_admin` and returns its status and body.
@@ -524,6 +573,10 @@ mod tests {
     async fn hold_open(Extension(hold): Extension<Arc<Hold>>) {
         hold.entered.notify_one();
         hold.release.notified().await;
+    }
+
+    async fn save(auth_session: AuthSession) {
+        auth_session.session.update();
     }
 
     /// Starts a request that reads its session row before the first delete, but
@@ -671,6 +724,77 @@ mod tests {
         assert_ne!(status, StatusCode::OK);
         assert!(body.contains("Only Super Admin can edit a Super Admin user"), "{body}");
         assert_eq!(*db.cleared_links.lock().unwrap(), Vec::<UserId>::new());
+        assert_eq!(db.session_ids(CAROL).len(), 1);
+        assert_eq!(app.whoami(&carol).await, "carol");
+    }
+
+    // ─── delete_user_and_end_sessions ────────────────────────────────────────
+    // A deleted user's cookie is anonymous even if its session survives, so
+    // these also check that the session can't be written back.
+
+    #[tokio::test]
+    async fn deleting_a_user_ends_only_their_sessions() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let bob_laptop = app.sign_in(BOB).await;
+        let bob_phone = app.sign_in(BOB).await;
+        let carol = app.sign_in(CAROL).await;
+        assert_eq!(app.whoami(&bob_laptop).await, "bob");
+        assert_eq!(app.whoami(&bob_phone).await, "bob");
+
+        let (status, body) = app.try_delete(&alice, BOB).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(*db.removed_users.lock().unwrap(), HashSet::from([BOB]));
+        assert_eq!(db.session_ids(BOB), Vec::<String>::new());
+        assert_eq!(app.whoami(&bob_laptop).await, "anonymous");
+        assert_eq!(app.whoami(&bob_phone).await, "anonymous");
+        assert_eq!(app.whoami(&alice).await, "alice");
+        assert_eq!(app.whoami(&carol).await, "carol");
+        app.save(&bob_laptop).await;
+        app.save(&bob_phone).await;
+        assert_eq!(db.session_ids(BOB), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_user_succeeds_when_second_delete_fails() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let bob = app.sign_in(BOB).await;
+        // Restart, so that Bob's next request has to load his row.
+        let app = TestApp::start(&db).await;
+        assert_eq!(app.whoami(&alice).await, "alice");
+        let load = Arc::new(Hold::default());
+        let request = request_loading_across_first_delete(&db, &app, &load, &bob).await;
+        *db.fail_second_delete.lock().unwrap() = true;
+
+        let (status, body) = app.try_delete(&alice, BOB).await;
+        // Already released, unless there was no second delete.
+        load.release.notify_one();
+        app.hold.release.notify_one();
+        request.await.unwrap();
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(*db.deletes.lock().unwrap(), 2);
+        assert_eq!(app.whoami(&bob).await, "anonymous");
+        app.save(&bob).await;
+        assert_eq!(db.session_ids(BOB), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_delete_a_super_admin() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let carol = app.sign_in(CAROL).await;
+
+        let (status, body) = app.try_delete(&alice, CAROL).await;
+
+        assert_ne!(status, StatusCode::OK);
+        assert!(body.contains("Cannot delete the Super Admin user"), "{body}");
+        assert_eq!(*db.removed_users.lock().unwrap(), HashSet::new());
         assert_eq!(db.session_ids(CAROL).len(), 1);
         assert_eq!(app.whoami(&carol).await, "carol");
     }
