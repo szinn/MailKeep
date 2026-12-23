@@ -21,6 +21,9 @@ pub trait AuthService: Send + Sync {
     async fn delete_by_expiry(&self) -> Result<Vec<String>, Error>;
     /// Deletes all sessions owned by a user and returns their ids.
     async fn delete_by_user_id(&self, user_id: UserId) -> Result<Vec<String>, Error>;
+    /// Deletes the user's sessions other than `keep_id` and returns the deleted
+    /// ids.
+    async fn delete_by_user_id_except(&self, user_id: UserId, keep_id: &str) -> Result<Vec<String>, Error>;
     async fn delete_all(&self) -> Result<(), Error>;
     async fn get_ids(&self) -> Result<Vec<String>, Error>;
     async fn is_valid_login(&self, username: &str, password: &str) -> Result<Option<User>, Error>;
@@ -72,6 +75,13 @@ impl AuthService for AuthServiceImpl {
 
     async fn delete_by_user_id(&self, user_id: UserId) -> Result<Vec<String>, Error> {
         with_transaction!(self, session_repository, |tx| session_repository.delete_by_user_id(tx, user_id).await)
+    }
+
+    async fn delete_by_user_id_except(&self, user_id: UserId, keep_id: &str) -> Result<Vec<String>, Error> {
+        let keep_id = keep_id.to_owned();
+        with_transaction!(self, session_repository, |tx| {
+            session_repository.delete_by_user_id_except(tx, user_id, &keep_id).await
+        })
     }
 
     async fn delete_all(&self) -> Result<(), Error> {
@@ -365,6 +375,23 @@ mod tests {
         let result = svc.delete_by_user_id(7).await;
 
         assert_eq!(result.unwrap(), vec!["sess-1".to_owned(), "sess-2".to_owned()]);
+    }
+
+    // ─── delete_by_user_id_except ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_delete_by_user_id_except_passes_ids_and_returns_deleted_ids() {
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id_except()
+            .withf(|_, user_id, keep_id| *user_id == 7 && keep_id == "current")
+            .times(1)
+            .returning(|_, _, _| Box::pin(async { Ok(vec!["sess-1".to_owned()]) }));
+        let svc = create_service(session_repo);
+
+        let result = svc.delete_by_user_id_except(7, "current").await;
+
+        assert_eq!(result.unwrap(), vec!["sess-1".to_owned()]);
     }
 
     // ─── delete_all ──────────────────────────────────────────────────────────

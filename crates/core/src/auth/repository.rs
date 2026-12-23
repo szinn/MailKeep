@@ -16,6 +16,9 @@ pub trait SessionRepository: Send + Sync {
     async fn delete_by_expiry(&self, transaction: &dyn Transaction) -> Result<Vec<String>, Error>;
     /// Deletes all sessions owned by a user and returns their ids.
     async fn delete_by_user_id(&self, transaction: &dyn Transaction, user_id: UserId) -> Result<Vec<String>, Error>;
+    /// Deletes the user's sessions other than `keep_id` and returns the deleted
+    /// ids.
+    async fn delete_by_user_id_except(&self, transaction: &dyn Transaction, user_id: UserId, keep_id: &str) -> Result<Vec<String>, Error>;
     async fn delete_all(&self, transaction: &dyn Transaction) -> Result<(), Error>;
     async fn get_ids(&self, transaction: &dyn Transaction) -> Result<Vec<String>, Error>;
 }

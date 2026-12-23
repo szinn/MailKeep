@@ -5,7 +5,11 @@ use mk_core::{
     repository::Transaction,
     user::UserId,
 };
-use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter, QuerySelect, sea_query::OnConflict};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, Condition, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter, QuerySelect,
+    sea_query::{IntoCondition, OnConflict},
+};
 
 use crate::{
     entities::{prelude, sessions},
@@ -30,6 +34,29 @@ impl SessionRepositoryAdapter {
     pub(crate) fn new() -> Self {
         Self
     }
+}
+
+/// Deletes the sessions matching `condition` and returns their ids.
+async fn delete_where(transaction: &dyn Transaction, condition: impl IntoCondition) -> Result<Vec<String>, Error> {
+    let transaction = TransactionImpl::get_db_transaction(transaction)?;
+    let condition = condition.into_condition();
+
+    let ids: Vec<String> = prelude::Sessions::find()
+        .select_only()
+        .column(sessions::Column::Id)
+        .filter(condition.clone())
+        .into_tuple()
+        .all(transaction)
+        .await
+        .map_err(handle_dberr)?;
+
+    prelude::Sessions::delete_many()
+        .filter(condition)
+        .exec(transaction)
+        .await
+        .map_err(handle_dberr)?;
+
+    Ok(ids)
 }
 
 #[async_trait::async_trait]
@@ -133,25 +160,15 @@ impl SessionRepository for SessionRepositoryAdapter {
     }
 
     async fn delete_by_user_id(&self, transaction: &dyn Transaction, user_id: UserId) -> Result<Vec<String>, Error> {
-        let transaction = TransactionImpl::get_db_transaction(transaction)?;
-        let condition = sessions::Column::UserId.eq(user_id as i64);
+        delete_where(transaction, sessions::Column::UserId.eq(user_id as i64)).await
+    }
 
-        let ids: Vec<String> = prelude::Sessions::find()
-            .select_only()
-            .column(sessions::Column::Id)
-            .filter(condition.clone())
-            .into_tuple()
-            .all(transaction)
-            .await
-            .map_err(handle_dberr)?;
+    async fn delete_by_user_id_except(&self, transaction: &dyn Transaction, user_id: UserId, keep_id: &str) -> Result<Vec<String>, Error> {
+        let condition = Condition::all()
+            .add(sessions::Column::UserId.eq(user_id as i64))
+            .add(sessions::Column::Id.ne(keep_id));
 
-        prelude::Sessions::delete_many()
-            .filter(condition)
-            .exec(transaction)
-            .await
-            .map_err(handle_dberr)?;
-
-        Ok(ids)
+        delete_where(transaction, condition).await
     }
 
     async fn delete_all(&self, transaction: &dyn Transaction) -> Result<(), Error> {
@@ -418,6 +435,43 @@ mod tests {
         let mut remaining = svc.session_repository().get_ids(&*tx).await.unwrap();
         remaining.sort();
         assert_eq!(remaining, vec!["anonymous", "theirs"]);
+    }
+
+    /// Stores Bob's (user 1) three sessions and Alice's (user 2) one.
+    async fn store_bob_and_alice_sessions(svc: &RepositoryService, tx: &dyn Transaction) {
+        for (id, user_id) in [("bob-1", 1), ("bob-2", 1), ("bob-3", 1), ("alice", 2)] {
+            svc.session_repository().store(tx, owned(id, Some(user_id))).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_by_user_id_except_keeps_the_given_session() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        store_bob_and_alice_sessions(&svc, &*tx).await;
+
+        let mut deleted = svc.session_repository().delete_by_user_id_except(&*tx, 1, "bob-2").await.unwrap();
+        deleted.sort();
+
+        assert_eq!(deleted, vec!["bob-1", "bob-3"]);
+        let mut remaining = svc.session_repository().get_ids(&*tx).await.unwrap();
+        remaining.sort();
+        assert_eq!(remaining, vec!["alice", "bob-2"]);
+    }
+
+    #[tokio::test]
+    async fn test_delete_by_user_id_except_keep_id_not_owned_by_the_user_deletes_all_of_theirs() {
+        for keep_id in ["alice", "nobody"] {
+            let svc = setup().await;
+            let tx = svc.repository().begin().await.unwrap();
+            store_bob_and_alice_sessions(&svc, &*tx).await;
+
+            let mut deleted = svc.session_repository().delete_by_user_id_except(&*tx, 1, keep_id).await.unwrap();
+            deleted.sort();
+
+            assert_eq!(deleted, vec!["bob-1", "bob-2", "bob-3"], "keep_id {keep_id}");
+            assert_eq!(svc.session_repository().get_ids(&*tx).await.unwrap(), vec!["alice"], "keep_id {keep_id}");
+        }
     }
 
     #[tokio::test]

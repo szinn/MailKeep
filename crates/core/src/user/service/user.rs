@@ -11,6 +11,13 @@ use crate::{
 pub trait UserService: Send + Sync {
     async fn add_user(&self, user: NewUser) -> Result<User, Error>;
     async fn update_user(&self, user: User) -> Result<User, Error>;
+    /// Updates the user and deletes their sessions, atomically: all of them,
+    /// or all but `keep_session`.
+    ///
+    /// Returns the ids of the deleted sessions. The web session layer also
+    /// holds sessions in memory, so the caller must evict these ids from it;
+    /// otherwise it can write those sessions back to the database.
+    async fn update_user_and_delete_sessions(&self, user: User, keep_session: Option<&str>) -> Result<Vec<String>, Error>;
     async fn list_users(&self, start_id: Option<UserId>, page_size: Option<u64>) -> Result<Vec<User>, Error>;
     /// Deletes the user and their sessions, atomically.
     ///
@@ -47,6 +54,17 @@ impl UserService for UserServiceImpl {
 
     async fn update_user(&self, user: User) -> Result<User, Error> {
         with_transaction!(self, user_repository, |tx| user_repository.update_user(tx, user).await)
+    }
+
+    async fn update_user_and_delete_sessions(&self, user: User, keep_session: Option<&str>) -> Result<Vec<String>, Error> {
+        let keep_session = keep_session.map(str::to_owned);
+        with_transaction!(self, user_repository, session_repository, |tx| {
+            let id = user_repository.update_user(tx, user).await?.id;
+            match keep_session {
+                Some(keep_id) => session_repository.delete_by_user_id_except(tx, id, &keep_id).await,
+                None => session_repository.delete_by_user_id(tx, id).await,
+            }
+        })
     }
 
     async fn list_users(&self, start_id: Option<UserId>, page_size: Option<u64>) -> Result<Vec<User>, Error> {
@@ -469,6 +487,97 @@ mod tests {
         let result = svc.find_by_username("alice").await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound))));
+    }
+
+    // ─── update_user_and_delete_sessions ─────────────────────────────────────
+
+    fn user_to_update() -> User {
+        User::fake(7, "alice", "newhash", "alice@example.com", HashSet::new())
+    }
+
+    fn user_repo_with_successful_update() -> MockUserRepository {
+        let mut user_repo = MockUserRepository::new();
+        user_repo
+            .expect_update_user()
+            .withf(|_, user| user.id == 7)
+            .times(1)
+            .returning(|_, user| Box::pin(async move { Ok(user) }));
+        user_repo
+    }
+
+    #[tokio::test]
+    async fn test_update_user_and_delete_sessions_without_a_kept_session_deletes_all() {
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .withf(|_, id| *id == 7)
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(vec!["sess-1".to_owned(), "sess-2".to_owned()]) }));
+        session_repo.expect_delete_by_user_id_except().times(0);
+        let log = Arc::new(TxLog::default());
+        let svc = create_recording_service(user_repo_with_successful_update(), session_repo, &log);
+
+        let result = svc.update_user_and_delete_sessions(user_to_update(), None).await;
+
+        assert_eq!(result.unwrap(), vec!["sess-1".to_owned(), "sess-2".to_owned()]);
+        assert_eq!(log.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(log.rollbacks.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_update_user_and_delete_sessions_keeps_the_given_session() {
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id_except()
+            .withf(|_, id, keep_id| *id == 7 && keep_id == "current")
+            .times(1)
+            .returning(|_, _, _| Box::pin(async { Ok(vec!["sess-1".to_owned()]) }));
+        session_repo.expect_delete_by_user_id().times(0);
+        let log = Arc::new(TxLog::default());
+        let svc = create_recording_service(user_repo_with_successful_update(), session_repo, &log);
+
+        let result = svc.update_user_and_delete_sessions(user_to_update(), Some("current")).await;
+
+        assert_eq!(result.unwrap(), vec!["sess-1".to_owned()]);
+        assert_eq!(log.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(log.rollbacks.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_update_user_and_delete_sessions_update_error_keeps_sessions() {
+        for keep_session in [None, Some("current")] {
+            let mut user_repo = MockUserRepository::new();
+            user_repo
+                .expect_update_user()
+                .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Conflict)) }));
+            let mut session_repo = MockSessionRepository::new();
+            session_repo.expect_delete_by_user_id().times(0);
+            session_repo.expect_delete_by_user_id_except().times(0);
+            let log = Arc::new(TxLog::default());
+            let svc = create_recording_service(user_repo, session_repo, &log);
+
+            let result = svc.update_user_and_delete_sessions(user_to_update(), keep_session).await;
+
+            assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Conflict))));
+            assert_eq!(log.commits.load(Ordering::SeqCst), 0);
+            assert_eq!(log.rollbacks.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_user_and_delete_sessions_session_delete_error_rolls_back() {
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id_except()
+            .returning(|_, _, _| Box::pin(async { Err(database_error()) }));
+        let log = Arc::new(TxLog::default());
+        let svc = create_recording_service(user_repo_with_successful_update(), session_repo, &log);
+
+        let result = svc.update_user_and_delete_sessions(user_to_update(), Some("current")).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+        assert_eq!(log.commits.load(Ordering::SeqCst), 0);
+        assert_eq!(log.rollbacks.load(Ordering::SeqCst), 1);
     }
 
     // ─── clear_oidc_identity ─────────────────────────────────────────────────
