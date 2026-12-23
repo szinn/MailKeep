@@ -14,7 +14,7 @@
 //!   `mk_core::search::SearchService` adapter — query compilation, per-user
 //!   account scoping, the `folder:` DB post-filter, and `delete_account`.
 //! - [`indexer`]: [`SearchSubsystem`], the background write side — startup
-//!   schema-version rebuild, an idempotent drain of `indexed = false` rows, and
+//!   schema-version rebuild, idempotent passes over `indexed = false` rows, and
 //!   decrypt-on-demand body extraction.
 //!
 //! The public wiring surface is the three factories below:

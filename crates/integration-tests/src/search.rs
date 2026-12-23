@@ -12,7 +12,11 @@
 //!
 //! sqlite + tempdirs only — no docker.
 
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use chrono::Utc;
 use mk_core::{
@@ -28,7 +32,7 @@ use mk_core::{
     user::{NewUser, User},
 };
 use mk_database::create_repository_service;
-use mk_search::{SCHEMA_VERSION, SearchSubsystem, create_search_service, create_search_subsystem, open_search_index, read_version};
+use mk_search::{SCHEMA_VERSION, SearchIndex, SearchSubsystem, create_search_service, create_search_subsystem, open_search_index, read_version};
 use mk_storage::create_filesystem_storage;
 use sea_orm::Database;
 use secrecy::SecretString;
@@ -41,6 +45,8 @@ struct SearchCtx {
     services: Arc<CoreServices>,
     repos: Arc<RepositoryService>,
     subsystem: SearchSubsystem,
+    index: Arc<SearchIndex>,
+    storage_path: PathBuf,
     index_dir: PathBuf,
     // Kept alive for the test's duration: dropping these deletes the temp dirs.
     _storage_dir: TempDir,
@@ -81,6 +87,8 @@ async fn setup() -> SearchCtx {
         services: core_services,
         repos: repository_service,
         subsystem,
+        index,
+        storage_path: storage_dir.path().to_path_buf(),
         index_dir: index_path,
         _storage_dir: storage_dir,
         _index_dir: index_dir,
@@ -163,7 +171,7 @@ async fn archive_message(ctx: &SearchCtx, account_id: AccountId, folder_id: u64,
 async fn unindexed_count(ctx: &SearchCtx) -> usize {
     transaction(&**ctx.repos.repository(), |tx| {
         let r = ctx.repos.message_repository().clone();
-        Box::pin(async move { r.list_unindexed(tx, 1000).await })
+        Box::pin(async move { r.list_unindexed(tx, 0, 1000).await })
     })
     .await
     .unwrap()
@@ -352,5 +360,73 @@ async fn stale_schema_version_triggers_full_rebuild() {
     assert_eq!(results.hits.len(), 1, "search works after a full rebuild");
     assert_eq!(results.hits[0].message_id, msg);
     assert_eq!(read_version(&ctx.index_dir), Some(SCHEMA_VERSION), "sidecar restored to current version");
+    assert_eq!(unindexed_count(&ctx).await, 0);
+}
+
+// ─── Test 7: stored mail that can't be read ───────────────────────────────
+
+/// The files below `dir`, at any depth.
+fn files_below(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_below(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn damaged_file_keeps_only_its_own_message_out_of_search() {
+    let ctx = setup().await;
+    let user = make_user(&ctx, "alice", "alice@example.com").await;
+    let account = make_account(&ctx, user.id, "Primary").await;
+    let folder = make_folder(&ctx, account, "INBOX").await;
+
+    archive_message(&ctx, account, folder.id, 1, "report damaged", "body").await;
+    let files = files_below(&ctx.storage_path.join("raw"));
+    assert_eq!(files.len(), 1);
+    std::fs::write(&files[0], b"not what was stored").unwrap();
+    let mut good = HashSet::new();
+    for uid in 2..12 {
+        good.insert(archive_message(&ctx, account, folder.id, uid, &format!("report {uid}"), "body").await);
+    }
+
+    ctx.subsystem.reindex_to_idle().await.unwrap();
+
+    let results = ctx.services.search_service.search(user.id, "report", 50, 0).await.unwrap();
+    assert_eq!(results.hits.iter().map(|h| h.message_id).collect::<HashSet<_>>(), good);
+    assert_eq!(unindexed_count(&ctx).await, 1, "the damaged message stays pending");
+}
+
+#[tokio::test]
+async fn search_is_complete_again_after_storage_returns_and_a_restart() {
+    let ctx = setup().await;
+    let user = make_user(&ctx, "alice", "alice@example.com").await;
+    let account = make_account(&ctx, user.id, "Primary").await;
+    let folder = make_folder(&ctx, account, "INBOX").await;
+    for uid in 1..=5 {
+        archive_message(&ctx, account, folder.id, uid, &format!("report {uid}"), "body").await;
+    }
+
+    // As when the server starts without the volume mounted: an empty folder
+    // takes the place of the stored mail.
+    let raw = ctx.storage_path.join("raw");
+    let away = ctx.storage_path.join("away");
+    std::fs::rename(&raw, &away).unwrap();
+    std::fs::create_dir(&raw).unwrap();
+    ctx.subsystem.reindex_to_idle().await.unwrap();
+    assert_eq!(ctx.services.search_service.search(user.id, "report", 50, 0).await.unwrap().hits.len(), 0);
+    assert_eq!(unindexed_count(&ctx).await, 5, "nothing is marked indexed without being read");
+
+    std::fs::remove_dir(&raw).unwrap();
+    std::fs::rename(&away, &raw).unwrap();
+    let restarted = create_search_subsystem(&ctx.services, ctx.index.clone());
+    restarted.reindex_to_idle().await.unwrap();
+
+    assert_eq!(ctx.services.search_service.search(user.id, "report", 50, 0).await.unwrap().hits.len(), 5);
     assert_eq!(unindexed_count(&ctx).await, 0);
 }

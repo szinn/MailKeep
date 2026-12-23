@@ -277,14 +277,15 @@ impl MessageRepository for MessageRepositoryAdapter {
         Ok((total, rows.into_iter().map(Into::into).collect()))
     }
 
-    async fn list_unindexed(&self, transaction: &dyn Transaction, limit: u32) -> Result<Vec<Message>, Error> {
+    async fn list_unindexed(&self, transaction: &dyn Transaction, after: MessageId, limit: u32) -> Result<Vec<Message>, Error> {
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
         let rows = prelude::Messages::find()
             .filter(messages::Column::Indexed.eq(false))
-            // Ascending id order — a stable, deterministic drain order that
-            // guarantees the indexer makes progress with no starvation. Message
-            // ids are random token-derived values, so this is NOT temporal /
-            // oldest-first order; do not read recency into it.
+            .filter(messages::Column::Id.gt(after as i64))
+            // Ascending id order, so that `after` can continue from the last
+            // row of the previous call. Message ids are random token-derived
+            // values, so this is NOT temporal / oldest-first order; do not read
+            // recency into it.
             .order_by_asc(messages::Column::Id)
             .limit(u64::from(limit))
             .all(transaction)
@@ -531,14 +532,39 @@ mod tests {
         b.token = MessageToken::new(200);
         let b_id = svc.message_repository().create(&*tx, b).await.unwrap().id;
 
-        let all = svc.message_repository().list_unindexed(&*tx, 10).await.unwrap();
+        let all = svc.message_repository().list_unindexed(&*tx, 0, 10).await.unwrap();
         let ids: Vec<_> = all.iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![a_id, b_id, c_id]);
 
         // limit caps the result to the oldest `limit` rows.
-        let capped = svc.message_repository().list_unindexed(&*tx, 2).await.unwrap();
+        let capped = svc.message_repository().list_unindexed(&*tx, 0, 2).await.unwrap();
         let capped_ids: Vec<_> = capped.iter().map(|m| m.id).collect();
         assert_eq!(capped_ids, vec![a_id, b_id]);
+    }
+
+    #[tokio::test]
+    async fn list_unindexed_returns_only_ids_after_the_given_one() {
+        let svc = setup().await;
+        let user_id = make_user(&svc, "alice", "alice@example.com").await;
+        let account_id = make_account(&svc, user_id, "example.com").await;
+        let tx = svc.repository().begin().await.unwrap();
+        for id in [100, 200, 300, 400] {
+            let mut row = new_row(account_id, &format!("<{id}@example.com>"));
+            row.token = MessageToken::new(id);
+            svc.message_repository().create(&*tx, row).await.unwrap();
+        }
+        svc.message_repository().mark_indexed(&*tx, &[300]).await.unwrap();
+
+        for (after, expected) in [
+            (0, vec![100, 200, 400]),
+            (99, vec![100, 200, 400]),
+            (100, vec![200, 400]),
+            (200, vec![400]),
+            (400, vec![]),
+        ] {
+            let rows = svc.message_repository().list_unindexed(&*tx, after, 10).await.unwrap();
+            assert_eq!(rows.iter().map(|m| m.id).collect::<Vec<_>>(), expected, "after {after}");
+        }
     }
 
     #[tokio::test]
@@ -556,7 +582,7 @@ mod tests {
         svc.message_repository().mark_indexed(&*tx, &[]).await.unwrap();
         let mut still: Vec<_> = svc
             .message_repository()
-            .list_unindexed(&*tx, 10)
+            .list_unindexed(&*tx, 0, 10)
             .await
             .unwrap()
             .into_iter()
@@ -571,7 +597,7 @@ mod tests {
         svc.message_repository().mark_indexed(&*tx, &[m1, m3]).await.unwrap();
         let remaining: Vec<_> = svc
             .message_repository()
-            .list_unindexed(&*tx, 10)
+            .list_unindexed(&*tx, 0, 10)
             .await
             .unwrap()
             .into_iter()
@@ -595,7 +621,7 @@ mod tests {
         svc.message_repository().mark_indexed(&*tx, &[m1, m2]).await.unwrap();
         let unindexed_before: Vec<_> = svc
             .message_repository()
-            .list_unindexed(&*tx, 10)
+            .list_unindexed(&*tx, 0, 10)
             .await
             .unwrap()
             .into_iter()
@@ -610,7 +636,7 @@ mod tests {
 
         let mut after: Vec<_> = svc
             .message_repository()
-            .list_unindexed(&*tx, 10)
+            .list_unindexed(&*tx, 0, 10)
             .await
             .unwrap()
             .into_iter()

@@ -103,11 +103,12 @@ pub trait MessageRepository: Send + Sync {
         offset: u32,
     ) -> Result<(u64, Vec<Message>), Error>;
 
-    /// Messages awaiting indexing (`indexed = false`), capped at `limit`, in
-    /// ascending id order. That order is a stable, deterministic drain order
-    /// with no starvation — NOT temporal: message ids are random token-derived
-    /// values, so ascending id does not mean oldest-first.
-    async fn list_unindexed(&self, transaction: &dyn Transaction, limit: u32) -> Result<Vec<Message>, Error>;
+    /// Messages awaiting indexing (`indexed = false`) whose id is greater than
+    /// `after`, capped at `limit`, in ascending id order. Pass 0 to start, then
+    /// the last id of each result to walk all of them once. The order is NOT
+    /// temporal: message ids are random token-derived values, so ascending id
+    /// does not mean oldest-first.
+    async fn list_unindexed(&self, transaction: &dyn Transaction, after: MessageId, limit: u32) -> Result<Vec<Message>, Error>;
 
     /// Flag the given messages as indexed. No-op for an empty slice.
     async fn mark_indexed(&self, transaction: &dyn Transaction, ids: &[MessageId]) -> Result<(), Error>;
