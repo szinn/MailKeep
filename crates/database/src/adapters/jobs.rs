@@ -1,16 +1,42 @@
 use chrono::{DateTime, Utc};
 use mk_core::{
     Error, RepositoryError,
-    jobs::{Job, JobRepository, JobStatus},
+    jobs::{Job, JobId, JobRecord, JobRepository, JobStatus},
     repository::Transaction,
 };
-use sea_orm::{ActiveModelBehavior, ActiveModelTrait, ColumnTrait, EntityTrait, ExprTrait, PaginatorTrait, QueryFilter, QueryOrder, sea_query::Expr};
+use sea_orm::{
+    ActiveModelBehavior, ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, ExprTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QueryResult,
+    QuerySelect, prelude::DateTimeWithTimeZone, sea_query::Expr,
+};
 
 use crate::{
     entities::{jobs, prelude},
     error::handle_dberr,
     transaction::TransactionImpl,
 };
+
+/// A [`JobRecord`] read without panicking on bad data, unlike a [`Job`].
+struct JobRow(JobRecord);
+
+impl FromQueryResult for JobRow {
+    fn from_query_result(res: &QueryResult, pre: &str) -> Result<Self, DbErr> {
+        let id = res.try_get(pre, "id")?;
+        let read = || {
+            let status: String = res.try_get(pre, "status")?;
+            let time = |column| Ok::<_, DbErr>(res.try_get::<Option<DateTimeWithTimeZone>>(pre, column)?.map(|t| t.with_timezone(&Utc)));
+            Ok(JobRecord {
+                id,
+                payload: res.try_get(pre, "payload")?,
+                status: jobs::str_to_job_status(&status).ok_or_else(|| DbErr::Type(format!("unknown status '{status}'")))?,
+                scheduled_at: res.try_get::<DateTimeWithTimeZone>(pre, "scheduled_at")?.with_timezone(&Utc),
+                started_at: time("started_at")?,
+                completed_at: time("completed_at")?,
+                error_message: res.try_get(pre, "error_message")?,
+            })
+        };
+        read().map(Self).map_err(|e: DbErr| DbErr::Type(format!("can't read job {id}: {e}")))
+    }
+}
 
 pub(crate) struct JobRepositoryAdapter;
 
@@ -274,6 +300,37 @@ impl JobRepository for JobRepositoryAdapter {
         Ok(count)
     }
 
+    async fn list_by_type(&self, transaction: &dyn Transaction, job_type: &str, after: JobId, limit: u32) -> Result<Vec<JobRecord>, Error> {
+        if limit == 0 {
+            return Err(Error::InvalidPageSize(0));
+        }
+        let db_tx = TransactionImpl::get_db_transaction(transaction)?;
+
+        // No index has the job type. Continuing from an ID uses the primary
+        // key, so walking all pages reads the table once, not once per page.
+        let rows = prelude::Jobs::find()
+            .select_only()
+            .columns([
+                jobs::Column::Id,
+                jobs::Column::Payload,
+                jobs::Column::Status,
+                jobs::Column::ScheduledAt,
+                jobs::Column::StartedAt,
+                jobs::Column::CompletedAt,
+                jobs::Column::ErrorMessage,
+            ])
+            .filter(jobs::Column::JobType.eq(job_type))
+            .filter(jobs::Column::Id.gt(after))
+            .order_by_asc(jobs::Column::Id)
+            .limit(u64::from(limit))
+            .into_model::<JobRow>()
+            .all(db_tx)
+            .await
+            .map_err(handle_dberr)?;
+
+        Ok(rows.into_iter().map(|row| row.0).collect())
+    }
+
     async fn delete_old_jobs(&self, transaction: &dyn Transaction, cutoff: DateTime<Utc>) -> Result<u64, Error> {
         let db_tx = TransactionImpl::get_db_transaction(transaction)?;
 
@@ -294,10 +351,10 @@ impl JobRepository for JobRepositoryAdapter {
 mod tests {
     use std::sync::Arc;
 
-    use mk_core::{jobs::JobStatus, repository::RepositoryService};
-    use sea_orm::Database;
+    use mk_core::{Error, jobs::JobStatus, repository::RepositoryService};
+    use sea_orm::{ColumnTrait, Database, EntityTrait, QueryFilter, sea_query::Expr};
 
-    use crate::create_repository_service;
+    use crate::{create_repository_service, entities::jobs, transaction::TransactionImpl};
 
     async fn setup() -> Arc<RepositoryService> {
         let db = Database::connect("sqlite::memory:").await.unwrap();
@@ -577,6 +634,100 @@ mod tests {
 
         let count = svc.job_repository().count_all_pending(&*tx).await.unwrap();
         assert_eq!(count, 2); // pending + running, not completed
+    }
+
+    // ─── list_by_type
+    // ─────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn list_by_type_walks_every_job_of_the_type_once() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.job_repository();
+        let mut expected = vec![];
+        for n in 0..5 {
+            repo.enqueue_raw(&*tx, "other", serde_json::json!({}), 0).await.unwrap();
+            expected.push(repo.enqueue_raw(&*tx, "wanted", serde_json::json!({ "n": n }), 0).await.unwrap().id);
+        }
+
+        let mut seen = vec![];
+        let mut after = 0;
+        loop {
+            let page = repo.list_by_type(&*tx, "wanted", after, 2).await.unwrap();
+            assert!(page.len() <= 2);
+            seen.extend(page.iter().map(|job| job.id));
+            let Some(last) = page.last() else { break };
+            after = last.id;
+            // A server working meanwhile: one job changes, another is added.
+            repo.claim_next(&*tx).await.unwrap();
+            if seen.len() == 2 {
+                expected.push(repo.enqueue_raw(&*tx, "wanted", serde_json::json!({ "n": 5 }), 0).await.unwrap().id);
+            }
+        }
+        assert_eq!(seen, expected);
+        assert_eq!(repo.list_by_type(&*tx, "missing", 0, 2).await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn list_by_type_returns_what_the_worker_recorded() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.job_repository();
+        for n in 0..4 {
+            repo.enqueue_raw(&*tx, "test", serde_json::json!({ "n": n }), 0).await.unwrap();
+        }
+        let job = repo.claim_next(&*tx).await.unwrap().unwrap();
+        let completed = repo.complete(&*tx, job).await.unwrap();
+        let job = repo.claim_next(&*tx).await.unwrap().unwrap();
+        let failed = repo.fail_terminal(&*tx, job, "boom".into()).await.unwrap();
+        let running = repo.claim_next(&*tx).await.unwrap().unwrap();
+
+        let jobs = repo.list_by_type(&*tx, "test", 0, 10).await.unwrap();
+
+        let statuses: Vec<_> = jobs.iter().map(|job| job.status.clone()).collect();
+        assert_eq!(statuses, [JobStatus::Completed, JobStatus::Failed, JobStatus::Running, JobStatus::Pending]);
+        assert_eq!(jobs[0].completed_at, completed.completed_at);
+        assert_eq!(jobs[1].id, failed.id);
+        assert_eq!(jobs[1].payload, serde_json::json!({ "n": 1 }));
+        assert_eq!(jobs[1].scheduled_at, failed.scheduled_at);
+        assert_eq!(jobs[1].started_at, failed.started_at);
+        assert_eq!(jobs[1].completed_at, failed.completed_at);
+        assert_eq!(jobs[1].error_message.as_deref(), Some("boom"));
+        assert_eq!(jobs[2].started_at, running.started_at);
+        assert_eq!((jobs[3].started_at, jobs[3].completed_at, &jobs[3].error_message), (None, None, &None));
+    }
+
+    #[tokio::test]
+    async fn list_by_type_fails_on_a_job_it_cannot_read() {
+        let damages = [
+            (jobs::Column::Status, Expr::value("Paused")),
+            (jobs::Column::Payload, Expr::value("{not json")),
+            (jobs::Column::CompletedAt, Expr::value("yesterday")),
+        ];
+        for (column, value) in damages {
+            let svc = setup().await;
+            let tx = svc.repository().begin().await.unwrap();
+            let repo = svc.job_repository();
+            repo.enqueue_raw(&*tx, "test", serde_json::json!({}), 0).await.unwrap();
+            let broken_id = repo.enqueue_raw(&*tx, "test", serde_json::json!({}), 0).await.unwrap().id;
+            jobs::Entity::update_many()
+                .col_expr(column, value)
+                .filter(jobs::Column::Id.eq(broken_id))
+                .exec(TransactionImpl::get_db_transaction(&*tx).unwrap())
+                .await
+                .unwrap();
+
+            let error = repo.list_by_type(&*tx, "test", 0, 10).await.unwrap_err();
+            assert!(error.to_string().contains(&format!("job {broken_id}")), "{column:?}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_by_type_rejects_a_limit_of_zero() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let result = svc.job_repository().list_by_type(&*tx, "test", 0, 0).await;
+        assert!(matches!(result, Err(Error::InvalidPageSize(0))));
     }
 
     // ─── delete_old_jobs

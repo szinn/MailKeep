@@ -8,7 +8,7 @@ use mk_core::{
     types::EmailAddress,
     user::UserId,
 };
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 
 use crate::{
     entities::{accounts, prelude},
@@ -122,6 +122,21 @@ impl AccountRepository for AccountRepositoryAdapter {
             .await
             .map_err(handle_dberr)?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn list_all_ids(&self, transaction: &dyn Transaction) -> Result<Vec<AccountId>, Error> {
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+        let ids: Vec<i64> = prelude::Accounts::find()
+            .select_only()
+            .column(accounts::Column::Id)
+            .order_by_asc(accounts::Column::Id)
+            .into_tuple()
+            .all(transaction)
+            .await
+            .map_err(handle_dberr)?;
+        ids.into_iter()
+            .map(|id| AccountId::try_from(id).map_err(|_| RepositoryError::Database(format!("account ID {id} is out of range")).into()))
+            .collect()
     }
 
     async fn update(&self, transaction: &dyn Transaction, account: Account) -> Result<Account, Error> {
@@ -269,9 +284,9 @@ mod tests {
         types::EmailAddress,
         user::NewUser,
     };
-    use sea_orm::Database;
+    use sea_orm::{ColumnTrait, Database, EntityTrait, QueryFilter, sea_query::Expr};
 
-    use crate::create_repository_service;
+    use crate::{create_repository_service, entities::accounts, transaction::TransactionImpl};
 
     async fn setup() -> Arc<RepositoryService> {
         let db = Database::connect("sqlite::memory:").await.unwrap();
@@ -396,6 +411,50 @@ mod tests {
         let enabled = svc.account_repository().list_enabled(&*tx).await.unwrap();
         assert_eq!(enabled.len(), 1);
         assert_ne!(enabled[0].id, alice_a.id);
+    }
+
+    #[tokio::test]
+    async fn list_all_ids_includes_disabled_and_damaged_accounts_of_all_users() {
+        let svc = setup().await;
+        let alice = make_user(&svc, "alice", "alice@example.com").await;
+        let bob = make_user(&svc, "bob", "bob@example.com").await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.account_repository();
+        assert_eq!(repo.list_all_ids(&*tx).await.unwrap().len(), 0);
+
+        let mut expected = vec![];
+        for (user, host) in [(alice, "a.com"), (alice, "b.com"), (bob, "c.com"), (bob, "d.com")] {
+            expected.push(repo.insert(&*tx, new_account(user, host)).await.unwrap().id);
+        }
+        repo.set_enabled(&*tx, expected[1], false).await.unwrap();
+        let deleted = repo.insert(&*tx, new_account(alice, "e.com")).await.unwrap();
+        repo.delete(&*tx, deleted).await.unwrap();
+        // Reading this account as a whole panics.
+        accounts::Entity::update_many()
+            .col_expr(accounts::Column::Status, Expr::value("damaged"))
+            .filter(accounts::Column::Id.eq(expected[2]))
+            .exec(TransactionImpl::get_db_transaction(&*tx).unwrap())
+            .await
+            .unwrap();
+
+        expected.sort_unstable();
+        assert_eq!(repo.list_all_ids(&*tx).await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn list_all_ids_fails_on_an_id_that_is_out_of_range() {
+        let svc = setup().await;
+        let user = make_user(&svc, "alice", "alice@example.com").await;
+        let tx = svc.repository().begin().await.unwrap();
+        svc.account_repository().insert(&*tx, new_account(user, "a.com")).await.unwrap();
+        accounts::Entity::update_many()
+            .col_expr(accounts::Column::Id, Expr::value(-7))
+            .exec(TransactionImpl::get_db_transaction(&*tx).unwrap())
+            .await
+            .unwrap();
+
+        let error = svc.account_repository().list_all_ids(&*tx).await.unwrap_err();
+        assert!(error.to_string().contains("-7"), "{error}");
     }
 
     #[tokio::test]

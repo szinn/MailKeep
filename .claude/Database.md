@@ -22,6 +22,10 @@ on every pool connection (see `mk_database::open_database`):
 - `synchronous=NORMAL` — durable across crashes (the standard pairing with WAL)
 - `foreign_keys=true` — enforce FK constraints (off by default in SQLite)
 
+Commands that work on a server's database use `mk_database::open_existing_database`
+instead. It never creates, migrates or changes the journal mode, and refuses a database
+from another version.
+
 **Transactions:** `Repository::begin` takes the write lock at once, waiting up to 5s for
 another program. Keep these transactions short, and never use `begin` for work that only
 reads. `begin_read_only` sees one snapshot and doesn't wait for another program that is

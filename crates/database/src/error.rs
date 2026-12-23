@@ -1,5 +1,30 @@
+use std::path::PathBuf;
+
 use mk_core::RepositoryError;
 use sea_orm::{DbErr, RuntimeErr};
+
+/// Errors from `open_existing_database`. Never crosses a core trait.
+#[derive(thiserror::Error, Debug)]
+pub enum DatabaseOpenError {
+    #[error("No database found at {path}")]
+    NotFound { path: PathBuf },
+
+    #[error("The database at {path} is empty")]
+    Empty { path: PathBuf },
+
+    #[error("{path} is not a database")]
+    NotADatabase { path: PathBuf },
+
+    /// It lacks some of this version's migrations, or all of them, or has some
+    /// that this version doesn't know.
+    #[error("The database is from a different version of MailKeep. Run the same version as the server.")]
+    DifferentVersion,
+
+    /// It is there but can't be used, for example because it is locked or this
+    /// user may not read it.
+    #[error("Couldn't open the database: {0}")]
+    Unusable(#[from] RepositoryError),
+}
 
 /// `PostgreSQL` error codes.
 /// See: <https://www.postgresql.org/docs/current/errcodes-appendix.html>
@@ -35,6 +60,20 @@ mod sqlite_busy {
     /// 517: `SQLITE_BUSY_SNAPSHOT` — a transaction can't write because another
     /// connection has written since it first read.
     pub const BUSY_SNAPSHOT: &str = "517";
+}
+
+/// 26: `SQLITE_NOTADB` — the file isn't a SQLite database.
+const SQLITE_NOTADB: &str = "26";
+
+/// Whether opening or reading failed because the file isn't a SQLite database.
+pub(crate) fn is_not_a_database(error: &DbErr) -> bool {
+    let (DbErr::Conn(RuntimeErr::SqlxError(error)) | DbErr::Query(RuntimeErr::SqlxError(error)) | DbErr::Exec(RuntimeErr::SqlxError(error))) = error else {
+        return false;
+    };
+    error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| code == SQLITE_NOTADB)
 }
 
 #[allow(clippy::needless_pass_by_value, reason = "Required for map_err")]

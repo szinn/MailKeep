@@ -28,6 +28,12 @@ pub trait AccountRepository: Send + Sync {
     /// sync targets — intentionally has no `user_id` parameter.
     async fn list_enabled(&self, transaction: &dyn Transaction) -> Result<Vec<Account>, Error>;
 
+    /// The IDs of all accounts, enabled or not, across users. Used to tell
+    /// which stored mail still has an account, so it intentionally has no
+    /// `user_id` parameter. Reads nothing but the IDs, so damage elsewhere in a
+    /// row can't hide an account. An ID that can't be read is an error.
+    async fn list_all_ids(&self, transaction: &dyn Transaction) -> Result<Vec<AccountId>, Error>;
+
     /// Optimistic-locked update. Compares `account.version` against the row's
     /// stored version; returns
     /// `Error::RepositoryError(RepositoryError::Conflict)` on mismatch.

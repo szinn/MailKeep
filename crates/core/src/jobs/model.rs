@@ -27,3 +27,18 @@ pub struct Job {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
+
+/// What a job was asked to do and how it went, without what only the worker
+/// needs. Light enough to read every job of a type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRecord {
+    pub id: JobId,
+    pub payload: serde_json::Value,
+    pub status: JobStatus,
+    pub scheduled_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    /// When the job finished, whether it completed or failed for good.
+    pub completed_at: Option<DateTime<Utc>>,
+    /// The last error. Kept when the job is retried, and if it then completes.
+    pub error_message: Option<String>,
+}

@@ -1,7 +1,11 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::{Error, jobs::model::Job, repository::Transaction};
+use crate::{
+    Error,
+    jobs::model::{Job, JobId, JobRecord},
+    repository::Transaction,
+};
 
 #[async_trait::async_trait]
 #[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
@@ -50,8 +54,26 @@ pub trait JobRepository: Send + Sync {
     /// type.
     async fn count_all_pending(&self, transaction: &dyn Transaction) -> Result<u64, Error>;
 
+    /// Jobs of the given type, whatever their status, whose ID is greater than
+    /// `after`, capped at `limit`, in ascending ID order. Pass 0 to start, then
+    /// the last ID of each result to walk all of them once. A result shorter
+    /// than `limit` is the last. A `limit` of 0 is an error.
+    ///
+    /// A job never changes its ID, so one that is updated between calls is
+    /// neither skipped nor repeated. To also see all jobs as they were at one
+    /// moment, make every call in the same transaction.
+    ///
+    /// Fails, naming the job, if one can't be read. It is never left out.
+    async fn list_by_type(&self, transaction: &dyn Transaction, job_type: &str, after: JobId, limit: u32) -> Result<Vec<JobRecord>, Error>;
+
     /// Delete completed or failed jobs older than the given cutoff.
     /// Returns the number of jobs deleted.
+    ///
+    /// Nothing calls this yet. Before using it, note that `parse_message` jobs
+    /// are the only record that a deleted account once existed. `mailkeep
+    /// leftovers` needs them to show that stored mail belonged to a deleted
+    /// account. Without them it lists that mail as unrecognized and refuses to
+    /// delete it.
     async fn delete_old_jobs(&self, transaction: &dyn Transaction, cutoff: DateTime<Utc>) -> Result<u64, Error>;
 }
 

@@ -50,13 +50,13 @@ pub(crate) fn job_status_to_str(status: &JobStatus) -> &'static str {
     }
 }
 
-pub(crate) fn str_to_job_status(s: &str) -> JobStatus {
+pub(crate) fn str_to_job_status(s: &str) -> Option<JobStatus> {
     match s {
-        "Pending" => JobStatus::Pending,
-        "Running" => JobStatus::Running,
-        "Completed" => JobStatus::Completed,
-        "Failed" => JobStatus::Failed,
-        other => panic!("unknown job status '{other}' in database — schema invariant violated"),
+        "Pending" => Some(JobStatus::Pending),
+        "Running" => Some(JobStatus::Running),
+        "Completed" => Some(JobStatus::Completed),
+        "Failed" => Some(JobStatus::Failed),
+        _ => None,
     }
 }
 
@@ -66,7 +66,7 @@ impl From<Model> for Job {
             id: m.id,
             job_type: m.job_type,
             payload: m.payload,
-            status: str_to_job_status(&m.status),
+            status: str_to_job_status(&m.status).unwrap_or_else(|| panic!("unknown job status '{}' in database — schema invariant violated", m.status)),
             priority: m.priority,
             attempt: m.attempt,
             max_attempts: m.max_attempts,
