@@ -33,6 +33,7 @@ pub trait UnreadableMessageRepository: Send + Sync {
     /// Returns the number of rows deleted.
     async fn delete_outdated(&self, transaction: &dyn Transaction, folder_id: FolderId, uidvalidity: u32) -> Result<u64, Error>;
 
-    /// Records per account. Accounts without any are absent from the map.
+    /// Records per account, in its enabled folders. Accounts without any are
+    /// absent from the map.
     async fn count_by_account(&self, transaction: &dyn Transaction, account_ids: &[AccountId]) -> Result<HashMap<AccountId, u64>, Error>;
 }

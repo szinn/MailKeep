@@ -68,7 +68,8 @@ mod tests {
     #[tokio::test]
     async fn only_folders_that_exist_already_need_checking() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
-        Migrator::up(&db, Some(13)).await.unwrap();
+        // The last migration in a released version.
+        Migrator::up(&db, Some(11)).await.unwrap();
         // The account's columns don't matter here.
         execute(&db, "PRAGMA foreign_keys = OFF").await;
         insert_folder(&db, 1).await;

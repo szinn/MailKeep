@@ -145,6 +145,7 @@ impl UnreadableMessageRepository for UnreadableMessageRepositoryAdapter {
                     .into(),
             )
             .filter(folders::Column::AccountId.is_in(ids))
+            .filter(folders::Column::Enabled.eq(true))
             .group_by(folders::Column::AccountId)
             .into_tuple()
             .all(transaction)
@@ -310,6 +311,29 @@ mod tests {
         assert_eq!(repo.count_by_account(&*tx, &[a, c]).await.unwrap(), [(a, 3)].into());
         assert_eq!(repo.count_by_account(&*tx, &[a, b]).await.unwrap(), [(a, 3), (b, 1)].into());
         assert!(repo.count_by_account(&*tx, &[]).await.unwrap().is_empty());
+    }
+
+    /// They aren't tried again, so they would be counted forever.
+    #[tokio::test]
+    async fn records_of_disabled_folders_are_not_counted() {
+        let svc = setup().await;
+        let user_id = make_user(&svc).await;
+        let (a, a_folders) = make_account(&svc, user_id, "a.com", &["INBOX", "Sent"]).await;
+        let (b, b_folders) = make_account(&svc, user_id, "b.com", &["INBOX"]).await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.unreadable_message_repository();
+        for (folder_id, uid) in [(a_folders[0], 1), (a_folders[1], 1), (a_folders[1], 2), (b_folders[0], 1)] {
+            repo.upsert(&*tx, row(folder_id, 1, uid)).await.unwrap();
+        }
+
+        for folder_id in [a_folders[1], b_folders[0]] {
+            svc.folder_repository().update_enabled(&*tx, folder_id, false).await.unwrap();
+        }
+        assert_eq!(repo.count_by_account(&*tx, &[a, b]).await.unwrap(), [(a, 1)].into());
+
+        // The records are kept for when the folder is enabled again.
+        svc.folder_repository().update_enabled(&*tx, a_folders[1], true).await.unwrap();
+        assert_eq!(repo.count_by_account(&*tx, &[a, b]).await.unwrap(), [(a, 3)].into());
     }
 
     #[tokio::test]

@@ -28,8 +28,9 @@ pub trait UnreadableMessageService: Send + Sync {
     /// since their UIDs mean nothing any more. Returns how many there were.
     async fn remove_outdated(&self, folder_id: FolderId, uidvalidity: u32) -> Result<u64, Error>;
 
-    /// How many messages of each account couldn't be downloaded. Accounts
-    /// without any are absent from the map.
+    /// How many messages of each account couldn't be downloaded. Leaves out
+    /// disabled folders, whose messages aren't tried again. Accounts without
+    /// any are absent from the map.
     async fn count_by_account(&self, account_ids: &[AccountId]) -> Result<HashMap<AccountId, u64>, Error>;
 }
 
