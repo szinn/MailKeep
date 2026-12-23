@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     Error, RepositoryError,
+    account::record_account_cleanup,
     repository::RepositoryService,
     user::{NewUser, User, UserId, UserToken},
     with_read_only_transaction, with_transaction,
@@ -19,7 +20,8 @@ pub trait UserService: Send + Sync {
     /// otherwise it can write those sessions back to the database.
     async fn update_user_and_delete_sessions(&self, user: User, keep_session: Option<&str>) -> Result<Vec<String>, Error>;
     async fn list_users(&self, start_id: Option<UserId>, page_size: Option<u64>) -> Result<Vec<User>, Error>;
-    /// Deletes the user and their sessions, atomically.
+    /// Deletes the user, their accounts and their sessions, and records the
+    /// jobs that remove the accounts' stored mail, atomically.
     ///
     /// Returns the ids of the deleted sessions. The web session layer also
     /// holds sessions in memory, so the caller must evict these ids from it;
@@ -72,11 +74,16 @@ impl UserService for UserServiceImpl {
     }
 
     async fn delete_user(&self, id: UserId) -> Result<Vec<String>, Error> {
-        with_transaction!(self, user_repository, session_repository, |tx| {
+        with_transaction!(self, user_repository, session_repository, account_repository, job_repository, |tx| {
             let user = user_repository
                 .find_by_id(tx, id)
                 .await?
                 .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
+
+            // The account rows go with the user, so list them first.
+            for account in account_repository.list_for_user(tx, id).await? {
+                record_account_cleanup(tx, &*job_repository, account.id).await?;
+            }
 
             user_repository.delete_user(tx, user).await?;
             session_repository.delete_by_user_id(tx, id).await
@@ -107,19 +114,21 @@ impl UserService for UserServiceImpl {
 #[cfg(test)]
 mod tests {
     use std::{
-        any::Any,
         collections::HashSet,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::{Arc, atomic::Ordering},
     };
 
     use super::{UserService, UserServiceImpl};
     use crate::{
         Error, RepositoryError,
+        account::{
+            Account, AccountId,
+            repository::MockAccountRepository,
+            testing::{RecordedCleanups, cleanup_job_repository, fake_existing_account},
+        },
         auth::repository::MockSessionRepository,
-        repository::{MockRepository, Transaction},
+        jobs::repository::MockJobRepository,
+        repository::testing::{TxLog, recording_repository},
         user::{NewUser, User, UserToken, repository::user::MockUserRepository},
     };
 
@@ -135,49 +144,47 @@ mod tests {
         UserServiceImpl::new(repository_service)
     }
 
-    #[derive(Default)]
-    struct TxLog {
-        commits: AtomicUsize,
-        rollbacks: AtomicUsize,
-    }
-
-    struct RecordingTransaction(Arc<TxLog>);
-
-    #[async_trait::async_trait]
-    impl Transaction for RecordingTransaction {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
-        async fn commit(self: Box<Self>) -> Result<(), Error> {
-            self.0.commits.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn rollback(self: Box<Self>) -> Result<(), Error> {
-            self.0.rollbacks.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     /// A service whose repository opens exactly one transaction, recording how
-    /// it ends in `log`.
+    /// it ends in `log`. Its users have no accounts.
     fn create_recording_service(user_repo: MockUserRepository, session_repo: MockSessionRepository, log: &Arc<TxLog>) -> UserServiceImpl {
-        let log = log.clone();
-        let mut repository = MockRepository::new();
-        repository.expect_begin().times(1).returning(move || {
-            let tx = Box::new(RecordingTransaction(log.clone())) as Box<dyn Transaction>;
-            Box::pin(async move { Ok(tx) })
-        });
+        create_deletion_service(user_repo, session_repo, accounts_of_user(&[]), MockJobRepository::new(), log)
+    }
+
+    fn create_deletion_service(
+        user_repo: MockUserRepository,
+        session_repo: MockSessionRepository,
+        account_repo: MockAccountRepository,
+        job_repo: MockJobRepository,
+        log: &Arc<TxLog>,
+    ) -> UserServiceImpl {
         let repository_service = Arc::new(
             crate::repository::testing::default_repository_service_builder()
-                .repository(Arc::new(repository))
+                .repository(Arc::new(recording_repository(log)))
                 .user_repository(Arc::new(user_repo))
                 .session_repository(Arc::new(session_repo))
+                .account_repository(Arc::new(account_repo))
+                .job_repository(Arc::new(job_repo))
                 .build()
                 .expect("all fields provided"),
         );
         UserServiceImpl::new(repository_service)
+    }
+
+    /// Lists the accounts with the given ids and enabled flags for any user.
+    fn accounts_of_user(accounts: &[(AccountId, bool)]) -> MockAccountRepository {
+        let accounts = accounts.to_vec();
+        let mut account_repo = MockAccountRepository::new();
+        account_repo.expect_list_for_user().returning(move |_, user_id| {
+            let accounts = accounts
+                .iter()
+                .map(|&(id, enabled)| Account {
+                    enabled,
+                    ..fake_existing_account(id, user_id)
+                })
+                .collect();
+            Box::pin(async move { Ok(accounts) })
+        });
+        account_repo
     }
 
     fn database_error() -> Error {
@@ -376,6 +383,71 @@ mod tests {
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound))));
         assert_eq!(log.commits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_delete_user_records_cleanup_of_every_account_first() {
+        let recorded = RecordedCleanups::default();
+        let expected = [(11, 0), (11, 10), (12, 0), (12, 10)];
+
+        let user = User::fake(7, "alice", "hash", "alice@example.com", HashSet::new());
+        let mut user_repo = MockUserRepository::new();
+        user_repo.expect_find_by_id().returning(move |_, _| {
+            let user = user.clone();
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        let seen = recorded.clone();
+        user_repo.expect_delete_user().times(1).returning(move |_, user| {
+            // The account rows go with the user, so it would be too late now.
+            assert_eq!(*seen.lock().unwrap(), expected);
+            Box::pin(async move { Ok(user) })
+        });
+        let mut session_repo = MockSessionRepository::new();
+        session_repo.expect_delete_by_user_id().returning(|_, _| Box::pin(async { Ok(vec![]) }));
+        let log = Arc::new(TxLog::default());
+        let accounts = accounts_of_user(&[(11, true), (12, false)]);
+        let svc = create_deletion_service(user_repo, session_repo, accounts, cleanup_job_repository(&recorded), &log);
+
+        svc.delete_user(7).await.unwrap();
+
+        assert_eq!(*recorded.lock().unwrap(), expected);
+        assert_eq!(log.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(log.rollbacks.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_delete_user_cleanup_error_deletes_nothing() {
+        let list_fails = || {
+            let mut account_repo = MockAccountRepository::new();
+            account_repo.expect_list_for_user().returning(|_, _| Box::pin(async { Err(database_error()) }));
+            account_repo
+        };
+        let enqueue_fails = || {
+            let mut job_repo = MockJobRepository::new();
+            job_repo.expect_enqueue_raw().returning(|_, _, _, _| Box::pin(async { Err(database_error()) }));
+            job_repo
+        };
+        let cases = [(list_fails(), MockJobRepository::new()), (accounts_of_user(&[(11, true)]), enqueue_fails())];
+
+        for (account_repo, job_repo) in cases {
+            let user = User::fake(7, "alice", "hash", "alice@example.com", HashSet::new());
+            let mut user_repo = MockUserRepository::new();
+            user_repo.expect_find_by_id().returning(move |_, _| {
+                let user = user.clone();
+                Box::pin(async move { Ok(Some(user)) })
+            });
+            user_repo.expect_delete_user().times(0);
+            let mut session_repo = MockSessionRepository::new();
+            session_repo.expect_delete_by_user_id().times(0);
+            let log = Arc::new(TxLog::default());
+            let svc = create_deletion_service(user_repo, session_repo, account_repo, job_repo, &log);
+
+            let result = svc.delete_user(7).await;
+
+            assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+            assert_eq!(log.commits.load(Ordering::SeqCst), 0);
+            assert_eq!(log.rollbacks.load(Ordering::SeqCst), 1);
+        }
     }
 
     // ─── find_by_id ──────────────────────────────────────────────────────────

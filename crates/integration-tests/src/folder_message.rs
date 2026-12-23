@@ -7,86 +7,19 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use async_trait::async_trait;
 use chrono::Utc;
 use mk_core::{
-    Error,
     account::{AccountId, CreateAccountParams},
     folder::{Folder, NewFolderRequest, SpecialUse},
     imap::{ImapServerConfig, TlsMode},
     message::{MessageFlags, ParsedAttachment, ParsedMessage},
     repository::{RepositoryService, transaction},
-    storage::{AttachmentStorageService, RawStorageService},
-    test_support::default_external_services_builder,
     types::{ContentHash, EmailAddress},
     user::{NewUser, User},
 };
-use mk_database::create_repository_service;
-use sea_orm::Database;
 use secrecy::SecretString;
 
-use crate::context::TestContext;
-
-// ─── Local test harness: storage stubs that return Ok ─────────────────────
-//
-// The default `test_support::default_external_services_builder()` wires
-// `NopRawStorage` / `NopAttachmentStorage` which `unimplemented!()` on every
-// call. `AccountService::delete_account` calls `delete_account` on both
-// storage services after the DB commit, so we need stubs that succeed.
-
-struct OkRawStorage;
-
-#[async_trait]
-impl RawStorageService for OkRawStorage {
-    async fn put_if_absent(&self, _account_id: AccountId, _plaintext: &[u8]) -> Result<ContentHash, Error> {
-        unimplemented!("OkRawStorage: only delete_account is exercised by these tests")
-    }
-    async fn get(&self, _account_id: AccountId, _key: &ContentHash) -> Result<Vec<u8>, Error> {
-        unimplemented!("OkRawStorage: only delete_account is exercised by these tests")
-    }
-    async fn exists(&self, _account_id: AccountId, _key: &ContentHash) -> Result<bool, Error> {
-        unimplemented!("OkRawStorage: only delete_account is exercised by these tests")
-    }
-    async fn delete_account(&self, _account_id: AccountId) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-struct OkAttachmentStorage;
-
-#[async_trait]
-impl AttachmentStorageService for OkAttachmentStorage {
-    async fn put_if_absent(&self, _account_id: AccountId, _plaintext: &[u8]) -> Result<ContentHash, Error> {
-        unimplemented!("OkAttachmentStorage: only delete_account is exercised by these tests")
-    }
-    async fn get(&self, _account_id: AccountId, _key: &ContentHash) -> Result<Vec<u8>, Error> {
-        unimplemented!("OkAttachmentStorage: only delete_account is exercised by these tests")
-    }
-    async fn exists(&self, _account_id: AccountId, _key: &ContentHash) -> Result<bool, Error> {
-        unimplemented!("OkAttachmentStorage: only delete_account is exercised by these tests")
-    }
-    async fn delete_account(&self, _account_id: AccountId) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-/// Same shape as `crate::sqlite::setup()` but uses the Ok storage stubs so
-/// `AccountService::delete_account` doesn't panic post-commit.
-async fn setup() -> TestContext {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
-    let repository_service = create_repository_service(db).await.unwrap();
-    let core_services = mk_core::create_services(
-        default_external_services_builder()
-            .repository_service(repository_service.clone())
-            .raw_storage_service(Arc::new(OkRawStorage) as Arc<dyn RawStorageService>)
-            .attachment_storage_service(Arc::new(OkAttachmentStorage) as Arc<dyn AttachmentStorageService>)
-            .build()
-            .unwrap(),
-    )
-    .unwrap();
-
-    TestContext::new(core_services, repository_service, ())
-}
+use crate::{context::TestContext, setup};
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────
 

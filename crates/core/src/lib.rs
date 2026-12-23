@@ -102,9 +102,6 @@ impl CoreServices {
         let account_service: Arc<dyn AccountService> = Arc::new(AccountServiceImpl::new(
             repository_service.clone(),
             cipher_service.clone(),
-            raw_storage_service.clone(),
-            attachment_storage_service.clone(),
-            search_service.clone(),
             event_service.clone(),
         ));
 

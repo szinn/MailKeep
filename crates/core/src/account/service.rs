@@ -4,13 +4,11 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::{
     Error, RepositoryError,
-    account::{Account, AccountId, AccountStatus, AccountToken, Credentials, NewAccount, PartialAccountUpdate},
+    account::{Account, AccountId, AccountStatus, AccountToken, Credentials, NewAccount, PartialAccountUpdate, record_account_cleanup},
     crypto::{CipherService, Ciphertext},
     event::EventService,
     imap::ImapServerConfig,
     repository::RepositoryService,
-    search::SearchService,
-    storage::{AttachmentStorageService, RawStorageService},
     types::EmailAddress,
     user::UserId,
     with_read_only_transaction, with_transaction,
@@ -31,6 +29,8 @@ pub trait AccountService: Send + Sync {
 
     async fn set_status(&self, account_id: AccountId, status: AccountStatus, last_error: Option<String>) -> Result<(), Error>;
 
+    /// Deletes the account and records the jobs that stop its sync and remove
+    /// its stored mail, atomically. The mail is still there when this returns.
     async fn delete_account(&self, user_id: UserId, account_id: AccountId) -> Result<(), Error>;
 
     async fn decrypt_credentials(&self, user_id: UserId, account_id: AccountId) -> Result<Credentials, Error>;
@@ -58,27 +58,14 @@ pub struct PartialAccountInput {
 pub(crate) struct AccountServiceImpl {
     repository_service: Arc<RepositoryService>,
     cipher_service: Arc<dyn CipherService>,
-    raw_storage_service: Arc<dyn RawStorageService>,
-    attachment_storage_service: Arc<dyn AttachmentStorageService>,
-    search_service: Arc<dyn SearchService>,
     event_service: Arc<dyn EventService>,
 }
 
 impl AccountServiceImpl {
-    pub(crate) fn new(
-        repository_service: Arc<RepositoryService>,
-        cipher_service: Arc<dyn CipherService>,
-        raw_storage_service: Arc<dyn RawStorageService>,
-        attachment_storage_service: Arc<dyn AttachmentStorageService>,
-        search_service: Arc<dyn SearchService>,
-        event_service: Arc<dyn EventService>,
-    ) -> Self {
+    pub(crate) fn new(repository_service: Arc<RepositoryService>, cipher_service: Arc<dyn CipherService>, event_service: Arc<dyn EventService>) -> Self {
         Self {
             repository_service,
             cipher_service,
-            raw_storage_service,
-            attachment_storage_service,
-            search_service,
             event_service,
         }
     }
@@ -242,41 +229,16 @@ impl AccountService for AccountServiceImpl {
     }
 
     async fn delete_account(&self, user_id: UserId, account_id: AccountId) -> Result<(), Error> {
-        let account_to_delete = with_transaction!(self, account_repository, |tx| {
+        let deleted = with_transaction!(self, account_repository, job_repository, |tx| {
             let existing = account_repository
                 .find_by_id_for_user(tx, user_id, account_id)
                 .await?
                 .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
+            record_account_cleanup(tx, &*job_repository, existing.id).await?;
             account_repository.delete(tx, existing).await
         })?;
-
-        // Best-effort storage cleanup post-commit. Each storage service has its
-        // own per-account directory tree. Failure is logged but does NOT fail
-        // the operation — cryptographic erasure (AAD now invalid) is the real
-        // guarantee.
-        if let Err(e) = self.raw_storage_service.delete_account(account_to_delete.id).await {
-            tracing::warn!(
-                account_id = account_to_delete.id,
-                error = %e,
-                "failed to delete raw storage for account; row is gone, ciphertext is cryptographically inaccessible",
-            );
-        }
-        if let Err(e) = self.attachment_storage_service.delete_account(account_to_delete.id).await {
-            tracing::warn!(
-                account_id = account_to_delete.id,
-                error = %e,
-                "failed to delete attachment storage for account; row is gone, ciphertext is cryptographically inaccessible",
-            );
-        }
-        if let Err(e) = self.search_service.delete_account(account_to_delete.id).await {
-            tracing::warn!(
-                account_id = account_to_delete.id,
-                error = %e,
-                "failed to delete search index docs for account",
-            );
-        }
         self.event_service.notify_accounts_changed();
-        tracing::info!(account = %account_to_delete.log_label(), "account deleted");
+        tracing::info!(account = %deleted.log_label(), "account deleted");
         Ok(())
     }
 
@@ -289,19 +251,19 @@ impl AccountService for AccountServiceImpl {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use mockall::predicate::*;
+    use std::sync::{Mutex, atomic::Ordering};
 
     use super::*;
     use crate::{
-        account::{AccountBuilder, repository::MockAccountRepository},
+        account::{
+            repository::MockAccountRepository,
+            testing::{RecordedCleanups, cleanup_job_repository, fake_existing_account},
+        },
         crypto::create_cipher_service,
         event::{MockEventService, create_event_service},
         imap::TlsMode,
-        repository::testing::default_repository_service_builder,
-        search::MockSearchService,
-        storage::{MockAttachmentStorageService, MockRawStorageService},
+        jobs::repository::MockJobRepository,
+        repository::testing::{TxLog, default_repository_service_builder, recording_repository},
     };
 
     fn cipher() -> Arc<dyn CipherService> {
@@ -323,38 +285,8 @@ mod tests {
         }
     }
 
-    /// Build a service with a configurable account repo + non-expecting storage
-    /// mocks. Tests that exercise delete_account override the storage mocks
-    /// via the alt builder below.
     fn make_service(account_repo: MockAccountRepository) -> AccountServiceImpl {
-        make_service_with_storage(
-            account_repo,
-            MockRawStorageService::new(),
-            MockAttachmentStorageService::new(),
-            MockSearchService::new(),
-        )
-    }
-
-    fn make_service_with_storage(
-        account_repo: MockAccountRepository,
-        raw: MockRawStorageService,
-        attach: MockAttachmentStorageService,
-        search: MockSearchService,
-    ) -> AccountServiceImpl {
-        let repository_service = Arc::new(
-            default_repository_service_builder()
-                .account_repository(Arc::new(account_repo))
-                .build()
-                .expect("all fields provided"),
-        );
-        AccountServiceImpl::new(
-            repository_service,
-            cipher(),
-            Arc::new(raw),
-            Arc::new(attach),
-            Arc::new(search),
-            create_event_service(),
-        )
+        make_service_with_event(account_repo, create_event_service())
     }
 
     fn make_service_with_event(account_repo: MockAccountRepository, event_service: Arc<dyn EventService>) -> AccountServiceImpl {
@@ -364,33 +296,26 @@ mod tests {
                 .build()
                 .expect("all fields provided"),
         );
-        AccountServiceImpl::new(
-            repository_service,
-            cipher(),
-            Arc::new(MockRawStorageService::new()),
-            Arc::new(MockAttachmentStorageService::new()),
-            Arc::new(MockSearchService::new()),
-            event_service,
-        )
+        AccountServiceImpl::new(repository_service, cipher(), event_service)
     }
 
-    fn fake_existing_account(id: u64, user_id: u64) -> Account {
-        AccountBuilder::default()
-            .id(id)
-            .version(0)
-            .token(AccountToken::new(id))
-            .user_id(user_id)
-            .display_name("Existing".into())
-            .email_address(EmailAddress::new("a@b.com").unwrap())
-            .server(ImapServerConfig {
-                host: "imap.example.com".into(),
-                port: 993,
-                tls: TlsMode::Tls,
-            })
-            .username("a@b.com".into())
-            .credentials(Ciphertext::from_raw(vec![0u8; 28]))
-            .build()
-            .unwrap()
+    /// A service whose repository opens exactly one transaction, recording how
+    /// it ends in `log`.
+    fn make_deletion_service(
+        account_repo: MockAccountRepository,
+        job_repo: MockJobRepository,
+        event_service: MockEventService,
+        log: &Arc<TxLog>,
+    ) -> AccountServiceImpl {
+        let repository_service = Arc::new(
+            default_repository_service_builder()
+                .repository(Arc::new(recording_repository(log)))
+                .account_repository(Arc::new(account_repo))
+                .job_repository(Arc::new(job_repo))
+                .build()
+                .expect("all fields provided"),
+        );
+        AccountServiceImpl::new(repository_service, cipher(), Arc::new(event_service))
     }
 
     #[tokio::test]
@@ -590,24 +515,82 @@ mod tests {
         svc.enable(42, 1).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn delete_account_calls_both_storage_deletes() {
+    fn repo_with_deletable_account() -> MockAccountRepository {
         let mut repo = MockAccountRepository::new();
         repo.expect_find_by_id_for_user()
             .returning(|_, user_id, account_id| Box::pin(async move { Ok(Some(fake_existing_account(account_id, user_id))) }));
         repo.expect_delete().returning(|_, acct| Box::pin(async move { Ok(acct) }));
+        repo
+    }
 
-        let mut raw = MockRawStorageService::new();
-        raw.expect_delete_account().with(eq(1u64)).times(1).returning(|_| Box::pin(async { Ok(()) }));
+    fn database_error() -> Error {
+        Error::RepositoryError(RepositoryError::Database("db error".into()))
+    }
 
-        let mut attach = MockAttachmentStorageService::new();
-        attach.expect_delete_account().with(eq(1u64)).times(1).returning(|_| Box::pin(async { Ok(()) }));
+    #[tokio::test]
+    async fn delete_account_records_its_cleanup_and_publishes() {
+        let recorded = RecordedCleanups::default();
+        let mut event_svc = MockEventService::new();
+        event_svc.expect_notify_accounts_changed().times(1).return_const(());
+        let log = Arc::new(TxLog::default());
+        let svc = make_deletion_service(repo_with_deletable_account(), cleanup_job_repository(&recorded), event_svc, &log);
 
-        let mut search = MockSearchService::new();
-        search.expect_delete_account().with(eq(1u64)).times(1).returning(|_| Ok(()));
-
-        let svc = make_service_with_storage(repo, raw, attach, search);
         svc.delete_account(42, 1).await.unwrap();
+
+        assert_eq!(*recorded.lock().unwrap(), [(1, 0), (1, 10)]);
+        assert_eq!(log.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(log.rollbacks.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn delete_account_error_rolls_back_and_does_not_publish() {
+        let delete_fails = || {
+            let mut repo = MockAccountRepository::new();
+            repo.expect_find_by_id_for_user()
+                .returning(|_, user_id, account_id| Box::pin(async move { Ok(Some(fake_existing_account(account_id, user_id))) }));
+            repo.expect_delete().returning(|_, _| Box::pin(async { Err(database_error()) }));
+            repo
+        };
+        let enqueue_fails = || {
+            let mut jobs = MockJobRepository::new();
+            jobs.expect_enqueue_raw().returning(|_, _, _, _| Box::pin(async { Err(database_error()) }));
+            jobs
+        };
+        let cases = [
+            (delete_fails(), cleanup_job_repository(&RecordedCleanups::default())),
+            (repo_with_deletable_account(), enqueue_fails()),
+        ];
+
+        for (repo, jobs) in cases {
+            let mut event_svc = MockEventService::new();
+            event_svc.expect_notify_accounts_changed().never();
+            let log = Arc::new(TxLog::default());
+            let svc = make_deletion_service(repo, jobs, event_svc, &log);
+
+            let result = svc.delete_account(42, 1).await;
+
+            assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+            assert_eq!(log.commits.load(Ordering::SeqCst), 0);
+            assert_eq!(log.rollbacks.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Nobody can have another user's mail removed.
+    #[tokio::test]
+    async fn delete_account_of_another_user_records_nothing() {
+        let mut repo = MockAccountRepository::new();
+        repo.expect_find_by_id_for_user().returning(|_, _, _| Box::pin(async { Ok(None) }));
+        repo.expect_delete().times(0);
+        let mut event_svc = MockEventService::new();
+        event_svc.expect_notify_accounts_changed().never();
+        let log = Arc::new(TxLog::default());
+        // The bare mock panics if anything is recorded.
+        let svc = make_deletion_service(repo, MockJobRepository::new(), event_svc, &log);
+
+        let result = svc.delete_account(99, 1).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound))));
+        assert_eq!(log.commits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -690,42 +673,6 @@ mod tests {
 
         let svc = make_service_with_event(repo, Arc::new(event_svc));
         svc.create_account(make_params(42, "hunter2")).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn delete_account_publishes_accounts_changed() {
-        let mut repo = MockAccountRepository::new();
-        repo.expect_find_by_id_for_user()
-            .returning(|_, user_id, account_id| Box::pin(async move { Ok(Some(fake_existing_account(account_id, user_id))) }));
-        repo.expect_delete().returning(|_, acct| Box::pin(async move { Ok(acct) }));
-
-        let mut raw = MockRawStorageService::new();
-        raw.expect_delete_account().with(eq(1u64)).times(1).returning(|_| Box::pin(async { Ok(()) }));
-
-        let mut attach = MockAttachmentStorageService::new();
-        attach.expect_delete_account().with(eq(1u64)).times(1).returning(|_| Box::pin(async { Ok(()) }));
-
-        let mut search = MockSearchService::new();
-        search.expect_delete_account().with(eq(1u64)).times(1).returning(|_| Ok(()));
-
-        let mut event_svc = MockEventService::new();
-        event_svc.expect_notify_accounts_changed().times(1).return_const(());
-
-        let repository_service = Arc::new(
-            default_repository_service_builder()
-                .account_repository(Arc::new(repo))
-                .build()
-                .expect("all fields provided"),
-        );
-        let svc = AccountServiceImpl::new(
-            repository_service,
-            cipher(),
-            Arc::new(raw),
-            Arc::new(attach),
-            Arc::new(search),
-            Arc::new(event_svc),
-        );
-        svc.delete_account(42, 1).await.unwrap();
     }
 
     #[tokio::test]

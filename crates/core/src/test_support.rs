@@ -63,8 +63,8 @@ impl AttachmentStorageService for NopAttachmentStorage {
 }
 
 /// Nop `SearchService` — `search` panics, but `delete_account` succeeds so the
-/// account-deletion cleanup path (exercised by the lifecycle integration tests)
-/// can run without a real index. Tests that assert search behavior wire a real
+/// account cleanup job (exercised by the lifecycle integration tests) can run
+/// without a real index. Tests that assert search behavior wire a real
 /// adapter instead.
 struct NopSearchService;
 

@@ -269,6 +269,7 @@ mod tests {
     use futures::future::BoxFuture;
     use mk_core::{
         RepositoryError,
+        account::repository::MockAccountRepository,
         auth::{Session, repository::MockSessionRepository},
         create_services,
         repository::testing::default_repository_service_builder,
@@ -518,6 +519,13 @@ mod tests {
         repo
     }
 
+    /// No user has any accounts.
+    fn account_repository() -> MockAccountRepository {
+        let mut repo = MockAccountRepository::new();
+        repo.expect_list_for_user().returning(|_, _| Box::pin(async { Ok(vec![]) }));
+        repo
+    }
+
     /// Lets a test hold a request open at a chosen point.
     #[derive(Default)]
     struct Hold {
@@ -537,6 +545,7 @@ mod tests {
             let repository_service = default_repository_service_builder()
                 .session_repository(Arc::new(session_repository(db)))
                 .user_repository(Arc::new(user_repository(db)))
+                .account_repository(Arc::new(account_repository()))
                 .build()
                 .unwrap();
             let external = default_external_services_builder()

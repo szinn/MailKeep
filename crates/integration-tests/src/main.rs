@@ -11,6 +11,9 @@ mod jobs;
 mod folder_message;
 
 #[cfg(feature = "sqlite")]
+mod account_cleanup;
+
+#[cfg(feature = "sqlite")]
 mod ingest;
 
 #[cfg(feature = "sqlite")]

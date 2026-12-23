@@ -26,8 +26,9 @@ pub trait RawStorageService: Send + Sync {
     /// Reports whether a blob is stored. Does not read or decrypt.
     async fn exists(&self, account_id: AccountId, key: &ContentHash) -> Result<bool, Error>;
 
-    /// Remove all blobs for the given account. Best-effort; partial deletes
-    /// are cryptographically harmless without the master secret.
+    /// Remove all blobs for the given account; having none is not an error. A
+    /// failure can leave some behind, which the server's master secret can
+    /// still decrypt, so the caller must retry.
     async fn delete_account(&self, account_id: AccountId) -> Result<(), Error>;
 }
 

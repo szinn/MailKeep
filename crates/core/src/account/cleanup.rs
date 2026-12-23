@@ -141,9 +141,9 @@ mod tests {
     use super::*;
     use crate::{
         CoreServices, ExternalServicesBuilder, RepositoryError,
-        account::repository::MockAccountRepository,
+        account::{repository::MockAccountRepository, testing::recorded_job},
         imap::{ImapCredentials, ImapPort, ImapServerConfig, MockImapPort, RemoteFolder, SyncStatus},
-        jobs::{Job, JobStatus, repository::MockJobRepository},
+        jobs::repository::MockJobRepository,
         repository::testing::{MockTransaction, default_repository_service_builder},
         search::MockSearchService,
         storage::{MockAttachmentStorageService, MockRawStorageService},
@@ -433,26 +433,6 @@ mod tests {
             taken(&steps),
             ["check", "stop", "raw", "attachments", "search", "check", "stop", "raw", "attachments", "search"]
         );
-    }
-
-    fn recorded_job(job_type: &str, payload: serde_json::Value, priority: i16) -> Job {
-        let now = chrono::Utc::now();
-        Job {
-            id: 1,
-            job_type: job_type.to_owned(),
-            payload,
-            status: JobStatus::Pending,
-            priority,
-            attempt: 0,
-            max_attempts: 3,
-            version: 1,
-            scheduled_at: now,
-            started_at: None,
-            completed_at: None,
-            error_message: None,
-            created_at: now,
-            updated_at: now,
-        }
     }
 
     #[tokio::test]

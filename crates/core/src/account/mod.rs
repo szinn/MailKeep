@@ -2,6 +2,8 @@ pub mod cleanup;
 pub mod model;
 pub mod repository;
 pub mod service;
+#[cfg(test)]
+pub(crate) mod testing;
 
 pub(crate) use cleanup::CleanupAccountHandler;
 pub use cleanup::{CleanupAccountJob, record_account_cleanup};

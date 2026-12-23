@@ -219,6 +219,8 @@ where
 /// Shared test helpers for building a fully-mocked `RepositoryService`.
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
+    #[cfg(test)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{any::Any, sync::Arc};
 
     use super::{MockRepository, RepositoryServiceBuilder, Transaction};
@@ -249,6 +251,48 @@ pub mod testing {
         async fn rollback(self: Box<Self>) -> Result<(), Error> {
             Ok(())
         }
+    }
+
+    /// How a recorded transaction ended.
+    #[cfg(test)]
+    #[derive(Default)]
+    pub(crate) struct TxLog {
+        pub(crate) commits: AtomicUsize,
+        pub(crate) rollbacks: AtomicUsize,
+    }
+
+    #[cfg(test)]
+    struct RecordingTransaction(Arc<TxLog>);
+
+    #[cfg(test)]
+    #[async_trait::async_trait]
+    impl Transaction for RecordingTransaction {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        async fn commit(self: Box<Self>) -> Result<(), Error> {
+            self.0.commits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn rollback(self: Box<Self>) -> Result<(), Error> {
+            self.0.rollbacks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Returns a `MockRepository` that opens exactly one transaction, recording
+    /// how it ends in `log`.
+    #[cfg(test)]
+    pub(crate) fn recording_repository(log: &Arc<TxLog>) -> MockRepository {
+        let log = log.clone();
+        let mut repository = MockRepository::new();
+        repository.expect_begin().times(1).returning(move || {
+            let tx = Box::new(RecordingTransaction(log.clone())) as Box<dyn Transaction>;
+            Box::pin(async move { Ok(tx) })
+        });
+        repository
     }
 
     /// Returns a `MockRepository` pre-configured to open transactions.

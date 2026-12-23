@@ -6,9 +6,9 @@
 //!    ingested message must still decrypt after `disable` + `stop_account`.
 //!
 //! 2. `delete_cascades_and_allows_recreate` — `delete_account` must remove all
-//!    DB child rows (folders, messages, locations) **and** the on-disk
-//!    ciphertext directory, and a fresh `create_account` with the same
-//!    email/server must succeed immediately afterwards.
+//!    DB child rows (folders, messages, locations), its cleanup job must remove
+//!    the on-disk ciphertext, and a fresh `create_account` with the same
+//!    email/server must succeed immediately after the deletion.
 //!
 //! Both tests exercise the **same core-service calls** that the MK-9 server
 //! fns (`set_account_enabled`, `delete_account`) make, against a real
@@ -83,6 +83,7 @@ async fn setup_pipeline() -> TestContext {
     )
     .unwrap();
 
+    mk_core::register_handlers(&core);
     mk_parser::register_handlers(&core);
 
     TestContext::new(core, repository_service, dir)
@@ -237,11 +238,9 @@ fn sample_parsed_message() -> ParsedMessage {
 ///
 /// Asserts:
 /// - All DB child rows (folders, messages) are gone.
-/// - The raw storage directory for the account no longer exists on disk.
 /// - Calling `create_account` with the same email/server succeeds immediately.
-///
-/// This mirrors the MK-9 `delete_account` server fn sequence:
-/// `stop_account` (best-effort) → `account_service.delete_account`.
+/// - The cleanup job then removes the raw blob, and leaves the recreated
+///   account's alone.
 #[tokio::test]
 #[ignore = "needs a docker/colima daemon — run via `just integration-tests`"]
 async fn delete_cascades_and_allows_recreate() {
@@ -315,9 +314,7 @@ async fn delete_cascades_and_allows_recreate() {
     assert_eq!(count_messages_for_account(&ctx.repos, account_id).await, 1);
     let _ = message_id; // used in cascade assertion below
 
-    // ── Delete (mirrors the MK-9 delete server fn: stop_account is
-    //    best-effort before delete_account) ───────────────────────────────
-    let _ = ctx.services.imap_account_service.stop_account(account_id).await; // best-effort
+    // ── Delete (as the delete server fn does) ───────────────────────────────
     ctx.services.account_service.delete_account(user.id, account_id).await.unwrap();
 
     // ── Assert: DB rows are gone ─────────────────────────────────────────────
@@ -331,13 +328,6 @@ async fn delete_cascades_and_allows_recreate() {
         0,
         "messages must be removed by delete_account"
     );
-
-    // ── Assert: on-disk storage dir is gone ──────────────────────────────────
-    // delete_account calls raw_storage_service.delete_account, which removes
-    // <storage_root>/raw/<account_id>.  We verify via the service (which
-    // returns Ok(false) for a missing key without panicking).
-    let exists_after = ctx.services.raw_storage_service.exists(account_id, &content_hash).await.unwrap();
-    assert!(!exists_after, "raw blob must be removed from disk after delete_account");
 
     // ── Assert: re-creating with the same email/server succeeds ──────────────
     let recreated = ctx
@@ -359,4 +349,25 @@ async fn delete_cascades_and_allows_recreate() {
     assert!(recreated.is_ok(), "create_account must succeed after delete: {:?}", recreated.err());
     let new_account_id = recreated.unwrap().id;
     assert_ne!(new_account_id, account_id, "recreated account gets a new ID");
+    let new_hash = ctx
+        .services
+        .raw_storage_service
+        .put_if_absent(new_account_id, b"mail of the recreated account")
+        .await
+        .unwrap();
+
+    // ── Assert: the cleanup job removes the old account's blob only ──────────
+    let core = run_core(&ctx);
+    let removed = async {
+        while ctx.services.raw_storage_service.exists(account_id, &content_hash).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(ACCOUNT_TIMEOUT, removed)
+        .await
+        .expect("the cleanup job must remove the raw blob from disk");
+    assert!(ctx.services.raw_storage_service.exists(new_account_id, &new_hash).await.unwrap());
+
+    core.abort();
+    let _ = core.await;
 }
