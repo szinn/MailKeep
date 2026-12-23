@@ -23,7 +23,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     commands::{self, Transport},
     connect::{connect_and_login, production_client_config},
-    sync::{AccountHandle, idle_task, initial_status, not_running_status, poll_task},
+    status::{TaskStatus, account_status, not_running_status},
+    sync::{AccountHandle, idle_task, poll_task},
 };
 
 /// Production IMAP adapter over async-imap + tokio-rustls.
@@ -207,7 +208,8 @@ impl ImapPort for ImapAdapter {
         let _ = self.stop_account(account_id).await;
 
         let cancel = CancellationToken::new();
-        let status = Arc::new(Mutex::new(initial_status()));
+        // The IDLE task's comes first.
+        let mut statuses = vec![];
         let mut tasks = JoinSet::new();
 
         // Partition the enabled folders into the single `idle_enabled` folder
@@ -231,7 +233,8 @@ impl ImapPort for ImapAdapter {
             let server = params.server.clone();
             let creds = params.credentials.clone();
             let account_label = params.account_label.clone();
-            let status_for_task = status.clone();
+            let status = TaskStatus::new();
+            statuses.push(status.clone());
             let cancel_for_task = cancel.clone();
             tasks.spawn(async move {
                 idle_task(
@@ -245,7 +248,7 @@ impl ImapPort for ImapAdapter {
                     messages,
                     unreadable,
                     tls,
-                    status_for_task,
+                    status,
                     cancel_for_task,
                 )
                 .await;
@@ -265,7 +268,8 @@ impl ImapPort for ImapAdapter {
             let server = params.server.clone();
             let creds = params.credentials.clone();
             let account_label = params.account_label.clone();
-            let status_for_task = status.clone();
+            let status = TaskStatus::new();
+            statuses.push(status.clone());
             let cancel_for_task = cancel.clone();
             tasks.spawn(async move {
                 poll_task(
@@ -280,14 +284,14 @@ impl ImapPort for ImapAdapter {
                     messages,
                     unreadable,
                     tls,
-                    status_for_task,
+                    status,
                     cancel_for_task,
                 )
                 .await;
             });
         }
 
-        self.tracked.lock().await.insert(account_id, AccountHandle { cancel, tasks, status });
+        self.tracked.lock().await.insert(account_id, AccountHandle { cancel, tasks, statuses });
         Ok(())
     }
 
@@ -302,7 +306,7 @@ impl ImapPort for ImapAdapter {
 
     async fn status(&self, account_id: AccountId) -> Result<SyncStatus, Error> {
         match self.tracked.lock().await.get(&account_id) {
-            Some(handle) => Ok(handle.status.lock().await.clone()),
+            Some(handle) => Ok(account_status(&handle.statuses).await),
             None => Ok(not_running_status()),
         }
     }
@@ -315,8 +319,8 @@ impl ImapPort for ImapAdapter {
 #[cfg(test)]
 mod tests {
     use mk_core::{
-        folder::SpecialUse,
-        imap::{FolderConfig, TlsMode},
+        folder::{FolderId, SpecialUse},
+        imap::{FolderConfig, SyncState, TlsMode},
     };
     use secrecy::SecretString;
     use tokio::{
@@ -448,6 +452,68 @@ mod tests {
         while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
     }
 
+    /// An account on `listener` with these folders, and whether each uses IDLE.
+    fn params_for(listener: &TcpListener, folders: &[(&str, bool)]) -> ImapConnectionParams {
+        let folder = |(id, (path, idle_enabled)): (FolderId, &(&str, bool))| FolderConfig {
+            id,
+            path: (*path).into(),
+            idle_enabled: *idle_enabled,
+        };
+        ImapConnectionParams {
+            server: ImapServerConfig {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                tls: TlsMode::Tls,
+            },
+            credentials: ImapCredentials {
+                username: "alice".into(),
+                password: SecretString::from("pw"),
+            },
+            folders: (1..).zip(folders).map(folder).collect(),
+            account_label: "test".into(),
+        }
+    }
+
+    /// Otherwise the last task to write its status would hide the other's.
+    #[tokio::test]
+    async fn each_task_reports_its_own_status() {
+        in_time(async {
+            for (folders, tasks) in [
+                (&[("INBOX", true), ("Sent", false)][..], 2),
+                (&[("INBOX", true)], 1),
+                (&[("INBOX", false), ("Sent", false)], 1),
+            ] {
+                // A server that says nothing, so the tasks stay connecting.
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let adapter = ImapAdapter::probe();
+                adapter.start_account(7, params_for(&listener, folders)).await.unwrap();
+                let mut connections = vec![];
+                for _ in 0..tasks {
+                    connections.push(listener.accept().await.unwrap());
+                }
+                let statuses = adapter.tracked.lock().await[&7].statuses.clone();
+                assert_eq!(statuses.len(), tasks);
+                for status in &statuses {
+                    let started = account_status(std::slice::from_ref(status)).await.last_sync_started_at;
+                    assert!(started.is_some(), "every status belongs to a running task");
+                }
+
+                for failing in &statuses {
+                    failing.failed(&Error::Infrastructure("refused".into()), 5).await;
+                    for other in statuses.iter().filter(|other| !std::ptr::eq(*other, failing)) {
+                        other.completed().await;
+                    }
+                    let status = adapter.status(7).await.unwrap();
+                    assert_eq!(status.state, SyncState::Error);
+                    assert_eq!(status.last_error.as_deref(), Some("Infrastructure error: refused"));
+                    failing.completed().await;
+                    assert_eq!(adapter.status(7).await.unwrap().state, SyncState::Idle);
+                }
+            }
+        })
+        .await;
+    }
+
     /// The account cleanup job gives up on a stop that takes too long. That
     /// must end the sync, not leave it running unattended.
     #[tokio::test]
@@ -458,24 +524,7 @@ mod tests {
         // tasks hang in the TLS handshake, where they don't notice being
         // cancelled.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let folder = |id, path: &str, idle_enabled| FolderConfig {
-            id,
-            path: path.into(),
-            idle_enabled,
-        };
-        let params = ImapConnectionParams {
-            server: ImapServerConfig {
-                host: "127.0.0.1".into(),
-                port: listener.local_addr().unwrap().port(),
-                tls: TlsMode::Tls,
-            },
-            credentials: ImapCredentials {
-                username: "alice".into(),
-                password: SecretString::from("pw"),
-            },
-            folders: vec![folder(1, "INBOX", true), folder(2, "Sent", false)],
-            account_label: "test".into(),
-        };
+        let params = params_for(&listener, &[("INBOX", true), ("Sent", false)]);
         let adapter = ImapAdapter::probe();
         adapter.start_account(7, params).await.unwrap();
         let (first, _) = tokio::time::timeout(LIMIT, listener.accept()).await.unwrap().unwrap();

@@ -9,10 +9,9 @@
 //!
 //! Both share `sync_folder` (see `folder_sync`), which reads the folder's saved
 //! position itself, so that neither task holds one that is out of date, and the
-//! `backoff_delay` exponential-backoff reconnect: retry forever, set
-//! `SyncState::Error` after [`FAILURE_ERROR_THRESHOLD`] consecutive failures,
-//! reset on success. Cancellation breaks both promptly (IDLE sends DONE then
-//! logs out).
+//! `backoff_delay` exponential-backoff reconnect: retry forever, and reset on
+//! success. Each reports to a [`TaskStatus`] of its own. Cancellation breaks
+//! both promptly (IDLE sends DONE then logs out).
 
 use std::{sync::Arc, time::Duration};
 
@@ -22,19 +21,20 @@ use mk_core::{
     Error,
     account::AccountId,
     folder::FolderService,
-    imap::{FolderConfig, ImapCredentials, ImapServerConfig, SyncState, SyncStatus},
+    imap::{FolderConfig, ImapCredentials, ImapServerConfig},
     ingest::IngestService,
     message::MessageService,
     unreadable::UnreadableMessageService,
 };
 use rustls::ClientConfig;
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     commands::Transport,
     connect::connect_and_login,
     folder_sync::{ConnectionState, SyncContext, SyncMemory, sync_folder},
+    status::TaskStatus,
 };
 
 /// Live handle for one tracked account's background work. To stop it cleanly,
@@ -44,36 +44,9 @@ use crate::{
 pub(crate) struct AccountHandle {
     pub cancel: CancellationToken,
     pub tasks: JoinSet<()>,
-    pub status: Arc<Mutex<SyncStatus>>,
+    /// One for each task, in a fixed order.
+    pub statuses: Vec<TaskStatus>,
 }
-
-/// The status a freshly-started account begins life in (mid-connect).
-pub(crate) fn initial_status() -> SyncStatus {
-    SyncStatus {
-        state: SyncState::Connecting,
-        last_sync_started_at: None,
-        last_sync_finished_at: None,
-        last_error: None,
-        messages_ingested_session: 0,
-    }
-}
-
-/// The status reported for an account that is not tracked / not running.
-pub(crate) fn not_running_status() -> SyncStatus {
-    SyncStatus {
-        state: SyncState::NotRunning,
-        last_sync_started_at: None,
-        last_sync_finished_at: None,
-        last_error: None,
-        messages_ingested_session: 0,
-    }
-}
-
-/// Number of consecutive failures after which a task reports
-/// `SyncState::Error`. Retries continue regardless; this only surfaces
-/// sustained trouble to the status reconciliation tick (and, via it, to
-/// `AccountStatus`).
-const FAILURE_ERROR_THRESHOLD: u32 = 5;
 
 /// Exponential-backoff delay for the n-th consecutive failure:
 /// `min(5s · 2^(n-1), 300s)`. `n` is 1-based (the first failure waits 5s).
@@ -94,10 +67,10 @@ fn backoff_delay(consecutive_failures: u32) -> Duration {
 /// ([`sync_all`]) followed by a cancellation-aware wait before the next. On a
 /// successful pass it waits `poll_interval`; if connecting or any folder failed
 /// it waits `backoff_delay(consecutive_failures)` and reconnects, retrying
-/// forever. After [`FAILURE_ERROR_THRESHOLD`] consecutive failures the status
-/// is set to `Error`; a successful pass resets the counter and restores
-/// `Idle`. The decrypted credentials live in `creds` and are dropped when this
-/// future ends.
+/// forever. After several consecutive failures the task's status becomes
+/// `Error` ([`TaskStatus::failed`]); a successful pass resets the counter and
+/// restores `Idle`. The decrypted credentials live in `creds` and are dropped
+/// when this future ends.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn poll_task(
     account_id: AccountId,
@@ -111,7 +84,7 @@ pub(crate) async fn poll_task(
     messages: Arc<dyn MessageService>,
     unreadable: Arc<dyn UnreadableMessageService>,
     tls: Arc<ClientConfig>,
-    status: Arc<Mutex<SyncStatus>>,
+    status: TaskStatus,
     cancel: CancellationToken,
 ) {
     if folders_cfg.is_empty() {
@@ -132,11 +105,7 @@ pub(crate) async fn poll_task(
     let mut failures: u32 = 0;
 
     loop {
-        {
-            let mut s = status.lock().await;
-            s.state = SyncState::Connecting;
-            s.last_sync_started_at = Some(Utc::now());
-        };
+        status.connecting().await;
 
         let connect = || connect_and_login(&server, &creds, tls.clone());
         let pass = sync_all(connect, &context, &folders_cfg, &mut memory, &cancel).await;
@@ -145,21 +114,13 @@ pub(crate) async fn poll_task(
             Ok(()) => {
                 // Success resets the failure counter and restores Idle.
                 failures = 0;
-                let mut s = status.lock().await;
-                s.state = SyncState::Idle;
-                s.last_sync_finished_at = Some(Utc::now());
+                status.completed().await;
                 poll_interval
             }
             Err(e) => {
                 failures = failures.saturating_add(1);
                 tracing::warn!(account = %account_label, failures, error = %e, "poll pass failed");
-                {
-                    let mut s = status.lock().await;
-                    if failures >= FAILURE_ERROR_THRESHOLD {
-                        s.state = SyncState::Error;
-                    }
-                    s.last_error = Some(e.to_string());
-                };
+                status.failed(&e, failures).await;
                 backoff_delay(failures)
             }
         };
@@ -190,10 +151,10 @@ enum IdleEnd {
 /// (recovering the session), logs out, and returns.
 ///
 /// Connection/protocol failures reconnect with the shared exponential backoff
-/// ([`backoff_delay`]); after [`FAILURE_ERROR_THRESHOLD`] consecutive failures
-/// the status is set to `Error` (retries continue), and a successful reconnect
-/// resets the counter. The decrypted credentials in `creds` drop when this
-/// future ends.
+/// ([`backoff_delay`]); after several consecutive failures the task's status
+/// becomes `Error` ([`TaskStatus::failed`]), though retries continue, and a
+/// complete fetch resets the counter. The decrypted credentials in `creds` drop
+/// when this future ends.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn idle_task(
     account_id: AccountId,
@@ -206,7 +167,7 @@ pub(crate) async fn idle_task(
     messages: Arc<dyn MessageService>,
     unreadable: Arc<dyn UnreadableMessageService>,
     tls: Arc<ClientConfig>,
-    status: Arc<Mutex<SyncStatus>>,
+    status: TaskStatus,
     cancel: CancellationToken,
 ) {
     let context = SyncContext {
@@ -227,11 +188,7 @@ pub(crate) async fn idle_task(
             break;
         }
 
-        {
-            let mut s = status.lock().await;
-            s.state = SyncState::Connecting;
-            s.last_sync_started_at = Some(Utc::now());
-        };
+        status.connecting().await;
 
         // `Err` counts as a failure and forces a backoff + reconnect.
         let outcome: Result<IdleEnd, Error> = async {
@@ -251,13 +208,7 @@ pub(crate) async fn idle_task(
             Err(e) => {
                 failures = failures.saturating_add(1);
                 tracing::warn!(account = %account_label, failures, folder = %folder.path, error = %e, "IDLE connection failed");
-                {
-                    let mut s = status.lock().await;
-                    if failures >= FAILURE_ERROR_THRESHOLD {
-                        s.state = SyncState::Error;
-                    }
-                    s.last_error = Some(e.to_string());
-                };
+                status.failed(&e, failures).await;
                 tokio::select! {
                     () = cancel.cancelled() => break,
                     () = tokio::time::sleep(backoff_delay(failures)) => {}
@@ -292,11 +243,7 @@ async fn idle_on<T: Transport>(
         // A fetch pass succeeded: reset failures and report Idle while
         // parked in IDLE.
         *failures = 0;
-        {
-            let mut s = context.status.lock().await;
-            s.state = SyncState::Idle;
-            s.last_sync_finished_at = Some(Utc::now());
-        };
+        context.status.completed().await;
 
         if connection != ConnectionState::Ready {
             return Ok(IdleEnd::ConnectionUsedUp);

@@ -500,7 +500,7 @@ impl<'p, 'a> Batch<'p, 'a> {
             if let Some(check) = self.pass.memory.skipped_mail.get_mut(&(folder.id, self.pass.uidvalidity)) {
                 check.stored.insert(uid);
             }
-            context.status.lock().await.messages_ingested_session += 1;
+            context.status.message_stored().await;
             tracing::debug!(account = %context.account_label, folder = %folder.path, uid, "ingested message");
         }
     }

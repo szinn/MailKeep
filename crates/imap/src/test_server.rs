@@ -33,7 +33,7 @@ use tracing::{
     subscriber::DefaultGuard,
 };
 
-use crate::{folder_sync::SyncContext, sync::initial_status};
+use crate::{folder_sync::SyncContext, status::TaskStatus};
 
 pub(crate) type TestSession = Session<DuplexStream>;
 
@@ -500,7 +500,7 @@ impl TestArchive {
             messages: Arc::new(self.clone()),
             unreadable: Arc::new(self.clone()),
             clock: Arc::new(move || clock.lock().unwrap().time.unwrap_or_else(Utc::now)),
-            status: Arc::new(tokio::sync::Mutex::new(initial_status())),
+            status: TaskStatus::new(),
         }
     }
 }

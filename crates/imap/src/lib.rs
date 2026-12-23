@@ -8,6 +8,7 @@ mod commands;
 mod connect;
 mod folder_sync;
 mod probe;
+mod status;
 mod subsystem;
 mod sync;
 #[cfg(test)]

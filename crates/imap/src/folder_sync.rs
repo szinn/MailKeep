@@ -19,18 +19,20 @@ use mk_core::{
     Error,
     account::AccountId,
     folder::{FolderId, FolderService},
-    imap::{FolderConfig, SyncState, SyncStatus},
+    imap::FolderConfig,
     ingest::IngestService,
     message::MessageService,
     unreadable::{UnreadableMessage, UnreadableMessageService},
 };
-use tokio::sync::Mutex;
 
 use self::{
     batch::{FIRST_UNCHECKED, Pass},
     skipped::fetch_skipped,
 };
-use crate::commands::{self, CommandError, Transport};
+use crate::{
+    commands::{self, CommandError, Transport},
+    status::TaskStatus,
+};
 
 /// What a sync needs besides a connection and a folder.
 pub(crate) struct SyncContext {
@@ -43,7 +45,8 @@ pub(crate) struct SyncContext {
     pub unreadable: Arc<dyn UnreadableMessageService>,
     /// The current time. Decides which unreadable messages are due.
     pub clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
-    pub status: Arc<Mutex<SyncStatus>>,
+    /// The status of the task this sync belongs to.
+    pub status: TaskStatus,
 }
 
 /// What a sync task remembers between passes, by folder and UIDVALIDITY, since
@@ -186,7 +189,7 @@ pub(crate) async fn sync_folder<T: Transport>(
     }
     let records = current_records(context, folder.id, uidvalidity).await?;
 
-    context.status.lock().await.state = SyncState::Syncing;
+    context.status.syncing().await;
 
     // Nothing above `uidnext - 1` exists yet. Without UIDNEXT, list to the end.
     let first = position.saturating_add(1);
