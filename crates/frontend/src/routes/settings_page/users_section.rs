@@ -48,6 +48,22 @@ impl UserAdminRow {
             2
         }
     }
+
+    /// Whether the viewer, an Admin or the Super Admin, may edit this user. The
+    /// server has the final say; this only decides which buttons to offer.
+    fn can_be_edited(&self, viewer_is_super_admin: bool, is_self: bool) -> bool {
+        viewer_is_super_admin || is_self || self.is_plain_user()
+    }
+
+    /// Like [`Self::can_be_edited`], for deleting.
+    fn can_be_deleted(&self, viewer_is_super_admin: bool, is_self: bool) -> bool {
+        let is_super = self.role_sort_key() == 0;
+        !is_self && !is_super && (viewer_is_super_admin || self.is_plain_user())
+    }
+
+    fn is_plain_user(&self) -> bool {
+        self.role_sort_key() == 2
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -397,8 +413,8 @@ pub(crate) fn UsersSection(is_super_admin: bool, current_user_token: String) -> 
                                 for row in rows {
                                     {
                                         let is_self = row.token == current_user_token;
-                                        let is_super = row.role_sort_key() == 0;
-                                        let can_edit = is_super_admin || !is_super;
+                                        let can_edit = row.can_be_edited(is_super_admin, is_self);
+                                        let can_delete = row.can_be_deleted(is_super_admin, is_self);
                                         let row_edit = row.clone();
                                         let row_del = row.clone();
                                         rsx! {
@@ -432,7 +448,7 @@ pub(crate) fn UsersSection(is_super_admin: bool, current_user_token: String) -> 
                                                             },
                                                             "✎"
                                                         }
-                                                        if !is_super && !is_self {
+                                                        if can_delete {
                                                             button {
                                                                 class: "p-1.5 text-gray-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-900/30 rounded",
                                                                 title: "Delete user",
@@ -564,6 +580,8 @@ fn UserModal(
 
     let initial_role = editing.as_ref().map_or(RoleChoice::User, |r| RoleChoice::from_caps(&r.capabilities));
     let editing_is_super = initial_role == RoleChoice::SuperAdmin;
+    // Nobody can change the Super Admin's role, or an Admin their own.
+    let role_locked = editing_is_super || (is_self && !is_super_admin);
 
     let mut username = use_signal(|| editing.as_ref().map(|r| r.username.clone()).unwrap_or_default());
     let mut full_name = use_signal(|| editing.as_ref().map(|r| r.full_name.clone()).unwrap_or_default());
@@ -774,12 +792,12 @@ fn UserModal(
                     div { class: "mb-4",
                         label { class: "block text-sm font-medium text-gray-700 mb-1 dark:text-slate-300", "Role" }
                         select {
-                            class: if editing_is_super {
+                            class: if role_locked {
                                 "w-full px-3 py-2 border border-gray-200 rounded-lg text-sm bg-gray-50 text-gray-500 cursor-not-allowed dark:border-slate-700 dark:bg-slate-700/50 dark:text-slate-400"
                             } else {
                                 "w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-indigo-500 text-sm bg-white dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100"
                             },
-                            disabled: saving() || editing_is_super,
+                            disabled: saving() || role_locked,
                             onchange: move |e| {
                                 let new_role = match e.value().as_str() {
                                     "SuperAdmin" => RoleChoice::SuperAdmin,
@@ -891,6 +909,43 @@ fn UserModal(
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(capabilities: &[&str]) -> UserAdminRow {
+        UserAdminRow {
+            token: String::new(),
+            username: String::new(),
+            full_name: String::new(),
+            email: String::new(),
+            capabilities: capabilities.iter().map(ToString::to_string).collect(),
+            sso_linked: false,
+        }
+    }
+
+    #[test]
+    fn buttons_match_what_the_viewer_may_do() {
+        // (viewer is Super Admin, row's role, own row, can edit, can delete)
+        let cases: [(bool, &[&str], bool, bool, bool); 7] = [
+            (false, &[], false, true, true),
+            (false, &["Admin"], false, false, false),
+            (false, &["Admin"], true, true, false),
+            (false, &["SuperAdmin"], false, false, false),
+            (true, &[], false, true, true),
+            (true, &["Admin"], false, true, true),
+            (true, &["SuperAdmin"], true, true, false),
+        ];
+
+        for (viewer_is_super_admin, role, is_self, can_edit, can_delete) in cases {
+            let row = row(role);
+            let case = format!("Super Admin viewer: {viewer_is_super_admin}, row: {role:?}, own row: {is_self}");
+            assert_eq!(row.can_be_edited(viewer_is_super_admin, is_self), can_edit, "edit, {case}");
+            assert_eq!(row.can_be_deleted(viewer_is_super_admin, is_self), can_delete, "delete, {case}");
         }
     }
 }
