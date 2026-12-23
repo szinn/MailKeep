@@ -22,7 +22,9 @@ use crate::commands::{self, Found, Transport};
 /// each pass goes on where the last one stopped (see
 /// [`SkippedMail`](super::SkippedMail)). Sets `progressed` if it stored a
 /// message that the task hadn't stored before.
-pub(super) async fn fetch_skipped<T: Transport>(session: &mut Session<T>, pass: Pass<'_>, progressed: &mut bool) -> Result<(), SyncFailure> {
+///
+/// Returns whether the check is finished.
+pub(super) async fn fetch_skipped<T: Transport>(session: &mut Session<T>, pass: Pass<'_>, progressed: &mut bool) -> Result<bool, SyncFailure> {
     let Pass {
         context,
         folder,
@@ -41,7 +43,7 @@ pub(super) async fn fetch_skipped<T: Transport>(session: &mut Session<T>, pass: 
             doubt: None,
         }
     } else {
-        commands::uid_search(session, 1, Some(position))
+        commands::uid_search(session, &context.cancel, 1, Some(position))
             .await
             .map_err(|e| SyncFailure::from_command(&folder.path, "UID SEARCH", &e))?
     };
@@ -86,25 +88,26 @@ pub(super) async fn fetch_skipped<T: Transport>(session: &mut Session<T>, pass: 
         // Not an error, as when listing new messages, but other messages may
         // exist. So search again in the next pass.
         tracing::warn!(account, folder = %folder.path, doubt, "the search for skipped mail may be incomplete");
-        return Ok(());
+        return Ok(false);
     }
     context.folders.set_needs_check(folder.id, false).await?;
     memory.skipped_mail.remove(&key);
     tracing::info!(account, folder = %folder.path, fetched, "looked for mail skipped by earlier versions");
-    Ok(())
+    Ok(true)
 }
 
 /// Archive holds messages 1-400, and an earlier version synced it up to 400.
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
+    use tokio_util::sync::CancellationToken;
 
     use crate::{
         folder_sync::{
             ConnectionState, SyncFailure, SyncMemory, sync_folder,
-            tests::{REFUSED, REFUSED_ERROR, archive_server, close_at, fetched, uids},
+            tests::{REFUSED, REFUSED_ERROR, archive_server, close_at, fetched, sync_cancelled, uids},
         },
-        test_server::{Command, Logs, Reply, Saved, TestArchive, TestServer, folder, hang_up_after, in_time, message},
+        test_server::{Command, Logs, Reply, Saved, TestArchive, TestServer, folder, hang_up_after, in_time, message, stall_on},
     };
 
     const FINISHED: &str = "looked for mail skipped by earlier versions";
@@ -123,7 +126,9 @@ mod tests {
     /// One pass on a new connection.
     async fn pass(server: &TestServer, archive: &TestArchive, memory: &mut SyncMemory) -> Result<ConnectionState, SyncFailure> {
         let mut session = server.connect().await.unwrap();
-        in_time(sync_folder(&mut session, &archive.context(), &folder(1, "Archive"), memory)).await
+        in_time(sync_folder(&mut session, &archive.context(), &folder(1, "Archive"), memory))
+            .await
+            .map(|synced| synced.connection)
     }
 
     /// Runs passes until the check is finished.
@@ -472,6 +477,41 @@ mod tests {
         assert_eq!(pass(&server, &archive, &mut memory).await.unwrap(), ConnectionState::Ready);
         assert_eq!(archive.stored_log(), [5]);
         assert_finished(&archive);
+    }
+
+    // --- Cancelled checks ---
+
+    /// None of the messages has a location yet, so only the memory can tell
+    /// which were fetched already.
+    #[tokio::test]
+    async fn a_cancelled_check_goes_on_in_the_next_pass() {
+        let (server, archive, cancel) = (archive_server(), archive_without(1..=400), CancellationToken::new());
+        archive.parse_nothing();
+        archive.cancel_during(70, &cancel);
+        let mut memory = SyncMemory::default();
+
+        sync_cancelled(&server, &archive, &mut memory, &cancel).await;
+
+        assert_eq!(archive.begun(), uids(1..=70));
+        assert!(archive.needs_check(1));
+        assert_eq!(archive.row(1), Some((1, 400)));
+
+        pass(&server, &archive, &mut memory).await.unwrap();
+        assert_eq!(archive.stored_log(), uids(1..=400));
+        assert_finished(&archive);
+    }
+
+    #[tokio::test]
+    async fn cancelling_ends_a_stalled_check() {
+        for command in [CHECK_SEARCH, "UID FETCH 5 "] {
+            let (server, archive, cancel) = (archive_server(), archive_without([5]), CancellationToken::new());
+            server.script(stall_on(command, &cancel));
+
+            sync_cancelled(&server, &archive, &mut SyncMemory::default(), &cancel).await;
+
+            assert!(archive.needs_check(1));
+            assert_eq!((archive.begun(), archive.unreadable()), (vec![], vec![]));
+        }
     }
 
     // --- Searches that may be incomplete ---

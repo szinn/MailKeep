@@ -1,8 +1,9 @@
 //! The crate-level IMAP subsystem (tokio-graceful-shutdown). It owns the
 //! lifecycle of all enabled accounts: on startup it kicks off
 //! `start_all_enabled`, then runs a periodic `reconcile_statuses` tick to keep
-//! the persisted `AccountStatus` in sync with each account's live health, and
-//! on shutdown it calls `stop_all`.
+//! the persisted `AccountStatus` in sync with each account's live health and to
+//! start enabled accounts that aren't running, and on shutdown it calls
+//! `stop_all`.
 
 use std::{sync::Arc, time::Duration};
 

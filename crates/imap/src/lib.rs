@@ -3,10 +3,12 @@
 //! `list_folders`; MK-7 adds the per-account sync lifecycle (connect, SELECT,
 //! batched fetch + checkpoint) driven by the injected core services.
 
+mod account_handle;
 mod adapter;
 mod commands;
 mod connect;
 mod folder_sync;
+mod limits;
 mod probe;
 mod status;
 mod subsystem;

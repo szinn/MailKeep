@@ -3,7 +3,7 @@
 //! async-imap's own `uid_search`, `uid_fetch` and `list` end at the server's
 //! final answer without looking at it, so a refusal, or a closed connection,
 //! looks like an empty result. That lost mail (MK-43). Everything here returns
-//! an error instead.
+//! an error instead. Each ends at once when its token is cancelled.
 
 use std::{collections::BTreeSet, fmt::Debug, io};
 
@@ -16,6 +16,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use mk_core::message::MessageFlags;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::sync::CancellationToken;
 
 /// Any stream an IMAP session can run over.
 pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Debug + Send {}
@@ -34,6 +35,9 @@ pub(crate) enum CommandError {
     Disconnected(String),
     /// It failed, though the server didn't refuse. The connection still works.
     Failed(String),
+    /// We were told to stop. Says nothing about the server. The rest of its
+    /// answer is unread, so the connection can't be used again.
+    Cancelled,
 }
 
 impl CommandError {
@@ -50,14 +54,17 @@ impl CommandError {
 
 impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Refused(text) | Self::HungUp(text) | Self::Disconnected(text) | Self::Failed(text)) = self;
-        f.write_str(text)
+        match self {
+            Self::Refused(text) | Self::HungUp(text) | Self::Disconnected(text) | Self::Failed(text) => f.write_str(text),
+            Self::Cancelled => f.write_str("cancelled"),
+        }
     }
 }
 
 /// The answers to one command, up to the final one.
 struct Answers<'a, T: Transport> {
     session: &'a mut Session<T>,
+    cancel: CancellationToken,
     tag: RequestId,
     /// The server's reason for closing the connection, from `* BYE`.
     goodbye: Option<String>,
@@ -90,13 +97,15 @@ impl MessageLimit {
 }
 
 impl<'a, T: Transport> Answers<'a, T> {
-    async fn request(session: &'a mut Session<T>, command: &str) -> Result<Self, CommandError> {
-        let tag = session.run_command(command).await.map_err(|e| match e {
+    async fn request(session: &'a mut Session<T>, cancel: &CancellationToken, command: &str) -> Result<Self, CommandError> {
+        let sent = cancel.run_until_cancelled(session.run_command(command)).await;
+        let tag = sent.ok_or(CommandError::Cancelled)?.map_err(|e| match e {
             async_imap::error::Error::Io(e) => CommandError::from_io(&e),
             other => CommandError::Disconnected(other.to_string()),
         })?;
         Ok(Self {
             session,
+            cancel: cancel.clone(),
             tag,
             goodbye: None,
             warning: None,
@@ -110,10 +119,12 @@ impl<'a, T: Transport> Answers<'a, T> {
     ///
     /// `OK` doesn't always mean complete: check `limit` afterwards.
     ///
-    /// Every checked command reads its answers here.
+    /// Every checked command reads its answers here. Once cancelled, it returns
+    /// no more of them, even if they have already arrived.
     async fn next<R>(&mut self, pick: fn(&Response<'_>) -> Option<R>) -> Result<Option<R>, CommandError> {
         loop {
-            let answer = match self.session.read_response().await {
+            let read = self.cancel.run_until_cancelled(self.session.read_response()).await;
+            let answer = match read.ok_or(CommandError::Cancelled)? {
                 Ok(Some(answer)) => answer,
                 Ok(None) => return Err(self.closed(CommandError::Disconnected("the connection closed".into()))),
                 Err(e) => return Err(self.closed(CommandError::from_io(&e))),
@@ -163,9 +174,9 @@ pub(crate) struct SelectedFolder {
     pub uidnext: Option<u32>,
 }
 
-pub(crate) async fn select<T: Transport>(session: &mut Session<T>, path: &str) -> Result<SelectedFolder, CommandError> {
+pub(crate) async fn select<T: Transport>(session: &mut Session<T>, cancel: &CancellationToken, path: &str) -> Result<SelectedFolder, CommandError> {
     let command = format!("SELECT {}", quote(path)?);
-    let mut answers = Answers::request(session, &command).await?;
+    let mut answers = Answers::request(session, cancel, &command).await?;
     let mut selected = SelectedFolder::default();
     while let Some(found) = answers
         .next(|answer| match answer {
@@ -218,8 +229,8 @@ fn is_escaped(name: &str) -> bool {
 }
 
 /// Every folder on the server. Never an empty or cut-off list.
-pub(crate) async fn list<T: Transport>(session: &mut Session<T>) -> Result<Vec<MailboxListData<'static>>, CommandError> {
-    let mut answers = Answers::request(session, "LIST \"\" *").await?;
+pub(crate) async fn list<T: Transport>(session: &mut Session<T>, cancel: &CancellationToken) -> Result<Vec<MailboxListData<'static>>, CommandError> {
+    let mut answers = Answers::request(session, cancel, "LIST \"\" *").await?;
     let mut names = Vec::new();
     while let Some(name) = answers
         .next(|answer| match answer {
@@ -259,9 +270,9 @@ struct SearchAnswer {
     warning: Option<String>,
 }
 
-async fn search_once<T: Transport>(session: &mut Session<T>, first: u32, last: Option<u32>) -> Result<SearchAnswer, CommandError> {
+async fn search_once<T: Transport>(session: &mut Session<T>, cancel: &CancellationToken, first: u32, last: Option<u32>) -> Result<SearchAnswer, CommandError> {
     let range_end = last.map_or_else(|| "*".to_string(), |last| last.to_string());
-    let mut answers = Answers::request(session, &format!("UID SEARCH UID {first}:{range_end}")).await?;
+    let mut answers = Answers::request(session, cancel, &format!("UID SEARCH UID {first}:{range_end}")).await?;
     let mut uids = BTreeSet::new();
     let mut has_result = false;
     while let Some(found) = answers
@@ -286,14 +297,24 @@ async fn search_once<T: Transport>(session: &mut Session<T>, first: u32, last: O
 
 /// Some of the UIDs that exist from `first` to `last`: those the server lists
 /// in one answer. One that is missing may exist all the same.
-pub(crate) async fn uid_search_some<T: Transport>(session: &mut Session<T>, first: u32, last: u32) -> Result<BTreeSet<u32>, CommandError> {
-    Ok(search_once(session, first, Some(last)).await?.uids)
+pub(crate) async fn uid_search_some<T: Transport>(
+    session: &mut Session<T>,
+    cancel: &CancellationToken,
+    first: u32,
+    last: u32,
+) -> Result<BTreeSet<u32>, CommandError> {
+    Ok(search_once(session, cancel, first, Some(last)).await?.uids)
 }
 
 /// The UIDs that exist in the selected folder from `first` to `last`, or to
 /// the end without `last`. If the server stops early, the search is repeated
 /// for the rest.
-pub(crate) async fn uid_search<T: Transport>(session: &mut Session<T>, first: u32, last: Option<u32>) -> Result<Found, CommandError> {
+pub(crate) async fn uid_search<T: Transport>(
+    session: &mut Session<T>,
+    cancel: &CancellationToken,
+    first: u32,
+    last: Option<u32>,
+) -> Result<Found, CommandError> {
     const NO_RESULT: &str = "the server sent no search result";
 
     let mut uids = BTreeSet::new();
@@ -301,7 +322,7 @@ pub(crate) async fn uid_search<T: Transport>(session: &mut Session<T>, first: u3
     let mut continued = false;
     let mut end = last;
     loop {
-        let answer = search_once(session, first, end).await?;
+        let answer = search_once(session, cancel, first, end).await?;
         doubt = doubt.or(answer.warning.map(|text| format!("the server warned: {text}")));
 
         if !answer.has_result {
@@ -348,13 +369,18 @@ pub(crate) struct FetchedMessages<'a, T: Transport>(Answers<'a, T>);
 
 /// Asks for the messages from `first` to `last`. The server leaves out UIDs
 /// that don't exist, and may leave out others, so check what arrives.
-pub(crate) async fn uid_fetch<T: Transport>(session: &mut Session<T>, first: u32, last: u32) -> Result<FetchedMessages<'_, T>, CommandError> {
+pub(crate) async fn uid_fetch<'a, T: Transport>(
+    session: &'a mut Session<T>,
+    cancel: &CancellationToken,
+    first: u32,
+    last: u32,
+) -> Result<FetchedMessages<'a, T>, CommandError> {
     let range = if first == last { first.to_string() } else { format!("{first}:{last}") };
     // BODY.PEEK[] (not BODY[]) so fetching the message does NOT implicitly set
     // the \Seen flag server-side (RFC 3501 §6.4.5). Archiving must never mark
     // the origin mail as read.
     let command = format!("UID FETCH {range} (UID FLAGS INTERNALDATE BODY.PEEK[])");
-    Answers::request(session, &command).await.map(FetchedMessages)
+    Answers::request(session, cancel, &command).await.map(FetchedMessages)
 }
 
 impl<T: Transport> FetchedMessages<'_, T> {
@@ -425,6 +451,25 @@ mod tests {
 
     use super::*;
     use crate::test_server::{Reply, TestServer, in_time, message};
+
+    // The commands as these tests use them: nothing is cancelled, except where
+    // a test says so.
+
+    async fn select<T: Transport>(session: &mut Session<T>, path: &str) -> Result<SelectedFolder, CommandError> {
+        super::select(session, &CancellationToken::new(), path).await
+    }
+
+    async fn list<T: Transport>(session: &mut Session<T>) -> Result<Vec<MailboxListData<'static>>, CommandError> {
+        super::list(session, &CancellationToken::new()).await
+    }
+
+    async fn uid_search<T: Transport>(session: &mut Session<T>, first: u32, last: Option<u32>) -> Result<Found, CommandError> {
+        super::uid_search(session, &CancellationToken::new(), first, last).await
+    }
+
+    async fn uid_fetch<T: Transport>(session: &mut Session<T>, first: u32, last: u32) -> Result<FetchedMessages<'_, T>, CommandError> {
+        super::uid_fetch(session, &CancellationToken::new(), first, last).await
+    }
 
     /// A session with a folder of 3 messages selected, on a server that gives
     /// `untagged` and `end` as its answer to everything after that.
@@ -498,6 +543,29 @@ mod tests {
             let mut session = answering("* 1 FETCH (secret\r\n", Some("OK")).await;
             let error = fetch_all(&mut session).await.unwrap_err();
             assert_eq!(error, CommandError::Disconnected("the server sent an answer that couldn't be read".into()));
+        })
+        .await;
+    }
+
+    /// Also when the answers have arrived already, or nothing is sent yet.
+    #[tokio::test]
+    async fn nothing_is_read_or_sent_once_cancelled() {
+        in_time(async {
+            let server = TestServer::new([("Archive", 1..=3)]);
+            let mut session = server.connect().await.unwrap();
+            select(&mut session, "Archive").await.unwrap();
+            let cancel = CancellationToken::new();
+
+            let mut messages = super::uid_fetch(&mut session, &cancel, 1, 3).await.unwrap();
+            assert_eq!(messages.next().await.unwrap().unwrap().uid, 1);
+            cancel.cancel();
+            assert_eq!(messages.next().await.unwrap_err(), CommandError::Cancelled);
+
+            server.take_commands();
+            assert_eq!(super::uid_fetch(&mut session, &cancel, 1, 3).await.err(), Some(CommandError::Cancelled));
+            assert_eq!(super::select(&mut session, &cancel, "Archive").await.unwrap_err(), CommandError::Cancelled);
+            tokio::task::yield_now().await;
+            assert_eq!(server.take_commands(), [] as [String; 0]);
         })
         .await;
     }

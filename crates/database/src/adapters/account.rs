@@ -191,6 +191,33 @@ impl AccountRepository for AccountRepositoryAdapter {
         Ok(())
     }
 
+    async fn set_status_if_enabled(
+        &self,
+        transaction: &dyn Transaction,
+        account_id: AccountId,
+        status: AccountStatus,
+        last_error: Option<String>,
+    ) -> Result<bool, Error> {
+        if account_id == 0 {
+            return Err(Error::InvalidId(account_id));
+        }
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+        let existing = prelude::Accounts::find_by_id(account_id as i64)
+            .filter(accounts::Column::Enabled.eq(true))
+            .one(transaction)
+            .await
+            .map_err(handle_dberr)?;
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+
+        let mut updater: accounts::ActiveModel = existing.into();
+        updater.status = Set(status.as_str().to_string());
+        updater.last_error = Set(last_error);
+        updater.update(transaction).await.map_err(handle_dberr)?;
+        Ok(true)
+    }
+
     async fn set_enabled(&self, transaction: &dyn Transaction, account_id: AccountId, enabled: bool) -> Result<(), Error> {
         if account_id == 0 {
             return Err(Error::InvalidId(account_id));
@@ -417,6 +444,42 @@ mod tests {
         let after_idle = svc.account_repository().find_by_id_for_user(&*tx, user_id, acct.id).await.unwrap().unwrap();
         assert_eq!(after_idle.status, AccountStatus::Idle);
         assert!(after_idle.last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn set_status_if_enabled_leaves_other_accounts_alone() {
+        let svc = setup().await;
+        let user_id = make_user(&svc, "alice", "alice@example.com").await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.account_repository();
+        let enabled = repo.insert(&*tx, new_account(user_id, "a.com")).await.unwrap();
+        let disabled = repo.insert(&*tx, new_account(user_id, "b.com")).await.unwrap();
+        let deleted = repo.insert(&*tx, new_account(user_id, "c.com")).await.unwrap();
+        repo.set_enabled(&*tx, disabled.id, false).await.unwrap();
+        repo.set_status(&*tx, disabled.id, AccountStatus::Disabled, None).await.unwrap();
+        let disabled = repo.find_by_id_for_user(&*tx, user_id, disabled.id).await.unwrap().unwrap();
+        let deleted = repo.delete(&*tx, deleted).await.unwrap();
+
+        let mut saved = vec![];
+        for id in [enabled.id, disabled.id, deleted.id] {
+            saved.push(repo.set_status_if_enabled(&*tx, id, AccountStatus::Error, Some("boom".into())).await.unwrap());
+        }
+
+        assert_eq!(saved, [true, false, false]);
+        let after = repo.find_by_id_for_user(&*tx, user_id, enabled.id).await.unwrap().unwrap();
+        assert_eq!((after.status, after.last_error.as_deref()), (AccountStatus::Error, Some("boom")));
+        assert_eq!(after.version, enabled.version + 1);
+        let after = repo.find_by_id_for_user(&*tx, user_id, disabled.id).await.unwrap().unwrap();
+        assert_eq!((after.status, after.last_error), (AccountStatus::Disabled, None));
+        assert_eq!(after.version, disabled.version);
+    }
+
+    #[tokio::test]
+    async fn set_status_if_enabled_rejects_zero_id() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let result = svc.account_repository().set_status_if_enabled(&*tx, 0, AccountStatus::Idle, None).await;
+        assert!(matches!(result, Err(Error::InvalidId(0))));
     }
 
     #[tokio::test]

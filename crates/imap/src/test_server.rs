@@ -16,7 +16,7 @@ use async_imap::{Client, Session};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use mk_core::{
-    Error,
+    Error, RepositoryError,
     account::AccountId,
     folder::{FolderBuilder, FolderId, FolderToken, MockFolderService},
     imap::FolderConfig,
@@ -26,6 +26,7 @@ use mk_core::{
     unreadable::{UnreadableMessage, UnreadableMessageService, retry_delay},
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio_util::sync::CancellationToken;
 use tracing::{
     Event, Metadata, Subscriber,
     field::{Field, Visit},
@@ -33,7 +34,7 @@ use tracing::{
     subscriber::DefaultGuard,
 };
 
-use crate::{folder_sync::SyncContext, status::TaskStatus};
+use crate::{folder_sync::SyncContext, limits::Limits, status::TaskStatus};
 
 pub(crate) type TestSession = Session<DuplexStream>;
 
@@ -80,6 +81,7 @@ pub(crate) struct Reply {
 enum End {
     Tagged(String),
     Close,
+    Stall,
 }
 
 impl Reply {
@@ -96,6 +98,15 @@ impl Reply {
         Self {
             untagged: untagged.into(),
             end: End::Close,
+        }
+    }
+
+    /// Sends `untagged` and never finishes the answer, but keeps the connection
+    /// open.
+    pub(crate) fn stall(untagged: impl Into<String>) -> Self {
+        Self {
+            untagged: untagged.into(),
+            end: End::Stall,
         }
     }
 }
@@ -117,6 +128,29 @@ fn unquote(string: &str) -> String {
 /// Fails a test that hangs.
 pub(crate) async fn in_time<F: Future>(test: F) -> F::Output {
     tokio::time::timeout(Duration::from_secs(10), test).await.expect("the test hung")
+}
+
+/// A script for a server that never answers commands starting with `command`,
+/// and that cancels `cancel` when it gets one.
+pub(crate) fn stall_on(command: &'static str, cancel: &CancellationToken) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send + use<> {
+    let cancel = cancel.clone();
+    move |_, received| {
+        received.text.starts_with(command).then(|| {
+            cancel.cancel();
+            Reply::stall("")
+        })
+    }
+}
+
+/// Cancels `cancel` once the client and the server both wait. Only for tests
+/// with paused time, which moves on exactly when no task can run, and so
+/// without a real delay.
+pub(crate) fn cancel_when_idle(cancel: &CancellationToken) {
+    let cancel = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        cancel.cancel();
+    });
 }
 
 /// The FETCH answer that delivers message `uid`.
@@ -213,13 +247,20 @@ impl TestServer {
         let (reader, mut writer) = tokio::io::split(stream);
         let mut lines = BufReader::new(reader).lines();
         let mut selected = String::new();
+        let mut idle_tag = String::new();
         while let Ok(Some(line)) = lines.next_line().await {
-            let (tag, text) = line.split_once(' ').unwrap();
+            // `DONE` has no tag. Its answer has that of `IDLE`.
+            let (tag, text) = line.split_once(' ').unwrap_or(("", &line));
+            let tag = if text == "DONE" { idle_tag.clone() } else { tag.to_string() };
             let reply = self.0.lock().unwrap().answer(text, &mut selected, connection);
             let (out, close) = match reply.end {
                 End::Tagged(end) => (format!("{}{tag} {end}\r\n", reply.untagged), false),
                 End::Close => (reply.untagged, true),
+                End::Stall => (reply.untagged, false),
             };
+            if text == "IDLE" {
+                idle_tag = tag;
+            }
             if writer.write_all(out.as_bytes()).await.is_err() || close {
                 break;
             }
@@ -284,6 +325,8 @@ impl State {
                 write!(out, "* LIST () \"/\" {}\r\n", quoted(name)).unwrap();
             }
             Reply::tagged(out, "OK listed")
+        } else if command.text == "IDLE" {
+            Reply::stall("+ idling\r\n")
         } else {
             Reply::tagged("", "OK")
         }
@@ -302,6 +345,10 @@ pub(crate) struct Saved {
 
 #[derive(Default)]
 struct Records {
+    /// Every message that storage began to save.
+    begun: Vec<u32>,
+    /// Cancels while that message is being saved.
+    cancels_during: Option<(u32, CancellationToken)>,
     stored: Vec<(FolderId, u32)>,
     saved: Vec<Saved>,
     /// The UIDVALIDITY and position in each folder's row. A folder that isn't
@@ -346,6 +393,17 @@ impl TestArchive {
     /// Makes storing message `uid` fail.
     pub(crate) fn fail_to_store(&self, uid: Option<u32>) {
         self.0.lock().unwrap().fails_to_store = uid;
+    }
+
+    /// Cancels `cancel` while message `uid` is being saved. The save then takes
+    /// a while longer.
+    pub(crate) fn cancel_during(&self, uid: u32, cancel: &CancellationToken) {
+        self.0.lock().unwrap().cancels_during = Some((uid, cancel.clone()));
+    }
+
+    /// Every message that storage began to save, finished or not.
+    pub(crate) fn begun(&self) -> Vec<u32> {
+        self.0.lock().unwrap().begun.clone()
     }
 
     /// Makes recording and removing unreadable messages fail.
@@ -457,6 +515,9 @@ impl TestArchive {
         let records = self.0.clone();
         folders.expect_record_sync_progress().returning(move |folder, uidvalidity, uid, synced_at| {
             let mut records = records.lock().unwrap();
+            if records.removed.contains(&folder) {
+                return Err(Error::RepositoryError(RepositoryError::NotFound));
+            }
             records.changes.push("position");
             records.positions.insert(folder, (uidvalidity, uid));
             records.saved.push(Saved {
@@ -501,6 +562,10 @@ impl TestArchive {
             unreadable: Arc::new(self.clone()),
             clock: Arc::new(move || clock.lock().unwrap().time.unwrap_or_else(Utc::now)),
             status: TaskStatus::new(),
+            cancel: CancellationToken::new(),
+            limits: Limits {
+                goodbye: Duration::from_millis(100),
+            },
         }
     }
 }
@@ -517,6 +582,15 @@ pub(crate) fn folder(id: FolderId, path: &str) -> FolderConfig {
 #[async_trait]
 impl IngestService for TestArchive {
     async fn ingest_raw(&self, request: IngestRequest) -> Result<IngestResult, Error> {
+        let cancel = {
+            let mut records = self.0.lock().unwrap();
+            records.begun.push(request.uid);
+            records.cancels_during.take_if(|(uid, _)| *uid == request.uid)
+        };
+        if let Some((_, cancel)) = cancel {
+            cancel.cancel();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let mut records = self.0.lock().unwrap();
         if records.fails_to_store == Some(request.uid) {
             return Err(Error::Infrastructure("disk full".into()));

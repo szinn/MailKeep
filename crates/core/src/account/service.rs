@@ -27,7 +27,10 @@ pub trait AccountService: Send + Sync {
     async fn enable(&self, user_id: UserId, account_id: AccountId) -> Result<(), Error>;
     async fn disable(&self, user_id: UserId, account_id: AccountId) -> Result<(), Error>;
 
-    async fn set_status(&self, account_id: AccountId, status: AccountStatus, last_error: Option<String>) -> Result<(), Error>;
+    /// Saves what a sync reports, but only if the account is still enabled, so
+    /// that a sync that is ending can't replace "Disabled". Returns whether it
+    /// was saved.
+    async fn set_status(&self, account_id: AccountId, status: AccountStatus, last_error: Option<String>) -> Result<bool, Error>;
 
     /// Deletes the account and records the jobs that stop its sync and remove
     /// its stored mail, atomically. The mail is still there when this returns.
@@ -218,14 +221,16 @@ impl AccountService for AccountServiceImpl {
         Ok(())
     }
 
-    async fn set_status(&self, account_id: AccountId, status: AccountStatus, last_error: Option<String>) -> Result<(), Error> {
+    async fn set_status(&self, account_id: AccountId, status: AccountStatus, last_error: Option<String>) -> Result<bool, Error> {
         // Status-change logging lives at the call sites (start_one, reconcile),
         // which have the full Account for a readable label.
-        with_transaction!(self, account_repository, |tx| account_repository
-            .set_status(tx, account_id, status, last_error)
+        let saved = with_transaction!(self, account_repository, |tx| account_repository
+            .set_status_if_enabled(tx, account_id, status, last_error)
             .await)?;
-        self.event_service.notify_accounts_changed();
-        Ok(())
+        if saved {
+            self.event_service.notify_accounts_changed();
+        }
+        Ok(saved)
     }
 
     async fn delete_account(&self, user_id: UserId, account_id: AccountId) -> Result<(), Error> {
@@ -613,17 +618,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_status_publishes_accounts_changed() {
-        let mut repo = MockAccountRepository::new();
-        repo.expect_set_status()
-            .withf(|_, _id, status, err| *status == AccountStatus::Syncing && err.is_none())
-            .returning(|_, _, _, _| Box::pin(async { Ok(()) }));
+    async fn set_status_publishes_accounts_changed_if_it_was_saved() {
+        // Nothing changes for an account that is disabled or gone.
+        for enabled in [true, false] {
+            let mut repo = MockAccountRepository::new();
+            repo.expect_set_status_if_enabled()
+                .withf(|_, _id, status, err| *status == AccountStatus::Syncing && err.is_none())
+                .times(1)
+                .returning(move |_, _, _, _| Box::pin(async move { Ok(enabled) }));
 
-        let mut event_svc = MockEventService::new();
-        event_svc.expect_notify_accounts_changed().times(1).return_const(());
+            let mut event_svc = MockEventService::new();
+            event_svc.expect_notify_accounts_changed().times(usize::from(enabled)).return_const(());
 
-        let svc = make_service_with_event(repo, Arc::new(event_svc));
-        svc.set_status(1, AccountStatus::Syncing, None).await.unwrap();
+            let svc = make_service_with_event(repo, Arc::new(event_svc));
+            assert_eq!(svc.set_status(1, AccountStatus::Syncing, None).await.unwrap(), enabled);
+        }
     }
 
     #[tokio::test]

@@ -62,7 +62,7 @@ async fn setup() -> Stack {
     let log = stopped.clone();
     port.expect_stop_account().returning(move |account_id| {
         log.lock().unwrap().push(account_id);
-        Ok(())
+        Ok(true)
     });
 
     let services = mk_core::create_services(

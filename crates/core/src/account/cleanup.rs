@@ -105,9 +105,9 @@ impl JobHandler for CleanupAccountHandler {
 
         let mut failures = Vec::new();
 
-        // The timeout must wrap the call directly: giving up then drops the
-        // sync's tasks, which aborts them. In a spawned task the stop would
-        // outlive the timeout, and the sync with it.
+        // The timeout must wrap the call directly: giving up then aborts the
+        // sync's tasks, also if another call began the stop. In a spawned task
+        // the stop would outlive the timeout, and the sync with it.
         match tokio::time::timeout(self.stop_timeout, self.imap_account_service.stop_account(account_id)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => failures.push(format!("stop sync: {e}")),
@@ -498,7 +498,7 @@ mod tests {
         let mut search = MockSearchService::new();
         search.expect_delete_account().with(eq(ACCOUNT)).times(1).returning(|_| Ok(()));
         let mut port = MockImapPort::new();
-        port.expect_stop_account().with(eq(ACCOUNT)).times(1).returning(|_| Ok(()));
+        port.expect_stop_account().with(eq(ACCOUNT)).times(1).returning(|_| Ok(true));
 
         let external = ExternalServicesBuilder::default()
             .repository_service(Arc::new(

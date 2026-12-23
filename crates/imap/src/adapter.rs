@@ -1,12 +1,22 @@
 //! [`ImapPort`] implementation. MK-6 ships `test_connection` and
 //! `list_folders`; MK-7 (this task) adds the per-account sync lifecycle:
 //! `start_account` spawns a background task that connects, SELECTs, and
-//! fetches; `stop_account` cancels and drains it; `status` reports live health.
+//! fetches; `stop_account` cancels it and waits for its end; `status` reports
+//! live health.
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_imap::{Session, imap_proto::MailboxListData, types::NameAttribute};
 use async_trait::async_trait;
+use chrono::Utc;
 use mk_core::{
     Error,
     account::AccountId,
@@ -17,14 +27,17 @@ use mk_core::{
     unreadable::UnreadableMessageService,
 };
 use rustls::ClientConfig;
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    account_handle::AccountHandle,
     commands::{self, Transport},
     connect::{connect_and_login, production_client_config},
+    folder_sync::SyncContext,
+    limits::Limits,
     status::{TaskStatus, account_status, not_running_status},
-    sync::{AccountHandle, idle_task, poll_task},
+    sync::{idle_task, poll_task},
 };
 
 /// Production IMAP adapter over async-imap + tokio-rustls.
@@ -40,7 +53,15 @@ pub struct ImapAdapter {
     unreadable_message_service: Arc<dyn UnreadableMessageService>,
     // Interval between poll passes over the non-IDLE folders.
     poll_interval: Duration,
-    tracked: Mutex<HashMap<AccountId, AccountHandle>>,
+    limits: Limits,
+    /// Accounts stay here until their tasks have ended. Never locked while
+    /// waiting for that, so that one account can't hold up the others.
+    tracked: Mutex<HashMap<AccountId, Arc<AccountHandle>>>,
+    /// Held by an account's start until it is done. Whoever waits for it gets
+    /// it in the order of the calls, so the settings of the last start apply.
+    starts: std::sync::Mutex<HashMap<AccountId, Arc<Mutex<()>>>>,
+    /// Read and set only while `tracked` is locked.
+    refuses_starts: AtomicBool,
 }
 
 impl ImapAdapter {
@@ -61,7 +82,10 @@ impl ImapAdapter {
             message_service,
             unreadable_message_service,
             poll_interval,
+            limits: Limits::default(),
             tracked: Mutex::new(HashMap::new()),
+            starts: std::sync::Mutex::default(),
+            refuses_starts: AtomicBool::new(false),
         }
     }
 
@@ -79,7 +103,10 @@ impl ImapAdapter {
             message_service,
             unreadable_message_service,
             poll_interval: Duration::from_secs(300),
+            limits: Limits::default(),
             tracked: Mutex::new(HashMap::new()),
+            starts: std::sync::Mutex::default(),
+            refuses_starts: AtomicBool::new(false),
         }
     }
 
@@ -105,7 +132,10 @@ impl ImapAdapter {
             message_service,
             unreadable_message_service,
             poll_interval,
+            limits: Limits::default(),
             tracked: Mutex::new(HashMap::new()),
+            starts: std::sync::Mutex::default(),
+            refuses_starts: AtomicBool::new(false),
         }
     }
 
@@ -123,8 +153,53 @@ impl ImapAdapter {
             message_service,
             unreadable_message_service,
             poll_interval: Duration::from_secs(300),
+            limits: Limits::default(),
             tracked: Mutex::new(HashMap::new()),
+            starts: std::sync::Mutex::default(),
+            refuses_starts: AtomicBool::new(false),
         }
+    }
+
+    /// Starts the tasks that sync an account.
+    fn spawn_tasks(&self, account_id: AccountId, params: ImapConnectionParams) -> AccountHandle {
+        let ImapConnectionParams {
+            server,
+            credentials,
+            folders,
+            account_label,
+        } = params;
+        let context = |status: TaskStatus, cancel: CancellationToken| SyncContext {
+            account_id,
+            account_label: account_label.clone(),
+            ingest: self.ingest_service.clone(),
+            folders: self.folder_service.clone(),
+            messages: self.message_service.clone(),
+            unreadable: self.unreadable_message_service.clone(),
+            clock: Arc::new(Utc::now),
+            status,
+            cancel,
+            limits: self.limits,
+        };
+        let mut handle = AccountHandle::new();
+
+        // The `idle_enabled` folder has a connection of its own, and the others
+        // are polled on a second one. At most one folder is IDLE-enabled; if a
+        // server somehow advertises more, the extras are polled, so that they
+        // still get synced.
+        let (idle_folders, poll_folders): (Vec<_>, Vec<_>) = folders.into_iter().partition(|f| f.idle_enabled);
+        let mut idle_folders = idle_folders.into_iter();
+        let idle_folder = idle_folders.next();
+        let poll_folders: Vec<_> = poll_folders.into_iter().chain(idle_folders).collect();
+
+        // The IDLE task's status comes first.
+        if let Some(folder) = idle_folder {
+            handle.spawn(|status, cancel| idle_task(context(status, cancel), server.clone(), credentials.clone(), self.tls_config.clone(), folder));
+        }
+        if !poll_folders.is_empty() {
+            let tls = self.tls_config.clone();
+            handle.spawn(|status, cancel| poll_task(context(status, cancel), server, credentials, tls, poll_folders, self.poll_interval));
+        }
+        handle
     }
 }
 
@@ -172,7 +247,7 @@ fn remote_folder(entry: MailboxListData<'_>) -> RemoteFolder {
 /// The server's folders. An incomplete list is an error, since a folder missing
 /// from it would be left out of the archive.
 async fn remote_folders<T: Transport>(session: &mut Session<T>) -> Result<Vec<RemoteFolder>, Error> {
-    let entries = commands::list(session)
+    let entries = commands::list(session, &CancellationToken::new())
         .await
         .map_err(|e| Error::Infrastructure(format!("IMAP LIST failed: {e}")))?;
     for entry in &entries {
@@ -203,116 +278,67 @@ impl ImapPort for ImapAdapter {
     }
 
     async fn start_account(&self, account_id: AccountId, params: ImapConnectionParams) -> Result<(), Error> {
-        // Restart-idempotent: tear down any existing task before spawning a new
-        // one.
-        let _ = self.stop_account(account_id).await;
-
-        let cancel = CancellationToken::new();
-        // The IDLE task's comes first.
-        let mut statuses = vec![];
-        let mut tasks = JoinSet::new();
-
-        // Partition the enabled folders into the single `idle_enabled` folder
-        // (owned by the dedicated IDLE task on connection #1) and the rest (the
-        // poll set on connection #2). At most one folder is IDLE-enabled; if a
-        // server somehow advertises more, the extras fall back to the poll set
-        // so they still get synced.
-        let (idle_folders, poll_folders): (Vec<_>, Vec<_>) = params.folders.iter().cloned().partition(|f| f.idle_enabled);
-        let mut idle_folders = idle_folders.into_iter();
-        let idle_folder = idle_folders.next();
-        // Any surplus IDLE-enabled folders join the poll set.
-        let poll_folders: Vec<_> = poll_folders.into_iter().chain(idle_folders).collect();
-
-        // Spawn the dedicated IDLE task for the single idle folder, if any.
-        if let Some(idle_folder) = idle_folder {
-            let ingest = self.ingest_service.clone();
-            let folders = self.folder_service.clone();
-            let messages = self.message_service.clone();
-            let unreadable = self.unreadable_message_service.clone();
-            let tls = self.tls_config.clone();
-            let server = params.server.clone();
-            let creds = params.credentials.clone();
-            let account_label = params.account_label.clone();
-            let status = TaskStatus::new();
-            statuses.push(status.clone());
-            let cancel_for_task = cancel.clone();
-            tasks.spawn(async move {
-                idle_task(
-                    account_id,
-                    account_label,
-                    server,
-                    creds,
-                    idle_folder,
-                    ingest,
-                    folders,
-                    messages,
-                    unreadable,
-                    tls,
-                    status,
-                    cancel_for_task,
-                )
-                .await;
-            });
+        let start = self.starts.lock().expect("starts lock poisoned").entry(account_id).or_default().clone();
+        let _turn = start.lock().await;
+        loop {
+            let old = {
+                let mut tracked = self.tracked.lock().await;
+                if self.refuses_starts.load(Ordering::Relaxed) {
+                    return Err(Error::Cancelled);
+                }
+                match tracked.get(&account_id) {
+                    Some(old) if !old.has_stopped() => {
+                        old.stop();
+                        old.clone()
+                    }
+                    _ => {
+                        tracked.insert(account_id, Arc::new(self.spawn_tasks(account_id, params)));
+                        return Ok(());
+                    }
+                }
+            };
+            old.ended().await;
         }
-
-        // Spawn the poll task for the non-idle folders, if any. `poll_task`
-        // returns immediately on an empty set, but skip the spawn to avoid
-        // spawning a task that immediately returns.
-        if !poll_folders.is_empty() {
-            let ingest = self.ingest_service.clone();
-            let folders = self.folder_service.clone();
-            let messages = self.message_service.clone();
-            let unreadable = self.unreadable_message_service.clone();
-            let tls = self.tls_config.clone();
-            let poll_interval = self.poll_interval;
-            let server = params.server.clone();
-            let creds = params.credentials.clone();
-            let account_label = params.account_label.clone();
-            let status = TaskStatus::new();
-            statuses.push(status.clone());
-            let cancel_for_task = cancel.clone();
-            tasks.spawn(async move {
-                poll_task(
-                    account_id,
-                    account_label,
-                    server,
-                    creds,
-                    poll_folders,
-                    poll_interval,
-                    ingest,
-                    folders,
-                    messages,
-                    unreadable,
-                    tls,
-                    status,
-                    cancel_for_task,
-                )
-                .await;
-            });
-        }
-
-        self.tracked.lock().await.insert(account_id, AccountHandle { cancel, tasks, statuses });
-        Ok(())
     }
 
-    async fn stop_account(&self, account_id: AccountId) -> Result<(), Error> {
-        let handle = self.tracked.lock().await.remove(&account_id);
-        if let Some(mut handle) = handle {
-            handle.cancel.cancel();
-            while handle.tasks.join_next().await.is_some() {}
+    async fn refuse_starts(&self) {
+        let _tracked = self.tracked.lock().await;
+        self.refuses_starts.store(true, Ordering::Relaxed);
+    }
+
+    async fn stop_account(&self, account_id: AccountId) -> Result<bool, Error> {
+        let (handle, stopped) = {
+            let tracked = self.tracked.lock().await;
+            let Some(handle) = tracked.get(&account_id) else {
+                return Ok(false);
+            };
+            (handle.clone(), handle.stop())
+        };
+        handle.ended().await;
+
+        // Unless a new sync has started since.
+        let mut tracked = self.tracked.lock().await;
+        if tracked.get(&account_id).is_some_and(|handle| handle.has_stopped()) {
+            tracked.remove(&account_id);
         }
-        Ok(())
+        Ok(stopped)
     }
 
     async fn status(&self, account_id: AccountId) -> Result<SyncStatus, Error> {
-        match self.tracked.lock().await.get(&account_id) {
-            Some(handle) => Ok(account_status(&handle.statuses).await),
-            None => Ok(not_running_status()),
+        let handle = self.tracked.lock().await.get(&account_id).cloned();
+        match handle {
+            Some(handle) if !handle.is_stopping() => Ok(account_status(&handle.statuses).await),
+            // What a sync that is being stopped last reported no longer says
+            // anything about the account.
+            _ => Ok(not_running_status()),
         }
     }
 
     async fn tracked_accounts(&self) -> Vec<AccountId> {
-        self.tracked.lock().await.keys().copied().collect()
+        let mut tracked = self.tracked.lock().await;
+        // Left over if nobody waited for the end of a stop.
+        tracked.retain(|_, handle| !handle.has_stopped());
+        tracked.keys().copied().collect()
     }
 }
 
@@ -324,12 +350,16 @@ mod tests {
     };
     use secrecy::SecretString;
     use tokio::{
-        io::AsyncReadExt,
+        io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
+        sync::oneshot,
     };
 
     use super::*;
-    use crate::test_server::{Reply, TestServer, in_time};
+    use crate::{
+        folder_sync::{SyncMemory, sync_folder},
+        test_server::{Reply, TestArchive, TestServer, in_time},
+    };
 
     #[test]
     fn normalize_typed_special_use_attributes() {
@@ -514,33 +544,293 @@ mod tests {
         .await;
     }
 
-    /// The account cleanup job gives up on a stop that takes too long. That
-    /// must end the sync, not leave it running unattended.
+    // --- Stopping ---
+
+    const ACCOUNT: AccountId = 7;
+
+    /// A server that accepts connections, sends `greeting`, and then says
+    /// nothing. So the client hangs in the TLS handshake, waiting for the
+    /// greeting, or after its `STARTTLS`.
+    #[tokio::test]
+    async fn a_silent_server_does_not_hold_up_a_stop() {
+        for (tls, greeting) in [(TlsMode::Tls, ""), (TlsMode::StartTls, ""), (TlsMode::StartTls, "* OK ready\r\n")] {
+            in_time(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut params = params_for(&listener, &[("INBOX", true), ("Sent", false)]);
+                params.server.tls = tls;
+                let adapter = ImapAdapter::probe();
+                adapter.start_account(ACCOUNT, params).await.unwrap();
+                let mut connections = vec![];
+                for _ in 0..2 {
+                    let (mut connection, _) = listener.accept().await.unwrap();
+                    connection.write_all(greeting.as_bytes()).await.unwrap();
+                    connections.push(connection);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                assert!(adapter.stop_account(ACCOUNT).await.unwrap());
+
+                for connection in connections {
+                    wait_for_disconnect(connection).await;
+                }
+                assert_eq!(adapter.tracked_accounts().await, [] as [u64; 0]);
+            })
+            .await;
+        }
+    }
+
+    /// Adds an account with one task that is still busy after it is cancelled,
+    /// until something is sent. The sender is closed once the task is gone.
+    async fn add_busy_account(adapter: &ImapAdapter, account_id: AccountId) -> oneshot::Sender<()> {
+        let (finish, finished) = oneshot::channel();
+        let mut handle = AccountHandle::new();
+        handle.spawn(|_, cancel| async move {
+            cancel.cancelled().await;
+            let _ = finished.await;
+        });
+        adapter.tracked.lock().await.insert(account_id, handle.into());
+        finish
+    }
+
+    async fn is_waiting(call: &mut (impl Future + Unpin)) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), call).await.is_err()
+    }
+
+    #[tokio::test]
+    async fn stopping_an_account_that_is_not_running_stops_nothing() {
+        assert!(!ImapAdapter::probe().stop_account(ACCOUNT).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_second_stop_waits_for_the_tasks_too() {
+        in_time(async {
+            let adapter = ImapAdapter::probe();
+            let finish = add_busy_account(&adapter, ACCOUNT).await;
+            let (mut first, mut second) = (adapter.stop_account(ACCOUNT), adapter.stop_account(ACCOUNT));
+
+            assert!(is_waiting(&mut first).await);
+            assert!(is_waiting(&mut second).await);
+            assert_eq!(adapter.tracked_accounts().await, [ACCOUNT], "its tasks are still running");
+            assert_eq!(adapter.status(ACCOUNT).await.unwrap().state, SyncState::NotRunning);
+
+            finish.send(()).unwrap();
+            // Only the first is what stopped it.
+            assert!(first.await.unwrap());
+            assert!(!second.await.unwrap());
+            assert_eq!(adapter.tracked_accounts().await, [] as [u64; 0]);
+        })
+        .await;
+    }
+
+    /// Two syncs of one folder must never overlap, and the newest settings
+    /// apply. The second start has two tasks, and the first has one.
+    ///
+    /// With several threads, as in the app, the one that began to wait last is
+    /// usually the first to go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn starts_wait_for_the_old_tasks_and_the_last_one_wins() {
+        in_time(async {
+            for _ in 0..20 {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let start = |adapter: &Arc<ImapAdapter>, folders: &[(&str, bool)]| {
+                    let (adapter, params) = (adapter.clone(), params_for(&listener, folders));
+                    tokio::spawn(async move { adapter.start_account(ACCOUNT, params).await })
+                };
+                let adapter = Arc::new(ImapAdapter::probe());
+                let finish = add_busy_account(&adapter, ACCOUNT).await;
+                let old = adapter.tracked.lock().await[&ACCOUNT].clone();
+
+                let first = start(&adapter, &[("INBOX", true)]);
+                while !old.is_stopping() {
+                    tokio::task::yield_now().await;
+                }
+                let mut second = start(&adapter, &[("INBOX", true), ("Sent", false)]);
+                // If it isn't waiting yet after this, it is still the last.
+                tokio::time::timeout(Duration::from_millis(5), &mut second).await.unwrap_err();
+
+                assert!(!first.is_finished());
+                assert!(
+                    Arc::ptr_eq(&old, &adapter.tracked.lock().await[&ACCOUNT]),
+                    "nothing starts before the old task has ended"
+                );
+                finish.send(()).unwrap();
+                first.await.unwrap().unwrap();
+                second.await.unwrap().unwrap();
+
+                assert_eq!(adapter.tracked.lock().await[&ACCOUNT].statuses.len(), 2);
+                assert_eq!(adapter.status(ACCOUNT).await.unwrap().state, SyncState::Connecting);
+                assert!(adapter.stop_account(ACCOUNT).await.unwrap());
+                assert_eq!(adapter.tracked_accounts().await, [] as [u64; 0]);
+            }
+        })
+        .await;
+    }
+
+    /// Nothing may begin during a shutdown.
+    #[tokio::test]
+    async fn starts_are_refused_during_a_shutdown() {
+        in_time(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let adapter = ImapAdapter::probe();
+            let start = |id| adapter.start_account(id, params_for(&listener, &[("INBOX", true)]));
+            let finish = add_busy_account(&adapter, ACCOUNT).await;
+            let _running = add_busy_account(&adapter, 8).await;
+            let mut waiting = start(ACCOUNT);
+            assert!(is_waiting(&mut waiting).await);
+
+            adapter.refuse_starts().await;
+
+            finish.send(()).unwrap();
+            for refused in [waiting.await, start(ACCOUNT).await, start(8).await] {
+                assert!(matches!(refused, Err(Error::Cancelled)), "{refused:?}");
+            }
+            assert_eq!(adapter.tracked_accounts().await, [8]);
+            assert!(!adapter.tracked.lock().await[&8].is_stopping(), "a refused start stops nothing");
+        })
+        .await;
+    }
+
+    /// The stop has nothing to do with the new sync, which nobody asked to
+    /// stop yet.
+    #[tokio::test]
+    async fn a_stop_and_a_start_at_once_both_end() {
+        for stop_first in [false, true] {
+            in_time(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let adapter = ImapAdapter::probe();
+                let finish = add_busy_account(&adapter, ACCOUNT).await;
+                let mut stop = adapter.stop_account(ACCOUNT);
+                let mut start = adapter.start_account(ACCOUNT, params_for(&listener, &[("INBOX", true)]));
+                if stop_first {
+                    assert!(is_waiting(&mut stop).await);
+                    assert!(is_waiting(&mut start).await);
+                } else {
+                    assert!(is_waiting(&mut start).await);
+                    assert!(is_waiting(&mut stop).await);
+                }
+
+                finish.send(()).unwrap();
+                let (stopped, started) = tokio::join!(stop, start);
+
+                assert_eq!(stopped.unwrap(), stop_first);
+                started.unwrap();
+                assert_eq!(adapter.status(ACCOUNT).await.unwrap().state, SyncState::Connecting);
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_that_is_slow_to_stop_does_not_hold_up_others() {
+        in_time(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let adapter = ImapAdapter::probe();
+            let _busy = add_busy_account(&adapter, ACCOUNT).await;
+            let mut stop = adapter.stop_account(ACCOUNT);
+            assert!(is_waiting(&mut stop).await);
+
+            adapter.start_account(8, params_for(&listener, &[("INBOX", true)])).await.unwrap();
+            assert_eq!(adapter.status(8).await.unwrap().state, SyncState::Connecting);
+            assert!(adapter.stop_account(8).await.unwrap());
+            assert_eq!(adapter.tracked_accounts().await, [ACCOUNT]);
+        })
+        .await;
+    }
+
+    /// The account cleanup job gives up on a stop that takes too long, and then
+    /// deletes the account's files. So that must end the tasks, not leave them
+    /// running unattended, whoever else is waiting for them.
     #[tokio::test]
     async fn abandoned_stop_still_ends_the_sync_tasks() {
-        const LIMIT: Duration = Duration::from_secs(5);
+        for others in [0, 1] {
+            in_time(async {
+                let adapter = ImapAdapter::probe();
+                let mut busy = add_busy_account(&adapter, ACCOUNT).await;
+                let mut other = adapter.stop_account(ACCOUNT);
+                if others == 1 {
+                    assert!(is_waiting(&mut other).await);
+                }
 
-        // A server that accepts connections and then says nothing, so both
-        // tasks hang in the TLS handshake, where they don't notice being
-        // cancelled.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let params = params_for(&listener, &[("INBOX", true), ("Sent", false)]);
-        let adapter = ImapAdapter::probe();
-        adapter.start_account(7, params).await.unwrap();
-        let (first, _) = tokio::time::timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
-        let (second, _) = tokio::time::timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+                let stop = tokio::time::timeout(Duration::from_millis(50), adapter.stop_account(ACCOUNT)).await;
 
-        let stop = tokio::time::timeout(Duration::from_millis(100), adapter.stop_account(7)).await;
-        assert!(stop.is_err(), "the stop should hang on the stalled server");
+                assert!(stop.is_err(), "the task is busy");
+                busy.closed().await;
+                if others == 1 {
+                    other.await.unwrap();
+                }
+                // The task's end is noticed a moment after what it held is
+                // gone.
+                while adapter.tracked_accounts().await != [] as [u64; 0] {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        }
+    }
 
-        // Each task owns its connection, so a closed connection means the task
-        // is gone.
-        tokio::time::timeout(LIMIT, async {
-            wait_for_disconnect(first).await;
-            wait_for_disconnect(second).await;
+    #[tokio::test]
+    async fn an_abandoned_start_ends_the_old_tasks_and_starts_nothing() {
+        in_time(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let adapter = ImapAdapter::probe();
+            let mut busy = add_busy_account(&adapter, ACCOUNT).await;
+
+            let start = adapter.start_account(ACCOUNT, params_for(&listener, &[("INBOX", true)]));
+            tokio::time::timeout(Duration::from_millis(50), start).await.unwrap_err();
+
+            busy.closed().await;
+            assert!(is_waiting(&mut Box::pin(listener.accept())).await);
+            assert_eq!(adapter.tracked_accounts().await, [] as [u64; 0]);
         })
-        .await
-        .expect("both sync tasks must end once the stop is abandoned");
-        assert_eq!(adapter.tracked_accounts().await, [] as [u64; 0]);
+        .await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_adapter_ends_the_sync_tasks() {
+        in_time(async {
+            let adapter = ImapAdapter::probe();
+            let mut busy = add_busy_account(&adapter, ACCOUNT).await;
+            drop(adapter);
+            busy.closed().await;
+        })
+        .await;
+    }
+
+    /// The cleanup job removes an account's files as soon as its sync has
+    /// stopped, so nothing may be saved after that.
+    #[tokio::test]
+    async fn nothing_is_saved_after_a_stop_during_a_long_check() {
+        in_time(async {
+            let (server, archive) = (TestServer::new([("Archive", 1..=100_000)]), TestArchive::default());
+            archive.set_position(1, 1, 100_000);
+            archive.set_needs_check(1);
+            let adapter = ImapAdapter::probe();
+            let mut handle = AccountHandle::new();
+            let (task_server, task_archive) = (server.clone(), archive.clone());
+            handle.spawn(|status, cancel| async move {
+                let context = SyncContext {
+                    status,
+                    cancel,
+                    ..task_archive.context()
+                };
+                let mut session = task_server.connect().await.unwrap();
+                let folder = crate::test_server::folder(1, "Archive");
+                let _ = sync_folder(&mut session, &context, &folder, &mut SyncMemory::default()).await;
+            });
+            adapter.tracked.lock().await.insert(ACCOUNT, handle.into());
+            while archive.begun().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+
+            assert!(adapter.stop_account(ACCOUNT).await.unwrap());
+
+            let begun = archive.begun();
+            assert!(begun.len() < 100_000, "the check was still running");
+            assert_eq!(archive.stored_log(), begun);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(archive.begun(), begun);
+            assert!(archive.needs_check(1));
+        })
+        .await;
     }
 }

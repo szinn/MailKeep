@@ -10,43 +10,26 @@
 //! Both share `sync_folder` (see `folder_sync`), which reads the folder's saved
 //! position itself, so that neither task holds one that is out of date, and the
 //! exponential-backoff reconnect ([`Retries`]): retry forever, and reset on
-//! success. Each reports to a [`TaskStatus`] of its own. Cancellation breaks
-//! both promptly (IDLE sends DONE then logs out).
+//! success. Each reports to a [`TaskStatus`](crate::status::TaskStatus) of its
+//! own. Cancelling the token in their [`SyncContext`] ends both at once, apart
+//! from a message being saved. The connection is just dropped, except that a
+//! parked IDLE sends `DONE` and logs out. It is no failure: it ends the task
+//! without a warning, a retry or a change of status.
 
 use std::{sync::Arc, time::Duration};
 
 use async_imap::Session;
-use chrono::Utc;
 use mk_core::{
     Error,
-    account::AccountId,
-    folder::FolderService,
     imap::{FolderConfig, ImapCredentials, ImapServerConfig},
-    ingest::IngestService,
-    message::MessageService,
-    unreadable::UnreadableMessageService,
 };
 use rustls::ClientConfig;
-use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
 use crate::{
     commands::Transport,
     connect::connect_and_login,
     folder_sync::{ConnectionState, SyncContext, SyncMemory, sync_folder},
-    status::TaskStatus,
 };
-
-/// Live handle for one tracked account's background work. To stop it cleanly,
-/// `cancel` and drain `tasks` (see `ImapAdapter::stop_account`). Dropping it
-/// aborts the tasks instead, which the account cleanup job relies on when a
-/// stop takes too long.
-pub(crate) struct AccountHandle {
-    pub cancel: CancellationToken,
-    pub tasks: JoinSet<()>,
-    /// One for each task, in a fixed order.
-    pub statuses: Vec<TaskStatus>,
-}
 
 /// Exponential-backoff delay for the n-th consecutive failure:
 /// `min(5s · 2^(n-1), 300s)`. `n` is 1-based (the first failure waits 5s).
@@ -103,6 +86,16 @@ impl From<Error> for PassFailure {
     }
 }
 
+/// Connects, unless or until the sync is cancelled.
+async fn connect_unless_cancelled<T, C, F>(connect: &C, context: &SyncContext) -> Result<Session<T>, Error>
+where
+    T: Transport,
+    C: Fn() -> F + Send + Sync,
+    F: Future<Output = Result<Session<T>, Error>> + Send,
+{
+    context.cancel.run_until_cancelled(connect()).await.unwrap_or(Err(Error::Cancelled))
+}
+
 /// Poll-sync an account's folders on its own connection.
 ///
 /// Runs an initial pass immediately, then loops: a pass over each polled folder
@@ -110,55 +103,37 @@ impl From<Error> for PassFailure {
 /// successful pass it waits `poll_interval`; if connecting or any folder failed
 /// it waits as long as [`Retries`] says and reconnects, retrying forever. After
 /// several consecutive failures the task's status becomes
-/// `Error` ([`TaskStatus::failed`]); a successful pass resets the counters and
+/// `Error` ([`TaskStatus::failed`](crate::status::TaskStatus::failed)); a successful pass resets the counters and
 /// restores `Idle`. The decrypted credentials live in `creds` and are dropped
 /// when this future ends.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn poll_task(
-    account_id: AccountId,
-    account_label: String,
+    context: SyncContext,
     server: ImapServerConfig,
     creds: ImapCredentials,
-    folders_cfg: Vec<FolderConfig>,
-    poll_interval: Duration,
-    ingest: Arc<dyn IngestService>,
-    folders: Arc<dyn FolderService>,
-    messages: Arc<dyn MessageService>,
-    unreadable: Arc<dyn UnreadableMessageService>,
     tls: Arc<ClientConfig>,
-    status: TaskStatus,
-    cancel: CancellationToken,
+    folders: Vec<FolderConfig>,
+    poll_interval: Duration,
 ) {
-    if folders_cfg.is_empty() {
+    if folders.is_empty() {
         return;
     }
 
-    let context = SyncContext {
-        account_id,
-        account_label,
-        ingest,
-        folders,
-        messages,
-        unreadable,
-        clock: Arc::new(Utc::now),
-        status,
-    };
     let (mut memory, mut retries) = (SyncMemory::default(), Retries::default());
 
     loop {
         let connect = || connect_and_login(&server, &creds, tls.clone());
-        let wait = poll_pass(connect, &context, &folders_cfg, poll_interval, &mut memory, &mut retries, &cancel).await;
-
-        // Cancellation-aware wait before the next pass.
+        let Some(wait) = poll_pass(connect, &context, &folders, poll_interval, &mut memory, &mut retries).await else {
+            break;
+        };
         tokio::select! {
-            () = cancel.cancelled() => break,
+            () = context.cancel.cancelled() => break,
             () = tokio::time::sleep(wait) => {}
         }
     }
 }
 
 /// One pass of the poll task, with its status. Returns how long to wait before
-/// the next.
+/// the next, or `None` if the task was cancelled.
 async fn poll_pass<T, C, F>(
     connect: C,
     context: &SyncContext,
@@ -166,36 +141,28 @@ async fn poll_pass<T, C, F>(
     poll_interval: Duration,
     memory: &mut SyncMemory,
     retries: &mut Retries,
-    cancel: &CancellationToken,
-) -> Duration
+) -> Option<Duration>
 where
     T: Transport,
     C: Fn() -> F + Send + Sync,
     F: Future<Output = Result<Session<T>, Error>> + Send,
 {
     context.status.connecting().await;
-    match sync_all(connect, context, folders, memory, cancel).await {
+    match sync_all(connect, context, folders, memory).await {
         Ok(()) => {
             retries.completed();
             context.status.completed().await;
-            poll_interval
+            Some(poll_interval)
         }
+        Err(PassFailure { error: Error::Cancelled, .. }) => None,
         Err(PassFailure { error, progressed }) => {
             let wait = retries.failed(progressed);
             let failures = retries.failures;
             tracing::warn!(account = %context.account_label, failures, %error, "poll pass failed");
             context.status.failed(&error, failures).await;
-            wait
+            Some(wait)
         }
     }
-}
-
-/// Why the IDLE task is done with a connection, other than a failure.
-enum IdleEnd {
-    Cancelled,
-    /// It closed on an unreadable message that was tried again. The folder is
-    /// up to date, so this isn't a failure, but IDLE needs a new connection.
-    ConnectionUsedUp,
 }
 
 /// IDLE-sync the single `idle_enabled` folder on its own dedicated connection.
@@ -209,43 +176,19 @@ enum IdleEnd {
 ///
 /// Connection/protocol failures reconnect with the shared exponential backoff
 /// ([`Retries`]); after several consecutive failures the task's status
-/// becomes `Error` ([`TaskStatus::failed`]), though retries continue, and a
+/// becomes `Error` ([`TaskStatus::failed`](crate::status::TaskStatus::failed)), though retries continue, and a
 /// complete fetch resets the counters. The decrypted credentials in `creds`
 /// drop when this future ends.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn idle_task(
-    account_id: AccountId,
-    account_label: String,
-    server: ImapServerConfig,
-    creds: ImapCredentials,
-    folder: FolderConfig,
-    ingest: Arc<dyn IngestService>,
-    folders: Arc<dyn FolderService>,
-    messages: Arc<dyn MessageService>,
-    unreadable: Arc<dyn UnreadableMessageService>,
-    tls: Arc<ClientConfig>,
-    status: TaskStatus,
-    cancel: CancellationToken,
-) {
-    let context = SyncContext {
-        account_id,
-        account_label,
-        ingest,
-        folders,
-        messages,
-        unreadable,
-        clock: Arc::new(Utc::now),
-        status,
-    };
+pub(crate) async fn idle_task(context: SyncContext, server: ImapServerConfig, creds: ImapCredentials, tls: Arc<ClientConfig>, folder: FolderConfig) {
     let (mut memory, mut retries) = (SyncMemory::default(), Retries::default());
 
-    while !cancel.is_cancelled() {
+    while !context.cancel.is_cancelled() {
         let connect = || connect_and_login(&server, &creds, tls.clone());
-        let Some(wait) = idle_pass(connect, &context, &folder, &mut memory, &mut retries, &cancel).await else {
+        let Some(wait) = idle_pass(connect, &context, &folder, &mut memory, &mut retries).await else {
             break;
         };
         tokio::select! {
-            () = cancel.cancelled() => break,
+            () = context.cancel.cancelled() => break,
             () = tokio::time::sleep(wait) => {}
         }
     }
@@ -253,27 +196,20 @@ pub(crate) async fn idle_task(
 
 /// One connection of the IDLE task, with its status. Returns how long to wait
 /// before the next, or `None` if the task was cancelled.
-async fn idle_pass<T, C, F>(
-    connect: C,
-    context: &SyncContext,
-    folder: &FolderConfig,
-    memory: &mut SyncMemory,
-    retries: &mut Retries,
-    cancel: &CancellationToken,
-) -> Option<Duration>
+async fn idle_pass<T, C, F>(connect: C, context: &SyncContext, folder: &FolderConfig, memory: &mut SyncMemory, retries: &mut Retries) -> Option<Duration>
 where
     T: Transport,
     C: Fn() -> F + Send + Sync,
     F: Future<Output = Result<Session<T>, Error>> + Send,
 {
     context.status.connecting().await;
-    let outcome = match connect().await {
-        Ok(session) => idle_on(session, context, folder, memory, retries, cancel).await,
+    let outcome = match connect_unless_cancelled(&connect, context).await {
+        Ok(session) => idle_on(session, context, folder, memory, retries).await,
         Err(e) => Err(e.into()),
     };
     match outcome {
-        Ok(IdleEnd::Cancelled) => None,
-        Ok(IdleEnd::ConnectionUsedUp) => Some(backoff_delay(0)),
+        Ok(()) => Some(backoff_delay(0)),
+        Err(PassFailure { error: Error::Cancelled, .. }) => None,
         Err(PassFailure { error, progressed }) => {
             let wait = retries.failed(progressed);
             let failures = retries.failures;
@@ -286,25 +222,23 @@ where
 
 /// One connection's lifetime: loops fetch→IDLE→fetch until cancelled or a
 /// reconnect is needed. Resets `retries` after each complete fetch.
+///
+/// Returns `Ok` if the connection closed on an unreadable message that was
+/// tried again. The folder is up to date, so this isn't a failure, but IDLE
+/// needs a new connection.
 async fn idle_on<T: Transport>(
     mut session: Session<T>,
     context: &SyncContext,
     folder: &FolderConfig,
     memory: &mut SyncMemory,
     retries: &mut Retries,
-    cancel: &CancellationToken,
-) -> Result<IdleEnd, PassFailure> {
+) -> Result<(), PassFailure> {
     // Longest a single IDLE may sit before we DONE and re-issue it. RFC 2177
     // advises ≤29 minutes to avoid being logged off by inactivity timeouts.
     const IDLE_TIMEOUT: Duration = Duration::from_mins(29);
 
     loop {
-        if cancel.is_cancelled() {
-            let _ = session.logout().await;
-            return Ok(IdleEnd::Cancelled);
-        }
-
-        let connection = sync_folder(&mut session, context, folder, memory).await.map_err(|failure| PassFailure {
+        let synced = sync_folder(&mut session, context, folder, memory).await.map_err(|failure| PassFailure {
             error: failure.error,
             progressed: failure.progressed,
         })?;
@@ -314,14 +248,24 @@ async fn idle_on<T: Transport>(
         retries.completed();
         context.status.completed().await;
 
-        if connection != ConnectionState::Ready {
-            return Ok(IdleEnd::ConnectionUsedUp);
+        if synced.connection != ConnectionState::Ready {
+            return Ok(());
+        }
+
+        // Mail that arrived during the check for skipped mail would wait until
+        // something else ends the IDLE. The check never runs twice, so this
+        // can't go on forever.
+        if synced.check_finished {
+            continue;
         }
 
         // Enter IDLE. `idle()` consumes the session; `done()` returns
         // it.
         let mut handle = session.idle();
-        handle.init().await.map_err(|e| Error::Infrastructure(format!("IMAP IDLE init failed: {e}")))?;
+        let entered = context.cancel.run_until_cancelled(handle.init()).await;
+        entered
+            .ok_or(Error::Cancelled)?
+            .map_err(|e| Error::Infrastructure(format!("IMAP IDLE init failed: {e}")))?;
 
         // `wait_with_timeout` borrows `handle` mutably (the future is
         // `+ '_`), so the future and stop source must be dropped before
@@ -338,20 +282,31 @@ async fn idle_on<T: Transport>(
                     }
                     false
                 }
-                () = cancel.cancelled() => true,
+                () = context.cancel.cancelled() => true,
             };
             drop(stop);
             cancelled
         };
 
-        // Recover the session by sending DONE.
-        session = handle.done().await.map_err(|e| Error::Infrastructure(format!("IMAP IDLE done failed: {e}")))?;
-
+        // The connection is quiet and probably works, so say goodbye. It
+        // doesn't matter if that fails.
         if cancelled {
-            let _ = session.logout().await;
-            return Ok(IdleEnd::Cancelled);
+            let goodbye = async {
+                if let Ok(mut session) = handle.done().await {
+                    let _ = session.logout().await;
+                }
+            };
+            let _ = tokio::time::timeout(context.limits.goodbye, goodbye).await;
+            return Err(Error::Cancelled.into());
         }
-        // Otherwise loop: re-SELECT + fetch + re-enter IDLE.
+
+        // Recover the session by sending DONE.
+        let left = context.cancel.run_until_cancelled(handle.done()).await;
+        session = left
+            .ok_or(Error::Cancelled)?
+            .map_err(|e| Error::Infrastructure(format!("IMAP IDLE done failed: {e}")))?;
+
+        // Loop: re-SELECT + fetch + re-enter IDLE.
     }
 }
 
@@ -361,29 +316,27 @@ async fn idle_on<T: Transport>(
 /// the first folder's error. If a folder used up the connection, the remaining
 /// folders get a new one. If that can't be had, the pass ends there, so that a
 /// server refusing connections isn't asked once per folder.
-async fn sync_all<T, C, F>(
-    connect: C,
-    context: &SyncContext,
-    folders: &[FolderConfig],
-    memory: &mut SyncMemory,
-    cancel: &CancellationToken,
-) -> Result<(), PassFailure>
+///
+/// If cancelled, the pass ends with [`Error::Cancelled`], whatever failed
+/// before.
+async fn sync_all<T, C, F>(connect: C, context: &SyncContext, folders: &[FolderConfig], memory: &mut SyncMemory) -> Result<(), PassFailure>
 where
     T: Transport,
     C: Fn() -> F + Send + Sync,
     F: Future<Output = Result<Session<T>, Error>> + Send,
 {
     let account = context.account_label.as_str();
-    let mut session = Some(connect().await?);
+    let mut session = Some(connect_unless_cancelled(&connect, context).await?);
     let (mut first_error, mut progressed) = (None, true);
     for folder in folders {
-        if cancel.is_cancelled() {
-            break;
+        if context.cancel.is_cancelled() {
+            return Err(Error::Cancelled.into());
         }
         let mut current = match session.take() {
             Some(session) => session,
-            None => match connect().await {
+            None => match connect_unless_cancelled(&connect, context).await {
                 Ok(session) => session,
+                Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
                 Err(e) => {
                     tracing::warn!(account, error = %e, "could not reconnect for the remaining folders");
                     first_error.get_or_insert(e);
@@ -393,8 +346,8 @@ where
             },
         };
         match sync_folder(&mut current, context, folder, memory).await {
-            Ok(connection) => {
-                if connection == ConnectionState::Ready {
+            Ok(synced) => {
+                if synced.connection == ConnectionState::Ready {
                     session = Some(current);
                 }
             }
@@ -403,6 +356,7 @@ where
                     session = Some(current);
                 }
                 match failure.error {
+                    Error::Cancelled => return Err(Error::Cancelled.into()),
                     // Gone from the server: nothing is wrong with the account.
                     Error::FolderNotFound(path) => {
                         tracing::warn!(account, folder = %path, "folder no longer exists on server; skipping");
@@ -418,7 +372,7 @@ where
     }
     // Best-effort logout; failure here is benign.
     if let Some(mut session) = session
-        && let Err(e) = session.logout().await
+        && let Some(Err(e)) = context.cancel.run_until_cancelled(session.logout()).await
     {
         tracing::debug!(account, ?e, "IMAP logout failed after poll pass");
     }
@@ -427,12 +381,14 @@ where
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
     use mk_core::{ErrorKind, imap::SyncState};
+    use tokio::io::DuplexStream;
 
     use super::*;
     use crate::{
         status::account_status,
-        test_server::{Command, Folders, Reply, TestArchive, TestServer, folder, hang_up_after, in_time, message},
+        test_server::{Command, Folders, Logs, Reply, TestArchive, TestServer, cancel_when_idle, folder, hang_up_after, in_time, message, stall_on},
     };
 
     #[test]
@@ -459,8 +415,7 @@ mod tests {
     async fn pass(server: &TestServer, archive: &TestArchive) -> Result<(), Error> {
         let folders = [folder(1, "Archive"), folder(2, "Drafts"), folder(3, "Sent")];
         let context = archive.context();
-        let (mut memory, cancel) = (SyncMemory::default(), CancellationToken::new());
-        let pass = in_time(sync_all(|| server.connect(), &context, &folders, &mut memory, &cancel)).await;
+        let pass = in_time(sync_all(|| server.connect(), &context, &folders, &mut SyncMemory::default())).await;
         pass.map_err(|failure| failure.error)
     }
 
@@ -618,9 +573,8 @@ mod tests {
         }
 
         async fn pass(&mut self) -> Result<(), Error> {
-            let cancel = CancellationToken::new();
             let connect = || self.server.connect();
-            let pass = in_time(sync_all(connect, &self.context, &self.folders, &mut self.memory, &cancel)).await;
+            let pass = in_time(sync_all(connect, &self.context, &self.folders, &mut self.memory)).await;
             pass.map_err(|failure| failure.error)
         }
 
@@ -759,7 +713,7 @@ mod tests {
             }
             limited(folders, command)
         });
-        let (context, cancel) = (archive.context(), CancellationToken::new());
+        let context = archive.context();
         let folder = folder(1, "Archive");
         let (mut memory, mut retries) = (SyncMemory::default(), Retries::default());
 
@@ -767,7 +721,7 @@ mod tests {
         let mut idled = 0;
         for _ in 0..20 {
             let session = server.connect().await.unwrap();
-            let result = in_time(idle_on(session, &context, &folder, &mut memory, &mut retries, &cancel)).await;
+            let result = in_time(idle_on(session, &context, &folder, &mut memory, &mut retries)).await;
             idled += u32::from(result.err().unwrap().error.to_string().contains("IDLE"));
             if idled == 3 {
                 break;
@@ -790,9 +744,9 @@ mod tests {
             if idle {
                 server.script(|_, command| (command.text == "IDLE").then(|| Reply::close("")));
                 let session = server.connect().await.unwrap();
-                let (context, cancel) = (archive.context(), CancellationToken::new());
+                let context = archive.context();
                 let (folder, mut memory, mut retries) = (folder(1, "Archive"), SyncMemory::default(), Retries::default());
-                let result = in_time(idle_on(session, &context, &folder, &mut memory, &mut retries, &cancel)).await;
+                let result = in_time(idle_on(session, &context, &folder, &mut memory, &mut retries)).await;
                 assert!(result.err().unwrap().error.to_string().contains("IDLE"));
             } else {
                 Polling::new(&server, &archive).pass().await.unwrap();
@@ -830,6 +784,197 @@ mod tests {
         assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (false, true, true));
     }
 
+    // --- Cancelling ---
+
+    /// Runs a pass over Archive, Drafts and Sent, or Archive alone with IDLE,
+    /// that is cancelled. The task has failed 4 times before, so one more
+    /// failure would show. Returns the commands the server got.
+    async fn cancelled_pass<T: Transport, F: Future<Output = Result<Session<T>, Error>> + Send>(
+        idle: bool,
+        server: &TestServer,
+        context: &SyncContext,
+        connect: impl Fn() -> F + Send + Sync,
+    ) -> Vec<String> {
+        let folders = [folder(1, "Archive"), folder(2, "Drafts"), folder(3, "Sent")];
+        let (mut memory, mut retries) = (SyncMemory::default(), Retries::default());
+        for failures in 1..=4 {
+            retries.failed(false);
+            context.status.failed(&Error::Infrastructure("lost".into()), failures).await;
+        }
+        let (logs, _guard) = Logs::capture();
+
+        let wait = if idle {
+            in_time(idle_pass(connect, context, &folders[0], &mut memory, &mut retries)).await
+        } else {
+            in_time(poll_pass(connect, context, &folders, POLL_INTERVAL, &mut memory, &mut retries)).await
+        };
+
+        assert!(context.cancel.is_cancelled());
+        assert_eq!(wait, None, "a cancelled task doesn't go on");
+        assert!(matches!(retries.failures, 0 | 4), "cancelling is no failure");
+        let status = account_status(std::slice::from_ref(&context.status)).await;
+        assert_ne!(status.state, SyncState::Error);
+        assert_eq!(status.last_error.as_deref(), Some("Infrastructure error: lost"));
+        assert_eq!(logs.with("WARN"), [] as [String; 0]);
+        server.take_commands()
+    }
+
+    /// Also stands for the TLS handshake and signing in, which are part of the
+    /// same step.
+    #[tokio::test]
+    async fn cancelling_ends_a_stalled_connection_attempt() {
+        for idle in [false, true] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            let context = archive.context();
+
+            let connect = || async {
+                context.cancel.cancel();
+                std::future::pending::<Result<Session<DuplexStream>, Error>>().await
+            };
+            let commands = cancelled_pass(idle, &server, &context, connect).await;
+
+            assert_eq!(commands, [] as [String; 0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_ends_a_stalled_reconnect() {
+        let (server, archive) = (three_folders(), TestArchive::default());
+        archive.add_unreadable(1, 1, 3, Utc::now() - chrono::Duration::hours(2)).await;
+        server.script(|_, command| (command.is_fetch() && command.uids.contains(&3)).then(|| Reply::close("")));
+        let context = archive.context();
+
+        let commands = cancelled_pass(false, &server, &context, || async {
+            if server.connections() == 1 {
+                context.cancel.cancel();
+                std::future::pending::<()>().await;
+            }
+            server.connect().await
+        })
+        .await;
+
+        assert!(archive.synced(1));
+        assert!(!commands.iter().any(|command| command == "SELECT \"Drafts\""));
+    }
+
+    /// The connection is dropped, without waiting for the server's goodbye.
+    #[tokio::test]
+    async fn cancelling_a_command_ends_the_pass_at_once() {
+        for (idle, stalled) in [(false, "SELECT \"Drafts\""), (true, "UID FETCH 1:5 ")] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            let context = archive.context();
+            server.script(stall_on(stalled, &context.cancel));
+
+            let commands = cancelled_pass(idle, &server, &context, || server.connect()).await;
+
+            assert!(commands.last().unwrap().starts_with(stalled), "{commands:?}");
+            assert_eq!((archive.synced(1), archive.synced(2)), (!idle, false));
+            assert_eq!(server.connections(), 1);
+        }
+    }
+
+    /// The pass was complete.
+    #[tokio::test]
+    async fn cancelling_ends_a_stalled_logout() {
+        let (server, archive) = (three_folders(), TestArchive::default());
+        let context = archive.context();
+        server.script(stall_on("LOGOUT", &context.cancel));
+
+        let folders = [folder(1, "Archive")];
+        in_time(sync_all(|| server.connect(), &context, &folders, &mut SyncMemory::default()))
+            .await
+            .unwrap();
+
+        assert!(context.cancel.is_cancelled());
+        assert!(archive.synced(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_parked_idle_says_goodbye() {
+        let (server, archive) = (three_folders(), TestArchive::default());
+        let context = archive.context();
+        cancel_when_idle(&context.cancel);
+
+        let commands = cancelled_pass(true, &server, &context, || server.connect()).await;
+
+        assert_eq!(commands[commands.len() - 3..], ["IDLE", "DONE", "LOGOUT"]);
+    }
+
+    /// Entering IDLE, and leaving it for new mail.
+    #[tokio::test]
+    async fn cancelling_ends_a_stalled_change_to_or_from_idle() {
+        for stalled in ["IDLE", "DONE"] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            let context = archive.context();
+            let mut stall = stall_on(stalled, &context.cancel);
+            server.script(move |folders, command| {
+                let new_mail = || (command.text == "IDLE").then(|| Reply::stall("+ idling\r\n* 6 EXISTS\r\n"));
+                stall(folders, command).or_else(new_mail)
+            });
+
+            let commands = cancelled_pass(true, &server, &context, || server.connect()).await;
+
+            assert_eq!(commands.last().unwrap(), stalled);
+        }
+    }
+
+    /// The server doesn't answer the goodbye, or hangs up on it.
+    #[tokio::test(start_paused = true)]
+    async fn a_goodbye_is_limited_and_cannot_fail() {
+        for (command, close) in [("DONE", false), ("LOGOUT", false), ("DONE", true), ("LOGOUT", true)] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            let context = archive.context();
+            cancel_when_idle(&context.cancel);
+            server.script(move |_, received| (received.text == command).then(|| if close { Reply::close("") } else { Reply::stall("") }));
+
+            let commands = cancelled_pass(true, &server, &context, || server.connect()).await;
+
+            assert_eq!(commands.last().unwrap(), command);
+        }
+    }
+
+    // --- Mail that arrives during the check for skipped mail ---
+
+    /// It would otherwise wait until something else ends the IDLE.
+    #[tokio::test]
+    async fn a_finished_check_is_followed_by_one_more_sync_before_idle() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+        archive.set_position(1, 1, 5);
+        archive.set_needs_check(1);
+        server.script(|folders, command| {
+            if command.text == "UID SEARCH UID 1:5" {
+                folders.get_mut("Archive").unwrap().insert(6);
+            }
+            (command.text == "IDLE").then(|| Reply::close(""))
+        });
+
+        Task::new(true, &server, &archive, &["Archive"]).pass().await;
+
+        assert!(!archive.needs_check(1));
+        assert_eq!(archive.stored(1), uids(1..=6));
+        let commands = server.take_commands();
+        assert_eq!(commands.iter().filter(|command| command.starts_with("SELECT")).count(), 2);
+        assert_eq!(commands.last().unwrap(), "IDLE");
+    }
+
+    /// A server that always warns would never get to IDLE.
+    #[tokio::test]
+    async fn an_unfinished_check_is_not_followed_by_another_sync() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+        archive.set_position(1, 1, 5);
+        archive.set_needs_check(1);
+        server.script(|_, command| match command.text.as_str() {
+            "UID SEARCH UID 1:5" => Some(Reply::tagged("* NO index damaged\r\n* SEARCH\r\n", "OK")),
+            "IDLE" => Some(Reply::close("")),
+            _ => None,
+        });
+
+        Task::new(true, &server, &archive, &["Archive"]).pass().await;
+
+        assert!(archive.needs_check(1));
+        assert_eq!(server.take_commands(), ["SELECT \"Archive\"", "UID SEARCH UID 1:5", "IDLE"]);
+    }
+
     // --- How soon a failing task tries again ---
 
     const POLL_INTERVAL: Duration = Duration::from_hours(1);
@@ -859,12 +1004,14 @@ mod tests {
 
         /// Returns how many seconds the task would wait, and its state.
         async fn pass(&mut self) -> (u64, SyncState) {
-            let (cancel, connect) = (CancellationToken::new(), || self.server.connect());
+            let connect = || self.server.connect();
             let (context, memory, retries) = (&self.context, &mut self.memory, &mut self.retries);
             let wait = if self.idle {
-                in_time(idle_pass(connect, context, &self.folders[0], memory, retries, &cancel)).await.unwrap()
+                in_time(idle_pass(connect, context, &self.folders[0], memory, retries)).await.unwrap()
             } else {
-                in_time(poll_pass(connect, context, &self.folders, POLL_INTERVAL, memory, retries, &cancel)).await
+                in_time(poll_pass(connect, context, &self.folders, POLL_INTERVAL, memory, retries))
+                    .await
+                    .unwrap()
             };
             let status = account_status(std::slice::from_ref(&self.context.status)).await;
             (wait.as_secs(), status.state)

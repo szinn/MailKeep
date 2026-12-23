@@ -35,9 +35,20 @@ pub trait AccountRepository: Send + Sync {
     async fn update(&self, transaction: &dyn Transaction, account: Account) -> Result<Account, Error>;
 
     /// System write — sets status (and optionally last_error). Bypasses the
-    /// version check because this is called by the sync loop and must not
-    /// contend with user form edits. Bumps version on commit.
+    /// version check because this must not contend with user form edits. Bumps
+    /// version on commit.
     async fn set_status(&self, transaction: &dyn Transaction, account_id: AccountId, status: AccountStatus, last_error: Option<String>) -> Result<(), Error>;
+
+    /// [`Self::set_status`], but only if the account exists and is enabled.
+    /// Returns whether it is. Used by syncs, which may end just after their
+    /// account was disabled or deleted.
+    async fn set_status_if_enabled(
+        &self,
+        transaction: &dyn Transaction,
+        account_id: AccountId,
+        status: AccountStatus,
+        last_error: Option<String>,
+    ) -> Result<bool, Error>;
 
     /// System write — sets enabled flag without version check. Bumps version.
     async fn set_enabled(&self, transaction: &dyn Transaction, account_id: AccountId, enabled: bool) -> Result<(), Error>;

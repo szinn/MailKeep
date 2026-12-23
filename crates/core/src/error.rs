@@ -68,6 +68,11 @@ pub enum Error {
     #[error("Not found: folder \"{0}\" is no longer in the database")]
     FolderRowNotFound(String),
 
+    /// The work was told to stop before it was done. Not a failure: it says
+    /// nothing about the server, a message or the account.
+    #[error("Cancelled")]
+    Cancelled,
+
     #[error("Frontend error: {0}")]
     FrontendError(String),
 
@@ -103,7 +108,8 @@ impl Error {
             | Self::CryptoError(_)
             | Self::DecryptionFailed
             | Self::CredentialsDeserialize(_)
-            | Self::Unimplemented(_) => ErrorKind::Internal,
+            | Self::Unimplemented(_)
+            | Self::Cancelled => ErrorKind::Internal,
             Self::StorageUnavailable(_) => ErrorKind::ServiceUnavailable,
             Self::BlobNotFound { .. } | Self::FolderNotFound(_) | Self::FolderRowNotFound(_) => ErrorKind::NotFound,
             Self::RepositoryError(e) => e.kind(),

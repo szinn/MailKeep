@@ -95,7 +95,8 @@ impl ImapPort for NopImapPort {
     async fn start_account(&self, _account_id: AccountId, _params: ImapConnectionParams) -> Result<(), Error> {
         Err(Error::Unimplemented("NopImapPort::start_account"))
     }
-    async fn stop_account(&self, _account_id: AccountId) -> Result<(), Error> {
+    async fn refuse_starts(&self) {}
+    async fn stop_account(&self, _account_id: AccountId) -> Result<bool, Error> {
         Err(Error::Unimplemented("NopImapPort::stop_account"))
     }
     async fn status(&self, _account_id: AccountId) -> Result<SyncStatus, Error> {

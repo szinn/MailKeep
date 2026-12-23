@@ -152,11 +152,16 @@ impl Pass<'_> {
             if let Err(failure) = result {
                 match saved {
                     Ok(()) => self.position = reached,
+                    // Its account may have been deleted, which is why it stops.
+                    Err(e) if matches!(failure.error, Error::Cancelled) => {
+                        tracing::debug!(account = %context.account_label, folder = %folder.path, error = %e, "could not save the sync position of a stopped sync");
+                    }
                     Err(e) => tracing::warn!(account = %context.account_label, folder = %folder.path, error = %e, "could not save the sync position"),
                 }
                 // Also when the server only refused the rest: if it limits each
                 // connection, asking for the whole batch again would use up the
-                // next one on the same messages. `Unread` is our own failure.
+                // next one on the same messages. `Unread` isn't the server's
+                // doing.
                 if failure.connection != ConnectionState::Unread && how == Fetch::Together {
                     self.memory.one_at_a_time.insert((folder.id, uidvalidity), uids[0]..=uids[size - 1]);
                 }
@@ -172,7 +177,7 @@ impl Pass<'_> {
     /// first. Returns how many arrived, and the state of the connection.
     ///
     /// The server failing again is no reason to fail the pass. Only a failure
-    /// of our own is, such as a full disk.
+    /// of our own is, such as a full disk, or being cancelled.
     pub(super) async fn try_again<T: Transport>(
         &mut self,
         session: &mut Session<T>,
@@ -191,7 +196,9 @@ impl Pass<'_> {
             let mut batch = Batch::new(self, &uids);
             let failure = match batch.fetch_one(session, uid).await {
                 Ok(refusal) => refusal,
-                Err(failure) if failure.connection == ConnectionState::Unread => return Err(failure),
+                // If the message was stored all the same, its record goes
+                // first.
+                Err(failure) if failure.connection == ConnectionState::Unread && !batch.accounted.contains(&uid) => return Err(failure),
                 Err(failure) => Some(failure),
             };
             arrived += batch.stored.len();
@@ -212,8 +219,10 @@ impl Pass<'_> {
                 connection,
                 progressed: false,
             })?;
-            if connection == ConnectionState::Closed {
-                return Ok((arrived, connection));
+            match failure {
+                Some(failure) if connection == ConnectionState::Unread => return Err(failure),
+                _ if connection == ConnectionState::Closed => return Ok((arrived, connection)),
+                _ => {}
             }
         }
         Ok((arrived, ConnectionState::Ready))
@@ -429,7 +438,7 @@ impl<'p, 'a> Batch<'p, 'a> {
             } else {
                 1
             };
-            let found = commands::uid_search_some(session, first, last)
+            let found = commands::uid_search_some(session, &self.pass.context.cancel, first, last)
                 .await
                 .map_err(|e| SyncFailure::from_command(&self.pass.folder.path, "UID SEARCH", &e))?;
             // A server that limits its answers lists the highest UIDs.
@@ -443,7 +452,7 @@ impl<'p, 'a> Batch<'p, 'a> {
     async fn arrives<T: Transport>(&mut self, session: &mut Session<T>, uid: u32) -> Result<bool, SyncFailure> {
         let mut arrived = false;
         let result = async {
-            let mut messages = commands::uid_fetch(session, uid, uid).await?;
+            let mut messages = commands::uid_fetch(session, &self.pass.context.cancel, uid, uid).await?;
             while let Some(message) = messages.next().await? {
                 arrived |= message.uid == uid;
             }
@@ -454,7 +463,7 @@ impl<'p, 'a> Batch<'p, 'a> {
         if arrived {
             self.pass.arrived(uid);
             self.pass.good_check = Some(uid);
-        } else {
+        } else if !matches!(result, Err(CommandError::Cancelled)) {
             *self.pass.memory.failed_checks.entry(key).or_default() += 1;
         }
         match result {
@@ -474,7 +483,7 @@ impl<'p, 'a> Batch<'p, 'a> {
     async fn store_range<T: Transport>(&mut self, session: &mut Session<T>, first: u32, last: u32) -> Result<Option<CommandError>, SyncFailure> {
         let (context, folder) = (self.pass.context, self.pass.folder);
         let failed = |e| SyncFailure::from_command(&folder.path, &format!("UID FETCH {first}:{last}"), &e);
-        let mut messages = commands::uid_fetch(session, first, last).await.map_err(failed)?;
+        let mut messages = commands::uid_fetch(session, &context.cancel, first, last).await.map_err(failed)?;
         loop {
             let message = match messages.next().await {
                 Ok(Some(message)) => message,
@@ -521,7 +530,7 @@ impl<'p, 'a> Batch<'p, 'a> {
         };
         // Here "not found" lets the position move, so there must be no doubt
         // about it.
-        let existing = commands::uid_search(session, *first, Some(*last))
+        let existing = commands::uid_search(session, &self.pass.context.cancel, *first, Some(*last))
             .await
             .and_then(|found| found.doubt.map_or(Ok(found.uids), |doubt| Err(CommandError::Failed(doubt))))
             .map_err(|e| SyncFailure::from_command(&self.pass.folder.path, "UID SEARCH", &e))?;
@@ -535,15 +544,100 @@ mod tests {
     use std::ops::RangeInclusive;
 
     use chrono::{DateTime, Utc};
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
         folder_sync::tests::{
             REFUSED, REFUSED_ERROR, archive_server, assert_complete, assert_only_100_is_missing, assert_stopped_at, close_at, fetched, on_fetch, sync, sync_at,
-            sync_with, uids,
+            sync_cancelled, sync_with, uids,
         },
-        test_server::{Command, Folders, Reply, TestArchive, TestServer, message},
+        test_server::{Command, Folders, Reply, TestArchive, TestServer, message, stall_on},
     };
+
+    // --- Cancelling ---
+
+    /// The connection closed on message 100 before, so one more failure would
+    /// record it. Cancelling isn't one, while asking for it or while checking
+    /// that the server sends mail.
+    #[tokio::test]
+    async fn cancelling_twice_on_a_message_records_nothing() {
+        for command in ["UID FETCH 100 ", "UID FETCH 99 "] {
+            let (server, archive, mut memory) = (archive_server(), TestArchive::default(), SyncMemory::default());
+            server.script(close_at(100));
+            for _ in 0..2 {
+                sync(&server, &archive, &mut memory).await.unwrap_err();
+            }
+            assert_eq!(memory.closed_on, [((1, 1, 100), 1)].into());
+
+            for _ in 0..2 {
+                let cancel = CancellationToken::new();
+                server.script(stall_on(command, &cancel));
+                sync_cancelled(&server, &archive, &mut memory, &cancel).await;
+            }
+
+            assert_eq!(archive.unreadable(), []);
+            assert_eq!(memory.closed_on, [((1, 1, 100), 1)].into());
+            assert!(memory.failed_checks.is_empty());
+            assert_eq!(archive.position(1), 99);
+            server.script(|_, _| None);
+            sync(&server, &archive, &mut memory).await.unwrap();
+            assert_complete(&archive);
+        }
+    }
+
+    /// Message 1 was left out twice, which means nothing until the check that
+    /// follows.
+    #[tokio::test]
+    async fn cancelling_records_no_refused_message() {
+        let (server, archive, cancel) = (archive_server(), TestArchive::default(), CancellationToken::new());
+        archive.cancel_during(2, &cancel);
+        let mut fetches = 0;
+        server.script(move |_, command| {
+            fetches += u32::from(command.is_fetch());
+            (command.is_fetch() && fetches <= 2).then(|| Reply::tagged("", "OK"))
+        });
+
+        sync_cancelled(&server, &archive, &mut SyncMemory::default(), &cancel).await;
+
+        assert_eq!(archive.stored_log(), [2]);
+        assert_eq!(archive.unreadable(), []);
+        assert_eq!(archive.position(1), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_does_not_lengthen_the_wait_of_a_due_message() {
+        let (server, archive, now) = (archive_server(), TestArchive::default(), Utc::now());
+        let mut memory = SyncMemory::default();
+        archive.set_position(1, 1, 400);
+        archive.add_unreadable(1, 1, 100, now - hours(2)).await;
+        let before = archive.unreadable();
+
+        for _ in 0..2 {
+            let cancel = CancellationToken::new();
+            server.script(stall_on("UID FETCH 100 ", &cancel));
+            sync_cancelled(&server, &archive, &mut memory, &cancel).await;
+        }
+
+        assert_eq!(archive.unreadable(), before);
+    }
+
+    /// Its record goes with it. The next due message isn't asked for.
+    #[tokio::test]
+    async fn a_due_message_saved_while_cancelling_loses_its_record() {
+        let (server, archive, now, cancel) = (archive_server(), TestArchive::default(), Utc::now(), CancellationToken::new());
+        archive.set_position(1, 1, 400);
+        archive.add_unreadable(1, 1, 100, now - hours(3)).await;
+        archive.add_unreadable(1, 1, 101, now - hours(2)).await;
+        archive.cancel_during(100, &cancel);
+
+        sync_cancelled(&server, &archive, &mut SyncMemory::default(), &cancel).await;
+
+        assert_eq!(archive.stored_log(), [100]);
+        assert_eq!(archive.unreadable_uids(), [101]);
+        assert_eq!(archive.unreadable()[0].attempts, 1);
+        assert_eq!(fetched(&server), ["100"]);
+    }
 
     // --- Unreadable messages ---
 

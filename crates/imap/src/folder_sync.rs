@@ -24,6 +24,7 @@ use mk_core::{
     message::MessageService,
     unreadable::{UnreadableMessage, UnreadableMessageService},
 };
+use tokio_util::sync::CancellationToken;
 
 use self::{
     batch::{FIRST_UNCHECKED, Pass},
@@ -31,6 +32,7 @@ use self::{
 };
 use crate::{
     commands::{self, CommandError, Transport},
+    limits::Limits,
     status::TaskStatus,
 };
 
@@ -47,6 +49,10 @@ pub(crate) struct SyncContext {
     pub clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     /// The status of the task this sync belongs to.
     pub status: TaskStatus,
+    /// Ends every wait on the server at once. A message being saved is saved
+    /// completely first.
+    pub cancel: CancellationToken,
+    pub limits: Limits,
 }
 
 /// What a sync task remembers between passes, by folder and UIDVALIDITY, since
@@ -92,9 +98,18 @@ impl SyncMemory {
 pub(crate) enum ConnectionState {
     /// Ready for the next command.
     Ready,
-    /// Working, but with answers still unread.
+    /// Working, but with answers still unread: something failed on our side, or
+    /// the sync was cancelled. Never held against the server or a message.
     Unread,
     Closed,
+}
+
+/// A complete pass over a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Synced {
+    pub connection: ConnectionState,
+    /// Whether the folder's one-time check for skipped mail ended in this pass.
+    pub check_finished: bool,
 }
 
 /// Why a folder's pass failed. Its position was saved as far as was safe.
@@ -123,12 +138,13 @@ impl SyncFailure {
     /// Only a real refusal is called one, so that a lost connection isn't
     /// blamed on the server.
     fn from_command(path: &str, command: &str, error: &CommandError) -> Self {
-        let text = match error {
-            CommandError::Refused(_) | CommandError::HungUp(_) => format!("the server refused to send mail from \"{path}\": {error}"),
-            CommandError::Disconnected(_) | CommandError::Failed(_) => format!("{command} for \"{path}\" failed: {error}"),
+        let reported = match error {
+            CommandError::Refused(_) | CommandError::HungUp(_) => Error::Infrastructure(format!("the server refused to send mail from \"{path}\": {error}")),
+            CommandError::Disconnected(_) | CommandError::Failed(_) => Error::Infrastructure(format!("{command} for \"{path}\" failed: {error}")),
+            CommandError::Cancelled => Error::Cancelled,
         };
         Self {
-            error: Error::Infrastructure(text),
+            error: reported,
             connection: connection_after(error),
             progressed: false,
         }
@@ -139,6 +155,7 @@ fn connection_after(error: &CommandError) -> ConnectionState {
     match error {
         CommandError::Refused(_) | CommandError::Failed(_) => ConnectionState::Ready,
         CommandError::HungUp(_) | CommandError::Disconnected(_) => ConnectionState::Closed,
+        CommandError::Cancelled => ConnectionState::Unread,
     }
 }
 
@@ -152,20 +169,24 @@ fn connection_after(error: &CommandError) -> ConnectionState {
 /// where the last one stopped. If it can't be read, or the folder's row is
 /// gone, the pass fails before anything is asked of the server.
 ///
-/// Returns the state of the connection. It isn't `Ready` if it closed on a
-/// message that was tried again, which doesn't fail the pass. The check for
-/// skipped mail then waits for the next pass.
+/// Returns the state of the connection, among others. It isn't `Ready` if it
+/// closed on a message that was tried again, which doesn't fail the pass. The
+/// check for skipped mail then waits for the next pass.
 ///
 /// The saved position never passes a message that wasn't stored, recorded as
 /// unreadable or confirmed gone (see [`batch::position_after`]).
 /// `last_synced_at` is updated only when everything listed is accounted for,
 /// and doesn't depend on the check for skipped mail.
+///
+/// Cancelling `context.cancel` ends the pass with [`Error::Cancelled`] at the
+/// next wait on the server or before the next message. A message being saved is
+/// saved completely, and the position moves past it if it can.
 pub(crate) async fn sync_folder<T: Transport>(
     session: &mut Session<T>,
     context: &SyncContext,
     folder: &FolderConfig,
     memory: &mut SyncMemory,
-) -> Result<ConnectionState, SyncFailure> {
+) -> Result<Synced, SyncFailure> {
     let mut progressed = false;
     let result = sync_from_saved(session, context, folder, memory, &mut progressed).await;
     result.map_err(|failure| SyncFailure { progressed, ..failure })
@@ -179,13 +200,13 @@ async fn sync_from_saved<T: Transport>(
     folder: &FolderConfig,
     memory: &mut SyncMemory,
     progressed: &mut bool,
-) -> Result<ConnectionState, SyncFailure> {
+) -> Result<Synced, SyncFailure> {
     let account = context.account_label.as_str();
     let saved = context.folders.get_folder(context.account_id, folder.id).await?;
     let saved = saved.ok_or_else(|| Error::FolderRowNotFound(folder.path.clone()))?;
-    let selected = match commands::select(session, &folder.path).await {
+    let selected = match commands::select(session, &context.cancel, &folder.path).await {
         Ok(selected) => selected,
-        Err(refusal @ CommandError::Refused(_)) => return Err(refused_select(session, &folder.path, &refusal).await),
+        Err(refusal @ CommandError::Refused(_)) => return Err(refused_select(session, &context.cancel, &folder.path, &refusal).await),
         Err(e) => return Err(SyncFailure::from_command(&folder.path, "SELECT", &e)),
     };
     let uidvalidity = selected
@@ -223,7 +244,7 @@ async fn sync_from_saved<T: Transport>(
     let listed: Vec<u32> = if selected.uidnext == Some(first) {
         vec![]
     } else {
-        let found = commands::uid_search(session, first, last)
+        let found = commands::uid_search(session, &context.cancel, first, last)
             .await
             .map_err(|e| SyncFailure::from_command(&folder.path, "UID SEARCH", &e))?;
         if let Some(doubt) = found.doubt {
@@ -282,10 +303,8 @@ async fn sync_from_saved<T: Transport>(
         );
     }
 
-    if saved.needs_check && connection == ConnectionState::Ready {
-        fetch_skipped(session, pass, progressed).await?;
-    }
-    Ok(connection)
+    let check_finished = saved.needs_check && connection == ConnectionState::Ready && fetch_skipped(session, pass, progressed).await?;
+    Ok(Synced { connection, check_finished })
 }
 
 /// The folder's unreadable messages. Drops those from another UIDVALIDITY,
@@ -305,11 +324,12 @@ async fn current_records(context: &SyncContext, folder_id: FolderId, uidvalidity
 
 /// A folder that can't be selected is gone only if LIST doesn't show it as
 /// selectable. Otherwise the server is refusing it, which must be reported.
-async fn refused_select<T: Transport>(session: &mut Session<T>, path: &str, refusal: &CommandError) -> SyncFailure {
+async fn refused_select<T: Transport>(session: &mut Session<T>, cancel: &CancellationToken, path: &str, refusal: &CommandError) -> SyncFailure {
     let mut failure = SyncFailure::from_command(path, "SELECT", refusal);
-    match commands::list(session).await {
+    match commands::list(session, cancel).await {
         Ok(listed) if !listed.iter().any(|entry| is_selectable(entry, path)) => failure.error = Error::FolderNotFound(path.to_string()),
         Ok(_) => {}
+        Err(cancelled @ CommandError::Cancelled) => return SyncFailure::from_command(path, "LIST", &cancelled),
         Err(e) => failure.connection = connection_after(&e),
     }
     failure
@@ -378,7 +398,9 @@ async fn handle_uidvalidity_change(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_server::{Command, Folders, Logs, Reply, Saved, TestArchive, TestServer, TestSession, folder, in_time, message};
+    use crate::test_server::{
+        Command, Folders, Logs, Reply, Saved, TestArchive, TestServer, TestSession, cancel_when_idle, folder, in_time, message, stall_on,
+    };
 
     pub(super) const REFUSED: &str = "NO [UNAVAILABLE] refused";
     pub(super) const REFUSED_ERROR: &str = "Infrastructure error: the server refused to send mail from \"Archive\": [UNAVAILABLE] refused";
@@ -402,7 +424,7 @@ mod tests {
         archive.set_position(1, 1, position);
         let context = archive.context();
         let folder = folder(1, "Archive");
-        in_time(sync_folder(session, &context, &folder, memory)).await
+        in_time(sync_folder(session, &context, &folder, memory)).await.map(|synced| synced.connection)
     }
 
     /// Syncs on a new connection from the saved position.
@@ -1191,6 +1213,131 @@ mod tests {
         }
     }
 
+    // --- Cancelling ---
+
+    /// A pass on a new connection that is cancelled before it is complete.
+    pub(super) async fn sync_cancelled(server: &TestServer, archive: &TestArchive, memory: &mut SyncMemory, cancel: &CancellationToken) {
+        let (logs, _guard) = Logs::capture();
+        let context = SyncContext {
+            cancel: cancel.clone(),
+            ..archive.context()
+        };
+        let mut session = server.connect().await.unwrap();
+
+        let failure = in_time(sync_folder(&mut session, &context, &folder(1, "Archive"), memory)).await.unwrap_err();
+
+        assert!(cancel.is_cancelled());
+        assert!(matches!(failure.error, Error::Cancelled), "{}", failure.error);
+        assert_eq!(failure.connection, ConnectionState::Unread, "the connection can't be used again");
+        assert_eq!(logs.with("WARN"), [] as [String; 0]);
+    }
+
+    fn assert_nothing_remembered(memory: &SyncMemory) {
+        assert!(memory.one_at_a_time.is_empty() && memory.closed_on.is_empty() && memory.failed_checks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_ends_a_stalled_command() {
+        for (command, position) in [("SELECT", 0), ("UID SEARCH", 0), ("UID FETCH 1:200 ", 0), ("UID FETCH 201:400 ", 200)] {
+            let (server, archive, cancel) = (archive_server(), TestArchive::default(), CancellationToken::new());
+            let mut memory = SyncMemory::default();
+            server.script(stall_on(command, &cancel));
+
+            sync_cancelled(&server, &archive, &mut memory, &cancel).await;
+
+            assert!(server.take_commands().last().unwrap().starts_with(command), "nothing follows it");
+            assert_eq!(archive.position(1), position);
+            assert!(!archive.synced(1));
+            assert_nothing_remembered(&memory);
+
+            server.script(|_, _| None);
+            sync(&server, &archive, &mut memory).await.unwrap();
+            assert_complete(&archive);
+            assert_eq!(archive.stored_log().len(), 400, "nothing is downloaded twice");
+        }
+    }
+
+    /// The folder may still exist.
+    #[tokio::test]
+    async fn cancelling_after_a_refused_select_is_not_a_refusal() {
+        let (server, archive, cancel) = (archive_server(), TestArchive::default(), CancellationToken::new());
+        let mut stall = stall_on("LIST", &cancel);
+        server.script(move |folders, command| {
+            let select = command.text.starts_with("SELECT");
+            select.then(|| Reply::tagged("", REFUSED)).or_else(|| stall(folders, command))
+        });
+
+        sync_cancelled(&server, &archive, &mut SyncMemory::default(), &cancel).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_partway_through_a_message_keeps_those_before_it() {
+        let (server, archive, cancel) = (archive_server(), TestArchive::default(), CancellationToken::new());
+        let mut memory = SyncMemory::default();
+        // Once the client waits for the rest of message 51.
+        cancel_when_idle(&cancel);
+        server.script(on_fetch(1, move |folders, command| {
+            Reply::stall(command.messages_except(folders, 51..=u32::MAX) + "* 51 FETCH (UID 51 BODY[] {500}\r\nabc")
+        }));
+
+        sync_cancelled(&server, &archive, &mut memory, &cancel).await;
+
+        assert_eq!(archive.stored_log(), uids(1..=50));
+        assert_eq!(archive.position(1), 50);
+        assert_nothing_remembered(&memory);
+        fetched(&server);
+        sync(&server, &archive, &mut memory).await.unwrap();
+        assert_eq!(fetched(&server), ["51:250", "251:400"]);
+        assert_complete(&archive);
+    }
+
+    /// The server is healthy, and the rest of the batch has already arrived.
+    #[tokio::test]
+    async fn cancelling_during_a_save_finishes_only_that_message() {
+        let (server, archive, cancel) = (archive_server(), TestArchive::default(), CancellationToken::new());
+        archive.cancel_during(120, &cancel);
+
+        sync_cancelled(&server, &archive, &mut SyncMemory::default(), &cancel).await;
+
+        assert_eq!(archive.begun(), uids(1..=120));
+        assert_eq!(archive.stored_log(), uids(1..=120));
+        assert_eq!(archive.position(1), 120);
+        assert!(!archive.synced(1));
+    }
+
+    /// Message 200 is the last of its batch, so the position is that of a whole
+    /// batch, but the next one isn't asked for.
+    #[tokio::test]
+    async fn cancelling_during_the_last_save_of_a_batch_starts_no_other() {
+        let (server, archive, cancel) = (archive_server(), TestArchive::default(), CancellationToken::new());
+        archive.cancel_during(200, &cancel);
+
+        sync_cancelled(&server, &archive, &mut SyncMemory::default(), &cancel).await;
+
+        assert_eq!(archive.position(1), 200);
+        assert_eq!(fetched(&server), ["1:200"]);
+    }
+
+    /// Its folder's row is gone, so the position can't be saved. That is no
+    /// reason for a warning.
+    #[tokio::test]
+    async fn cancelling_the_sync_of_a_deleted_account_is_quiet() {
+        let (server, archive, cancel) = (archive_server(), TestArchive::default(), CancellationToken::new());
+        archive.cancel_during(5, &cancel);
+        let rows = archive.clone();
+        server.script(move |_, command| {
+            if command.is_fetch() {
+                rows.remove_folder(1);
+            }
+            None
+        });
+
+        sync_cancelled(&server, &archive, &mut SyncMemory::default(), &cancel).await;
+
+        assert_eq!(archive.begun(), uids(1..=5));
+        assert_eq!(archive.saved(), []);
+    }
+
     // --- SELECT ---
 
     fn refuse_select(untagged: &'static str, end: &'static str) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send {
@@ -1283,7 +1430,7 @@ mod tests {
                     command.text.starts_with("LIST").then(|| Reply::tagged(list, "OK"))
                 });
             }
-            let listed = in_time(commands::list(&mut session)).await.unwrap();
+            let listed = in_time(commands::list(&mut session, &CancellationToken::new())).await.unwrap();
             assert_eq!(listed[0].delimiter.as_deref(), Some(delimiter));
 
             let folder = folder(1, &listed[0].name);
