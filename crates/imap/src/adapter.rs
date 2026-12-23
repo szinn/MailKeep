@@ -305,7 +305,15 @@ impl ImapPort for ImapAdapter {
 mod tests {
     use std::borrow::Cow;
 
-    use mk_core::folder::SpecialUse;
+    use mk_core::{
+        folder::SpecialUse,
+        imap::{FolderConfig, TlsMode},
+    };
+    use secrecy::SecretString;
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+    };
 
     use super::*;
 
@@ -357,6 +365,61 @@ mod tests {
     #[tokio::test]
     async fn fresh_adapter_tracks_no_accounts() {
         let adapter = ImapAdapter::probe();
+        assert_eq!(adapter.tracked_accounts().await, [] as [u64; 0]);
+    }
+
+    /// Reads until the client goes away.
+    async fn wait_for_disconnect(mut socket: TcpStream) {
+        let mut buf = [0u8; 1024];
+        while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
+    }
+
+    /// The account cleanup job gives up on a stop that takes too long. That
+    /// must end the sync, not leave it running unattended.
+    #[tokio::test]
+    async fn abandoned_stop_still_ends_the_sync_tasks() {
+        const LIMIT: Duration = Duration::from_secs(5);
+
+        // A server that accepts connections and then says nothing, so both
+        // tasks hang in the TLS handshake, where they don't notice being
+        // cancelled.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let folder = |id, path: &str, idle_enabled| FolderConfig {
+            id,
+            path: path.into(),
+            idle_enabled,
+            uidvalidity: None,
+            last_uid: 0,
+        };
+        let params = ImapConnectionParams {
+            server: ImapServerConfig {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                tls: TlsMode::Tls,
+            },
+            credentials: ImapCredentials {
+                username: "alice".into(),
+                password: SecretString::from("pw"),
+            },
+            folders: vec![folder(1, "INBOX", true), folder(2, "Sent", false)],
+            account_label: "test".into(),
+        };
+        let adapter = ImapAdapter::probe();
+        adapter.start_account(7, params).await.unwrap();
+        let (first, _) = tokio::time::timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+        let (second, _) = tokio::time::timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+
+        let stop = tokio::time::timeout(Duration::from_millis(100), adapter.stop_account(7)).await;
+        assert!(stop.is_err(), "the stop should hang on the stalled server");
+
+        // Each task owns its connection, so a closed connection means the task
+        // is gone.
+        tokio::time::timeout(LIMIT, async {
+            wait_for_disconnect(first).await;
+            wait_for_disconnect(second).await;
+        })
+        .await
+        .expect("both sync tasks must end once the stop is abandoned");
         assert_eq!(adapter.tracked_accounts().await, [] as [u64; 0]);
     }
 }

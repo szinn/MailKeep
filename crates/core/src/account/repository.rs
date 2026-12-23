@@ -17,6 +17,11 @@ pub trait AccountRepository: Send + Sync {
     /// exist OR if it belongs to a different user.
     async fn find_by_id_for_user(&self, transaction: &dyn Transaction, user_id: UserId, account_id: AccountId) -> Result<Option<Account>, Error>;
 
+    /// Whether an account with this ID exists, whatever its owner or status.
+    /// Used by the cleanup job to make sure an account is gone, so it
+    /// intentionally has no `user_id` parameter.
+    async fn exists(&self, transaction: &dyn Transaction, account_id: AccountId) -> Result<bool, Error>;
+
     async fn list_for_user(&self, transaction: &dyn Transaction, user_id: UserId) -> Result<Vec<Account>, Error>;
 
     /// All enabled accounts across users. Used by MK-7 at startup to enumerate

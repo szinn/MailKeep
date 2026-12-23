@@ -1,7 +1,10 @@
+pub mod cleanup;
 pub mod model;
 pub mod repository;
 pub mod service;
 
+pub(crate) use cleanup::CleanupAccountHandler;
+pub use cleanup::{CleanupAccountJob, record_account_cleanup};
 pub use model::{Account, AccountBuilder, AccountId, AccountStatus, AccountToken, AccountTokenPrefix, Credentials, NewAccount, PartialAccountUpdate};
 pub use repository::AccountRepository;
 pub(crate) use service::AccountServiceImpl;

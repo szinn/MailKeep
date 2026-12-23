@@ -36,9 +36,10 @@ use crate::connect::{ImapSession, connect_and_login};
 /// Number of UIDs fetched per `UID FETCH` window.
 const FETCH_BATCH: u32 = 200;
 
-/// Live handle for one tracked account's background work. Dropping it does not
-/// stop the tasks; callers must `cancel` and drain `tasks` (see
-/// `ImapAdapter::stop_account`).
+/// Live handle for one tracked account's background work. To stop it cleanly,
+/// `cancel` and drain `tasks` (see `ImapAdapter::stop_account`). Dropping it
+/// aborts the tasks instead, which the account cleanup job relies on when a
+/// stop takes too long.
 pub(crate) struct AccountHandle {
     pub cancel: CancellationToken,
     pub tasks: JoinSet<()>,

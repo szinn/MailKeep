@@ -972,6 +972,9 @@ mod tests {
         let after = fx.service.search(user, "hello", 10, 0).await.unwrap();
         assert!(after.hits.is_empty(), "deleted account's docs must be unsearchable");
         assert_eq!(after.total, 0);
+
+        // Nothing is left to remove; that is still a success.
+        fx.service.delete_account(account).await.unwrap();
     }
 
     #[tokio::test]

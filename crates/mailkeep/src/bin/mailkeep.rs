@@ -74,6 +74,7 @@ async fn cmd_server(config: mailkeep::config::Config) -> anyhow::Result<()> {
         .context("ExternalServices missing required field")?;
     let core_services = create_services(external).context("Couldn't create core services")?;
 
+    mk_core::register_handlers(&core_services);
     mk_parser::register_handlers(&core_services);
 
     let search_subsystem = mk_search::create_search_subsystem(&core_services, search_index.clone());

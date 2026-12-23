@@ -8,7 +8,7 @@ use mk_core::{
     types::EmailAddress,
     user::UserId,
 };
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ModelTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter};
 
 use crate::{
     entities::{accounts, prelude},
@@ -90,6 +90,18 @@ impl AccountRepository for AccountRepositoryAdapter {
             .await
             .map_err(handle_dberr)?
             .map(Into::into))
+    }
+
+    async fn exists(&self, transaction: &dyn Transaction, account_id: AccountId) -> Result<bool, Error> {
+        if account_id == 0 {
+            return Err(Error::InvalidId(account_id));
+        }
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+        let count = prelude::Accounts::find_by_id(account_id as i64)
+            .count(transaction)
+            .await
+            .map_err(handle_dberr)?;
+        Ok(count > 0)
     }
 
     async fn list_for_user(&self, transaction: &dyn Transaction, user_id: UserId) -> Result<Vec<Account>, Error> {
@@ -294,6 +306,34 @@ mod tests {
 
         let from_alice = svc.account_repository().find_by_id_for_user(&*tx, alice, alice_acct.id).await.unwrap();
         assert!(from_alice.is_some());
+    }
+
+    #[tokio::test]
+    async fn exists_finds_any_account_until_it_is_deleted() {
+        let svc = setup().await;
+        let alice = make_user(&svc, "alice", "alice@example.com").await;
+        let bob = make_user(&svc, "bob", "bob@example.com").await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.account_repository();
+        let enabled = repo.insert(&*tx, new_account(alice, "a.com")).await.unwrap();
+        let disabled = repo.insert(&*tx, new_account(bob, "b.com")).await.unwrap();
+        repo.set_enabled(&*tx, disabled.id, false).await.unwrap();
+        repo.set_status(&*tx, disabled.id, AccountStatus::Error, Some("boom".into())).await.unwrap();
+
+        assert!(repo.exists(&*tx, enabled.id).await.unwrap());
+        assert!(repo.exists(&*tx, disabled.id).await.unwrap());
+
+        let id = enabled.id;
+        repo.delete(&*tx, enabled).await.unwrap();
+        assert!(!repo.exists(&*tx, id).await.unwrap());
+        assert!(repo.exists(&*tx, disabled.id).await.unwrap(), "other accounts are unaffected");
+    }
+
+    #[tokio::test]
+    async fn exists_rejects_zero_id() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        assert!(matches!(svc.account_repository().exists(&*tx, 0).await, Err(Error::InvalidId(0))));
     }
 
     #[tokio::test]

@@ -23,14 +23,14 @@ pub use error::{Error, ErrorKind, RepositoryError};
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle};
 
 use crate::{
-    account::{AccountService, AccountServiceImpl},
+    account::{AccountService, AccountServiceImpl, CleanupAccountHandler},
     auth::{AuthService, AuthServiceImpl},
     crypto::CipherService,
     event::{EventService, create_event_service},
     folder::{FolderService, FolderServiceImpl},
     imap::{ImapAccountService, ImapPortFactory, create_imap_account_service},
     ingest::{IngestService, create_ingest_service},
-    jobs::{JobService, create_job_service, create_job_worker_subsystem},
+    jobs::{JobService, JobServiceExt, create_job_service, create_job_worker_subsystem},
     message::{MessageService, MessageServiceImpl},
     repository::RepositoryService,
     search::SearchService,
@@ -136,6 +136,18 @@ impl CoreServices {
 
 pub fn create_services(external: ExternalServices) -> Result<Arc<CoreServices>, Error> {
     Ok(Arc::new(CoreServices::new(external)))
+}
+
+/// Register core's job handlers with the job service. Call after
+/// `CoreServices` is built and before the job worker subsystem starts.
+pub fn register_handlers(core: &Arc<CoreServices>) {
+    core.job_service.register(CleanupAccountHandler::new(
+        core.repository_service.clone(),
+        core.imap_account_service.clone(),
+        core.raw_storage_service.clone(),
+        core.attachment_storage_service.clone(),
+        core.search_service.clone(),
+    ));
 }
 
 pub struct CoreSubsystem {

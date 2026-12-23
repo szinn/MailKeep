@@ -72,6 +72,12 @@ pub trait JobRepositoryExt: JobRepository {
         let value = serde_json::to_value(payload).map_err(|e| Error::Infrastructure(format!("failed to serialize job payload: {e}")))?;
         self.enqueue_raw(transaction, P::JOB_TYPE, value, P::DEFAULT_PRIORITY).await
     }
+
+    /// Enqueue a typed job that won't run until `now + delay`.
+    async fn enqueue_after<P: Enqueueable + Send + Sync>(&self, transaction: &dyn Transaction, payload: &P, delay: chrono::Duration) -> Result<Job, Error> {
+        let value = serde_json::to_value(payload).map_err(|e| Error::Infrastructure(format!("failed to serialize job payload: {e}")))?;
+        self.enqueue_delayed(transaction, P::JOB_TYPE, value, P::DEFAULT_PRIORITY, delay).await
+    }
 }
 
 impl<R: JobRepository + ?Sized> JobRepositoryExt for R {}
