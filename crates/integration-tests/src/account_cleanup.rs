@@ -356,6 +356,30 @@ async fn cleanup_interrupted_by_a_restart_finishes_afterwards() {
     assert_eq!(stack.indexed(), 0);
 }
 
+/// Users deleted before mail was cleaned up left their search entries behind.
+#[tokio::test]
+async fn upgrading_rebuilds_the_index_without_deleted_users_mail() {
+    let stack = setup().await;
+    let alice = stack.add_user("alice").await;
+    let bob = stack.add_user("bob").await;
+    stack.add_account(alice, "walrus").await;
+    let work = stack.add_account(bob, "badger").await;
+    let home = stack.add_account(bob, "ostrich").await;
+
+    // No worker runs here, so like an earlier release this removes the rows and
+    // leaves the search entry.
+    stack.services.user_service.delete_user(alice).await.unwrap();
+    assert_eq!(stack.indexed(), 3);
+
+    // Version 1 is what earlier releases wrote.
+    std::fs::write(stack.dir.path().join("index").join("schema_version"), "1").unwrap();
+    stack.indexer.reindex_to_idle().await.unwrap();
+
+    assert_eq!(stack.indexed(), 2, "only Bob's messages are left in the index");
+    stack.assert_mail_intact(bob, work, "badger").await;
+    stack.assert_mail_intact(bob, home, "ostrich").await;
+}
+
 /// Fails the deletion at different points, each after something was already
 /// written in its transaction.
 #[tokio::test]

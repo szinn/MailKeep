@@ -17,7 +17,11 @@ use tantivy::{
 /// Bump this whenever the field layout, options, or tokenizer change. The
 /// indexer compares it against the `schema_version` sidecar to decide whether a
 /// full rebuild is required.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 has the same layout as version 1. It was raised to rebuild once on
+/// upgrade, dropping the entries that earlier releases left behind for deleted
+/// users.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Name of the registered English-stemming analyzer used by the stemmed TEXT
 /// fields. The same name must be registered on the index's tokenizer manager
