@@ -1,7 +1,7 @@
 use std::{fmt::Debug, sync::Arc};
 
 use axum_session::{DatabaseError, DatabasePool, SessionStore};
-use axum_session_auth::HasPermission;
+use axum_session_auth::{AuthConfig, HasPermission};
 use chrono::DateTime;
 use mk_core::{
     CoreServices, Error,
@@ -12,9 +12,9 @@ use mk_core::{
 
 use crate::server::AuthUser;
 
-/// Session data key holding the signed-in user's id. `AuthConfig` must be
-/// given this same key, because `session_user_id` reads it back.
-pub(crate) const USER_ID_SESSION_KEY: &str = "user_auth_session_id";
+/// Session data key holding the signed-in user's id. `auth_config` sets it,
+/// and `session_user_id` reads it back.
+const USER_ID_SESSION_KEY: &str = "user_auth_session_id";
 
 #[derive(Clone)]
 pub(crate) struct BackendSessionPool {
@@ -31,6 +31,14 @@ impl Debug for BackendSessionPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BackendSessionPool").finish()
     }
+}
+
+/// Configuration for the authentication layer.
+pub(crate) fn auth_config() -> AuthConfig<UserId> {
+    // The library's user cache is off so that role changes and deletions apply
+    // on the next request. It keeps a user for 6 hours, renewed by every
+    // request, and also remembers a failed `load_user` as "no user".
+    AuthConfig::default().with_session_id(USER_ID_SESSION_KEY).set_cache(false)
 }
 
 /// Returns the id of the user signed in to a serialized `axum_session`
@@ -194,7 +202,7 @@ mod tests {
         routing::get,
     };
     use axum_session::{SessionConfig, SessionLayer};
-    use axum_session_auth::{AuthConfig, AuthSessionLayer, Authentication};
+    use axum_session_auth::{AuthSessionLayer, Authentication};
     use dioxus::server::{DioxusRouterExt, FullstackState};
     use futures::future::BoxFuture;
     use mk_core::{
@@ -203,6 +211,7 @@ mod tests {
         create_services,
         repository::testing::default_repository_service_builder,
         test_support::default_external_services_builder,
+        types::Capabilities,
         user::{UserToken, repository::user::MockUserRepository},
     };
     use tokio::{sync::Notify, task::JoinHandle};
@@ -257,9 +266,30 @@ mod tests {
         deletes: Mutex<usize>,
         /// Users whose SSO link was cleared.
         cleared_links: Mutex<Vec<UserId>>,
+        /// Capabilities that replace a user's starting ones.
+        role_changes: Mutex<HashMap<UserId, Capabilities>>,
+        removed_users: Mutex<HashSet<UserId>>,
+        /// Makes the next user lookup fail.
+        fail_next_lookup: Mutex<bool>,
     }
 
     impl FakeDb {
+        /// Alice starts as an Admin, Bob as an ordinary user and Carol as a
+        /// Super Admin.
+        fn user(&self, id: UserId) -> Option<User> {
+            let (name, capabilities) = match id {
+                ALICE => ("alice", HashSet::from([Capability::Admin])),
+                BOB => ("bob", HashSet::new()),
+                CAROL => ("carol", HashSet::from([Capability::SuperAdmin])),
+                _ => panic!("unexpected user id {id}"),
+            };
+            if self.removed_users.lock().unwrap().contains(&id) {
+                return None;
+            }
+            let capabilities = self.role_changes.lock().unwrap().get(&id).cloned().unwrap_or(capabilities);
+            Some(User::fake(id, name, "hash", format!("{name}@example.com"), capabilities))
+        }
+
         fn session_ids(&self, user_id: UserId) -> Vec<String> {
             let rows = self.rows.lock().unwrap();
             rows.values().filter(|s| s.user_id == Some(user_id)).map(|s| s.id.clone()).collect()
@@ -342,18 +372,21 @@ mod tests {
         repo
     }
 
-    /// Alice is an Admin, Bob an ordinary user and Carol a Super Admin.
     fn user_repository(db: &Arc<FakeDb>) -> MockUserRepository {
         let mut repo = MockUserRepository::new();
-        repo.expect_find_by_id().returning(|_, id| {
-            let (name, capabilities) = match id {
-                ALICE => ("alice", HashSet::from([Capability::Admin])),
-                BOB => ("bob", HashSet::new()),
-                CAROL => ("carol", HashSet::from([Capability::SuperAdmin])),
-                _ => panic!("unexpected user id {id}"),
+        let fake = db.clone();
+        repo.expect_find_by_id().returning(move |_, id| {
+            let result = if std::mem::take(&mut *fake.fail_next_lookup.lock().unwrap()) {
+                Err(Error::RepositoryError(RepositoryError::Database("user lookup failed".into())))
+            } else {
+                Ok(fake.user(id))
             };
-            let user = User::fake(id, name, "hash", format!("{name}@example.com"), capabilities);
-            Box::pin(async move { Ok(Some(user)) })
+            Box::pin(async move { result })
+        });
+        let fake = db.clone();
+        repo.expect_list_users().returning(move |_, _, _| {
+            let users = [ALICE, BOB, CAROL].into_iter().filter_map(|id| fake.user(id)).collect();
+            Box::pin(async move { Ok(users) })
         });
         let fake = db.clone();
         repo.expect_clear_oidc_identity().returning(move |_, id| {
@@ -390,7 +423,6 @@ mod tests {
                 .unwrap();
             let pool = BackendSessionPool::new(create_services(external).unwrap());
             let store = SessionStore::new(Some(pool.clone()), SessionConfig::default()).await.unwrap();
-            let auth_config = AuthConfig::<UserId>::default().with_session_id(USER_ID_SESSION_KEY);
             let hold = Arc::new(Hold::default());
 
             let router = Router::new()
@@ -403,7 +435,7 @@ mod tests {
                 .layer(
                     ServiceBuilder::new()
                         .layer(SessionLayer::new(store))
-                        .layer(AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(pool)).with_config(auth_config)),
+                        .layer(AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(pool)).with_config(auth_config())),
                 );
             Self { router, hold }
         }
@@ -423,18 +455,29 @@ mod tests {
             self.send("/whoami", Some(cookie)).await.1
         }
 
-        /// Calls `admin_clear_user_sso` and returns its status and body.
-        async fn try_clear(&self, cookie: &str, user_id: UserId) -> (StatusCode, String) {
+        /// Calls a server function and returns its status and body.
+        async fn call(&self, path: &str, cookie: &str, args: serde_json::Value) -> (StatusCode, String) {
             let request = Request::builder()
                 .method(Method::POST)
-                .uri("/api/v1/admin/users/clear-sso")
+                .uri(path)
                 .header(header::COOKIE, cookie)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::json!({ "token": UserToken::new(user_id).to_string() }).to_string()))
+                .body(Body::from(args.to_string()))
                 .unwrap();
             let response = self.router.clone().oneshot(request).await.unwrap();
             let status = response.status();
             (status, body_text(response.into_body()).await)
+        }
+
+        /// Calls `admin_clear_user_sso` and returns its status and body.
+        async fn try_clear(&self, cookie: &str, user_id: UserId) -> (StatusCode, String) {
+            let args = serde_json::json!({ "token": UserToken::new(user_id).to_string() });
+            self.call("/api/v1/admin/users/clear-sso", cookie, args).await
+        }
+
+        /// Calls `list_users_admin` and returns its status and body.
+        async fn list_users(&self, cookie: &str) -> (StatusCode, String) {
+            self.call("/api/v1/admin/users/list", cookie, serde_json::json!({})).await
         }
 
         async fn clear(&self, cookie: &str, user_id: UserId) {
@@ -630,5 +673,51 @@ mod tests {
         assert_eq!(*db.cleared_links.lock().unwrap(), Vec::<UserId>::new());
         assert_eq!(db.session_ids(CAROL).len(), 1);
         assert_eq!(app.whoami(&carol).await, "carol");
+    }
+
+    // ─── auth_config ─────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn demoted_admin_loses_access_on_the_next_request() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let alice = app.sign_in(ALICE).await;
+        let (status, body) = app.list_users(&alice).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        db.role_changes.lock().unwrap().insert(ALICE, HashSet::new());
+
+        let (status, body) = app.list_users(&alice).await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(body.contains("Insufficient permissions"), "{body}");
+        assert_eq!(app.whoami(&alice).await, "alice");
+    }
+
+    #[tokio::test]
+    async fn removed_user_is_anonymous_on_the_next_request() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let bob = app.sign_in(BOB).await;
+        assert_eq!(app.whoami(&bob).await, "bob");
+
+        db.removed_users.lock().unwrap().insert(BOB);
+
+        assert_eq!(app.whoami(&bob).await, "anonymous");
+    }
+
+    #[tokio::test]
+    async fn failed_user_lookup_is_not_remembered() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let bob = app.sign_in(BOB).await;
+        assert_eq!(app.whoami(&bob).await, "bob");
+        // Restart, so that nothing about Bob is held in memory and the failing
+        // lookup is the one a user cache would keep.
+        let app = TestApp::start(&db).await;
+
+        *db.fail_next_lookup.lock().unwrap() = true;
+
+        assert_eq!(app.whoami(&bob).await, "anonymous");
+        assert_eq!(app.whoami(&bob).await, "bob");
     }
 }
