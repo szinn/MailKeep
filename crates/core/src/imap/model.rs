@@ -46,14 +46,13 @@ pub struct ImapConnectionParams {
     pub account_label: String,
 }
 
-/// One enabled folder's sync cursor. Defined now, exercised in MK-7.
+/// One enabled folder to sync. How far its sync has got isn't included: a
+/// running sync must read that from the database each time.
 #[derive(Debug, Clone)]
 pub struct FolderConfig {
     pub id: FolderId,
     pub path: String,
     pub idle_enabled: bool,
-    pub uidvalidity: Option<u32>,
-    pub last_uid: u32,
 }
 
 /// A folder as reported by the remote server's `LIST` response.

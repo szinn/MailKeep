@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use mk_core::{
     Error,
     account::AccountId,
-    folder::{FolderId, MockFolderService},
+    folder::{FolderBuilder, FolderId, FolderToken, MockFolderService},
     imap::FolderConfig,
     ingest::{IngestRequest, IngestResult, IngestService},
     message::{Message, MessageAttachment, MessageFlags, MessageId, MessageService, MessageToken, ParsedMessage, RecordedMessage},
@@ -45,6 +45,8 @@ pub(crate) struct Command {
     pub folder: String,
     /// The UIDs asked for by `UID FETCH` or `UID SEARCH`.
     pub uids: RangeInclusive<u32>,
+    /// Which connection it came on, counted from 1.
+    pub connection: usize,
 }
 
 impl Command {
@@ -168,25 +170,26 @@ impl TestServer {
     }
 
     pub(crate) async fn connect(&self) -> Result<TestSession, Error> {
-        {
+        let connection = {
             let mut state = self.0.lock().unwrap();
             state.connections += 1;
             if state.connections > state.max_connections {
                 return Err(Error::Infrastructure("connection refused".into()));
             }
+            state.connections
         };
         let (client, server) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(self.clone().serve(server));
+        tokio::spawn(self.clone().serve(server, connection));
         Ok(Client::new(client).login("alice", "pw").await.map_err(|(e, _)| e).unwrap())
     }
 
-    async fn serve(self, stream: DuplexStream) {
+    async fn serve(self, stream: DuplexStream, connection: usize) {
         let (reader, mut writer) = tokio::io::split(stream);
         let mut lines = BufReader::new(reader).lines();
         let mut selected = String::new();
         while let Ok(Some(line)) = lines.next_line().await {
             let (tag, text) = line.split_once(' ').unwrap();
-            let reply = self.0.lock().unwrap().answer(text, &mut selected);
+            let reply = self.0.lock().unwrap().answer(text, &mut selected, connection);
             let (out, close) = match reply.end {
                 End::Tagged(end) => (format!("{}{tag} {end}\r\n", reply.untagged), false),
                 End::Close => (reply.untagged, true),
@@ -200,7 +203,7 @@ impl TestServer {
 }
 
 impl State {
-    fn answer(&mut self, text: &str, selected: &mut String) -> Reply {
+    fn answer(&mut self, text: &str, selected: &mut String, connection: usize) -> Reply {
         if text.starts_with("LOGIN") {
             return Reply::tagged("", "OK");
         }
@@ -212,6 +215,7 @@ impl State {
             text: text.to_string(),
             folder: selected.clone(),
             uids: self.requested_uids(text, selected),
+            connection,
         };
         (self.script)(&mut self.folders, &command).unwrap_or_else(|| self.correct_answer(&command))
     }
@@ -274,6 +278,13 @@ pub(crate) struct Saved {
 struct Records {
     stored: Vec<(FolderId, u32)>,
     saved: Vec<Saved>,
+    /// The UIDVALIDITY and position in each folder's row. A folder that isn't
+    /// here starts at 0, under the server's UIDVALIDITY.
+    positions: HashMap<FolderId, (u32, u32)>,
+    /// Folders without a row.
+    removed: BTreeSet<FolderId>,
+    fails_to_read_folders: bool,
+    fails_to_delete_locations: bool,
     fails_to_store: Option<u32>,
     unreadable: Vec<UnreadableMessage>,
     /// Makes changes to the unreadable messages fail.
@@ -306,6 +317,31 @@ impl TestArchive {
     /// Makes recording and removing unreadable messages fail.
     pub(crate) fn fail_to_record(&self, fails: bool) {
         self.0.lock().unwrap().fails_to_record = fails;
+    }
+
+    /// Sets a folder's row, as an earlier sync would have left it.
+    pub(crate) fn set_position(&self, folder: FolderId, uidvalidity: u32, uid: u32) {
+        self.0.lock().unwrap().positions.insert(folder, (uidvalidity, uid));
+    }
+
+    /// The UIDVALIDITY and position in a folder's row.
+    pub(crate) fn row(&self, folder: FolderId) -> (u32, u32) {
+        self.0.lock().unwrap().positions.get(&folder).copied().unwrap_or((1, 0))
+    }
+
+    /// Deletes a folder's row.
+    pub(crate) fn remove_folder(&self, folder: FolderId) {
+        self.0.lock().unwrap().removed.insert(folder);
+    }
+
+    /// Makes reading a folder's row fail.
+    pub(crate) fn fail_to_read_folders(&self, fails: bool) {
+        self.0.lock().unwrap().fails_to_read_folders = fails;
+    }
+
+    /// Makes dropping a folder's message locations fail.
+    pub(crate) fn fail_to_delete_locations(&self, fails: bool) {
+        self.0.lock().unwrap().fails_to_delete_locations = fails;
     }
 
     pub(crate) fn set_time(&self, time: DateTime<Utc>) {
@@ -362,6 +398,7 @@ impl TestArchive {
         folders.expect_record_sync_progress().returning(move |folder, uidvalidity, uid, synced_at| {
             let mut records = records.lock().unwrap();
             records.changes.push("position");
+            records.positions.insert(folder, (uidvalidity, uid));
             records.saved.push(Saved {
                 folder,
                 uidvalidity,
@@ -369,6 +406,18 @@ impl TestArchive {
                 synced: synced_at.is_some(),
             });
             Ok(())
+        });
+        let archive = self.clone();
+        folders.expect_get_folder().returning(move |account_id, id| {
+            let (uidvalidity, last_uid) = archive.row(id);
+            let records = archive.0.lock().unwrap();
+            if records.fails_to_read_folders {
+                return Err(Error::Infrastructure("database is locked".into()));
+            }
+            let mut row = FolderBuilder::default();
+            row.id(id).version(1).token(FolderToken::new(id)).account_id(account_id).path(String::new());
+            row.uidvalidity(Some(uidvalidity)).last_uid(last_uid);
+            Ok((!records.removed.contains(&id)).then(|| row.build().unwrap()))
         });
         let clock = self.0.clone();
         SyncContext {
@@ -384,14 +433,12 @@ impl TestArchive {
     }
 }
 
-/// A polled folder last synced up to `last_uid`.
-pub(crate) fn folder(id: FolderId, path: &str, last_uid: u32) -> FolderConfig {
+/// A polled folder.
+pub(crate) fn folder(id: FolderId, path: &str) -> FolderConfig {
     FolderConfig {
         id,
         path: path.into(),
         idle_enabled: false,
-        uidvalidity: Some(1),
-        last_uid,
     }
 }
 
@@ -413,7 +460,11 @@ impl IngestService for TestArchive {
 #[async_trait]
 impl MessageService for TestArchive {
     async fn delete_locations_for_folder(&self, _folder_id: FolderId) -> Result<u64, Error> {
-        self.0.lock().unwrap().changes.push("locations");
+        let mut records = self.0.lock().unwrap();
+        if records.fails_to_delete_locations {
+            return Err(Error::Infrastructure("database is locked".into()));
+        }
+        records.changes.push("locations");
         Ok(0)
     }
 

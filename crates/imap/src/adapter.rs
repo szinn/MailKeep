@@ -462,8 +462,6 @@ mod tests {
             id,
             path: path.into(),
             idle_enabled,
-            uidvalidity: None,
-            last_uid: 0,
         };
         let params = ImapConnectionParams {
             server: ImapServerConfig {

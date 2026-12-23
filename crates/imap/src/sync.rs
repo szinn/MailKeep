@@ -7,10 +7,12 @@
 //!   catch-up fetches, then parks in IMAP IDLE, waking on EXISTS/timeout to
 //!   re-fetch and re-enter IDLE.
 //!
-//! Both share `sync_folder` (see `folder_sync`) and the `backoff_delay`
-//! exponential-backoff reconnect: retry forever, set `SyncState::Error` after
-//! [`FAILURE_ERROR_THRESHOLD`] consecutive failures, reset on success.
-//! Cancellation breaks both promptly (IDLE sends DONE then logs out).
+//! Both share `sync_folder` (see `folder_sync`), which reads the folder's saved
+//! position itself, so that neither task holds one that is out of date, and the
+//! `backoff_delay` exponential-backoff reconnect: retry forever, set
+//! `SyncState::Error` after [`FAILURE_ERROR_THRESHOLD`] consecutive failures,
+//! reset on success. Cancellation breaks both promptly (IDLE sends DONE then
+//! logs out).
 
 use std::{sync::Arc, time::Duration};
 
@@ -180,8 +182,8 @@ enum IdleEnd {
 
 /// IDLE-sync the single `idle_enabled` folder on its own dedicated connection.
 ///
-/// Connects, SELECTs the folder (re-checking UIDVALIDITY through
-/// [`sync_folder`]), fetches everything `> last_uid`, then enters IMAP IDLE.
+/// Connects, SELECTs the folder and fetches everything above its saved position
+/// ([`sync_folder`]), then enters IMAP IDLE.
 /// IDLE wakes on an `EXISTS`/`* ...` server notification or the 29-minute
 /// timeout; either way the loop re-SELECTs and fetches new mail, then re-enters
 /// IDLE. Cancellation while parked in IDLE breaks out cleanly: it sends `DONE`
@@ -207,10 +209,6 @@ pub(crate) async fn idle_task(
     status: Arc<Mutex<SyncStatus>>,
     cancel: CancellationToken,
 ) {
-    // Longest a single IDLE may sit before we DONE and re-issue it. RFC 2177
-    // advises ≤29 minutes to avoid being logged off by inactivity timeouts.
-    const IDLE_TIMEOUT: Duration = Duration::from_mins(29);
-
     let context = SyncContext {
         account_id,
         account_label: account_label.clone(),
@@ -235,73 +233,10 @@ pub(crate) async fn idle_task(
             s.last_sync_started_at = Some(Utc::now());
         };
 
-        // One connection's lifetime: connect, then loop fetch→IDLE→fetch until
-        // cancelled or a reconnect is needed. `Err` counts as a failure and
-        // forces a backoff + reconnect.
+        // `Err` counts as a failure and forces a backoff + reconnect.
         let outcome: Result<IdleEnd, Error> = async {
-            let mut session = connect_and_login(&server, &creds, tls.clone()).await?;
-            // Local cursor, kept accurate across re-SELECTs from sync_folder's
-            // returned (high_uid, uidvalidity).
-            let mut cur = folder.clone();
-
-            loop {
-                if cancel.is_cancelled() {
-                    let _ = session.logout().await;
-                    return Ok(IdleEnd::Cancelled);
-                }
-
-                let synced = sync_folder(&mut session, &context, &cur, &mut memory).await.map_err(|failure| failure.error)?;
-                cur.last_uid = synced.position;
-                cur.uidvalidity = Some(synced.uidvalidity);
-
-                // A fetch pass succeeded: reset failures and report Idle while
-                // parked in IDLE.
-                failures = 0;
-                {
-                    let mut s = status.lock().await;
-                    s.state = SyncState::Idle;
-                    s.last_sync_finished_at = Some(Utc::now());
-                };
-
-                if synced.connection != ConnectionState::Ready {
-                    return Ok(IdleEnd::ConnectionUsedUp);
-                }
-
-                // Enter IDLE. `idle()` consumes the session; `done()` returns
-                // it.
-                let mut handle = session.idle();
-                handle.init().await.map_err(|e| Error::Infrastructure(format!("IMAP IDLE init failed: {e}")))?;
-
-                // `wait_with_timeout` borrows `handle` mutably (the future is
-                // `+ '_`), so the future and stop source must be dropped before
-                // we can call `handle.done()` (which consumes `handle`).
-                let cancelled = {
-                    let (idle_fut, stop) = handle.wait_with_timeout(IDLE_TIMEOUT);
-                    tokio::pin!(idle_fut);
-                    let cancelled = tokio::select! {
-                        res = &mut idle_fut => {
-                            // EXISTS / new data / keepalive-timeout: re-fetch.
-                            if let Err(e) = res {
-                                drop(stop);
-                                return Err(Error::Infrastructure(format!("IMAP IDLE wait failed: {e}")));
-                            }
-                            false
-                        }
-                        () = cancel.cancelled() => true,
-                    };
-                    drop(stop);
-                    cancelled
-                };
-
-                // Recover the session by sending DONE.
-                session = handle.done().await.map_err(|e| Error::Infrastructure(format!("IMAP IDLE done failed: {e}")))?;
-
-                if cancelled {
-                    let _ = session.logout().await;
-                    return Ok(IdleEnd::Cancelled);
-                }
-                // Otherwise loop: re-SELECT + fetch + re-enter IDLE.
-            }
+            let session = connect_and_login(&server, &creds, tls.clone()).await?;
+            idle_on(session, &context, &folder, &mut memory, &mut failures, &cancel).await
         }
         .await;
 
@@ -329,6 +264,78 @@ pub(crate) async fn idle_task(
                 }
             }
         }
+    }
+}
+
+/// One connection's lifetime: loops fetch→IDLE→fetch until cancelled or a
+/// reconnect is needed. Resets `failures` after each complete fetch.
+async fn idle_on<T: Transport>(
+    mut session: Session<T>,
+    context: &SyncContext,
+    folder: &FolderConfig,
+    memory: &mut SyncMemory,
+    failures: &mut u32,
+    cancel: &CancellationToken,
+) -> Result<IdleEnd, Error> {
+    // Longest a single IDLE may sit before we DONE and re-issue it. RFC 2177
+    // advises ≤29 minutes to avoid being logged off by inactivity timeouts.
+    const IDLE_TIMEOUT: Duration = Duration::from_mins(29);
+
+    loop {
+        if cancel.is_cancelled() {
+            let _ = session.logout().await;
+            return Ok(IdleEnd::Cancelled);
+        }
+
+        let connection = sync_folder(&mut session, context, folder, memory).await.map_err(|failure| failure.error)?;
+
+        // A fetch pass succeeded: reset failures and report Idle while
+        // parked in IDLE.
+        *failures = 0;
+        {
+            let mut s = context.status.lock().await;
+            s.state = SyncState::Idle;
+            s.last_sync_finished_at = Some(Utc::now());
+        };
+
+        if connection != ConnectionState::Ready {
+            return Ok(IdleEnd::ConnectionUsedUp);
+        }
+
+        // Enter IDLE. `idle()` consumes the session; `done()` returns
+        // it.
+        let mut handle = session.idle();
+        handle.init().await.map_err(|e| Error::Infrastructure(format!("IMAP IDLE init failed: {e}")))?;
+
+        // `wait_with_timeout` borrows `handle` mutably (the future is
+        // `+ '_`), so the future and stop source must be dropped before
+        // we can call `handle.done()` (which consumes `handle`).
+        let cancelled = {
+            let (idle_fut, stop) = handle.wait_with_timeout(IDLE_TIMEOUT);
+            tokio::pin!(idle_fut);
+            let cancelled = tokio::select! {
+                res = &mut idle_fut => {
+                    // EXISTS / new data / keepalive-timeout: re-fetch.
+                    if let Err(e) = res {
+                        drop(stop);
+                        return Err(Error::Infrastructure(format!("IMAP IDLE wait failed: {e}")));
+                    }
+                    false
+                }
+                () = cancel.cancelled() => true,
+            };
+            drop(stop);
+            cancelled
+        };
+
+        // Recover the session by sending DONE.
+        session = handle.done().await.map_err(|e| Error::Infrastructure(format!("IMAP IDLE done failed: {e}")))?;
+
+        if cancelled {
+            let _ = session.logout().await;
+            return Ok(IdleEnd::Cancelled);
+        }
+        // Otherwise loop: re-SELECT + fetch + re-enter IDLE.
     }
 }
 
@@ -369,8 +376,8 @@ where
             },
         };
         match sync_folder(&mut current, context, folder, memory).await {
-            Ok(synced) => {
-                if synced.connection == ConnectionState::Ready {
+            Ok(connection) => {
+                if connection == ConnectionState::Ready {
                     session = Some(current);
                 }
             }
@@ -403,7 +410,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_server::{Reply, TestArchive, TestServer, folder, in_time};
+    use crate::test_server::{Command, Folders, Reply, TestArchive, TestServer, folder, in_time, message};
 
     #[test]
     fn backoff_delay_follows_5s_doubling_with_300s_cap() {
@@ -427,7 +434,7 @@ mod tests {
 
     /// One pass over the folders Archive, Drafts and Sent, with ids 1 to 3.
     async fn pass(server: &TestServer, archive: &TestArchive) -> Result<(), Error> {
-        let folders = [folder(1, "Archive", 0), folder(2, "Drafts", 0), folder(3, "Sent", 0)];
+        let folders = [folder(1, "Archive"), folder(2, "Drafts"), folder(3, "Sent")];
         let context = archive.context();
         let (mut memory, cancel) = (SyncMemory::default(), CancellationToken::new());
         in_time(sync_all(|| server.connect(), &context, &folders, &mut memory, &cancel)).await
@@ -562,5 +569,216 @@ mod tests {
             "Infrastructure error: connection refused"
         );
         assert_eq!(server.connections(), 1);
+    }
+
+    // --- Continuing from the saved position ---
+
+    /// Passes over Archive alone, as `poll_task` runs them.
+    struct Polling {
+        server: TestServer,
+        archive: TestArchive,
+        context: SyncContext,
+        folders: Vec<FolderConfig>,
+        memory: SyncMemory,
+    }
+
+    impl Polling {
+        fn new(server: &TestServer, archive: &TestArchive) -> Self {
+            Self {
+                server: server.clone(),
+                archive: archive.clone(),
+                context: archive.context(),
+                folders: vec![folder(1, "Archive")],
+                memory: SyncMemory::default(),
+            }
+        }
+
+        async fn pass(&mut self) -> Result<(), Error> {
+            let cancel = CancellationToken::new();
+            let connect = || self.server.connect();
+            in_time(sync_all(connect, &self.context, &self.folders, &mut self.memory, &cancel)).await
+        }
+
+        /// Returns how many passes it took.
+        async fn until_complete(&mut self) -> u32 {
+            for n in 1..=20 {
+                if self.pass().await.is_ok() {
+                    return n;
+                }
+            }
+            panic!("no pass was complete: position {}", self.archive.position(1));
+        }
+    }
+
+    fn uids(range: std::ops::RangeInclusive<u32>) -> Vec<u32> {
+        range.collect()
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_folder_is_downloaded_only_once() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=400)]), TestArchive::default());
+        let mut polling = Polling::new(&server, &archive);
+
+        for _ in 0..3 {
+            polling.pass().await.unwrap();
+        }
+
+        assert_eq!(archive.stored_log(), uids(1..=400));
+        assert_eq!(archive.position(1), 400);
+    }
+
+    #[tokio::test]
+    async fn a_uidvalidity_change_resets_the_folder_only_once() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=400)]), TestArchive::default());
+        archive.set_position(1, 9, 300);
+        let mut polling = Polling::new(&server, &archive);
+
+        for _ in 0..3 {
+            polling.pass().await.unwrap();
+        }
+
+        // The reset, two batches, and the end of each pass.
+        assert_eq!(
+            archive.take_changes(),
+            ["position", "locations", "position", "position", "position", "position", "position"]
+        );
+        assert_eq!(archive.stored_log(), uids(1..=400));
+        assert_eq!(archive.row(1), (1, 400));
+    }
+
+    /// The new UIDVALIDITY is already saved, so the next pass sees no change.
+    /// It must download everything all the same, also after a restart.
+    #[tokio::test]
+    async fn a_uidvalidity_reset_cut_short_still_downloads_everything() {
+        for restart in [false, true] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=400)]), TestArchive::default());
+            archive.set_position(1, 9, 300);
+            archive.fail_to_delete_locations(true);
+            let mut polling = Polling::new(&server, &archive);
+            assert_eq!(polling.pass().await.unwrap_err().to_string(), "Infrastructure error: database is locked");
+            assert_eq!(archive.row(1), (1, 0));
+            archive.fail_to_delete_locations(false);
+            if restart {
+                polling = Polling::new(&server, &archive);
+            }
+
+            polling.pass().await.unwrap();
+
+            assert_eq!(archive.stored_log(), uids(1..=400));
+            assert_eq!(archive.row(1), (1, 400));
+        }
+    }
+
+    /// Both batches close the connection when fetched whole, but every message
+    /// can be fetched alone.
+    #[tokio::test]
+    async fn two_batches_that_close_the_connection_do_not_alternate() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=600)]), TestArchive::default());
+        server.script(|_, command| {
+            let whole = command.is_fetch() && command.uids.end() - command.uids.start() > 1;
+            (whole && *command.uids.start() <= 400).then(|| Reply::close(""))
+        });
+
+        assert_eq!(Polling::new(&server, &archive).until_complete().await, 3);
+
+        assert_eq!(archive.stored_log(), uids(1..=600));
+        assert_eq!(archive.unreadable(), []);
+    }
+
+    /// A script that closes each connection when asked for more than `limit`
+    /// messages in total, after sending that many.
+    fn hang_up_after(limit: usize) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send {
+        let (mut connection, mut left) = (0, 0);
+        move |folders, command| {
+            if command.connection != connection {
+                (connection, left) = (command.connection, limit);
+            }
+            if !command.is_fetch() {
+                return None;
+            }
+            let asked: Vec<u32> = folders[&command.folder].range(command.uids.clone()).copied().collect();
+            if asked.len() <= left {
+                left -= asked.len();
+                return None;
+            }
+            Some(Reply::close(asked.into_iter().take(left).map(message).collect::<String>()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_per_connection_does_not_make_good_messages_unreadable() {
+        for limit in [2, 3, 69, 70, 71, 200, 201] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=400)]), TestArchive::default());
+            server.script(hang_up_after(limit));
+            let mut polling = Polling::new(&server, &archive);
+
+            for _ in 0..450 {
+                if polling.pass().await.is_ok() {
+                    break;
+                }
+            }
+
+            assert_eq!(archive.unreadable_uids(), [] as [u32; 0], "limit {limit}");
+            assert_eq!(archive.stored_log(), uids(1..=400), "limit {limit}");
+            assert!(archive.synced(1));
+        }
+    }
+
+    /// The same for the IDLE task, which has a new connection each time too.
+    #[tokio::test]
+    async fn idle_reconnects_continue_from_the_saved_position() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=400)]), TestArchive::default());
+        let mut limited = hang_up_after(70);
+        server.script(move |folders, command| {
+            // The folder is up to date once the client enters IDLE.
+            if command.text == "IDLE" {
+                return Some(Reply::close(""));
+            }
+            limited(folders, command)
+        });
+        let (context, cancel) = (archive.context(), CancellationToken::new());
+        let folder = folder(1, "Archive");
+        let (mut memory, mut failures) = (SyncMemory::default(), 0);
+
+        // The last ones find nothing new.
+        let mut idled = 0;
+        for _ in 0..20 {
+            let session = server.connect().await.unwrap();
+            let result = in_time(idle_on(session, &context, &folder, &mut memory, &mut failures, &cancel)).await;
+            idled += u32::from(result.err().unwrap().to_string().contains("IDLE"));
+            if idled == 3 {
+                break;
+            }
+        }
+
+        assert_eq!(idled, 3);
+        assert_eq!(archive.unreadable_uids(), [] as [u32; 0]);
+        assert_eq!(archive.stored_log(), uids(1..=400));
+    }
+
+    /// Starting at 0 or at an old position would download mail again.
+    #[tokio::test]
+    async fn a_position_that_cannot_be_read_fails_the_pass() {
+        let (server, archive) = (three_folders(), TestArchive::default());
+        archive.fail_to_read_folders(true);
+
+        let error = pass(&server, &archive).await.unwrap_err();
+
+        assert_eq!(error.to_string(), "Infrastructure error: database is locked");
+        assert_eq!(server.take_commands(), ["LOGOUT"]);
+        assert_eq!(archive.saved(), []);
+    }
+
+    /// Its account was deleted while the task was running.
+    #[tokio::test]
+    async fn a_folder_without_a_row_is_not_downloaded() {
+        let (server, archive) = (three_folders(), TestArchive::default());
+        archive.remove_folder(1);
+
+        let error = pass(&server, &archive).await.unwrap_err();
+
+        assert_eq!(error.to_string(), "Not found");
+        assert!(!server.take_commands().iter().any(|command| command == "SELECT \"Archive\""));
+        assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (false, true, true));
     }
 }

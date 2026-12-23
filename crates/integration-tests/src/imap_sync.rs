@@ -183,8 +183,6 @@ fn params_for(server: ImapServerConfig, folders: &[&Folder]) -> ImapConnectionPa
                 id: f.id,
                 path: f.path.clone(),
                 idle_enabled: f.idle_enabled,
-                uidvalidity: f.uidvalidity,
-                last_uid: f.last_uid,
             })
             .collect(),
         account_label: "A_test: Test (t@e.st)".to_string(),
@@ -509,25 +507,7 @@ async fn uidvalidity_rollover_drops_locations_and_reingests() {
     // Restart with the poisoned cursor. On the next SELECT the engine sees
     // server_uidvalidity (real) != recorded (stale) → rollover cleanup +
     // re-fetch.
-    let restart_folder = FolderConfig {
-        id: archive.id,
-        path: archive.path.clone(),
-        idle_enabled: false,
-        uidvalidity: poisoned.uidvalidity,
-        last_uid: poisoned.last_uid,
-    };
-    adapter
-        .start_account(
-            account_id,
-            ImapConnectionParams {
-                server: gm.server(),
-                credentials: creds(),
-                folders: vec![restart_folder],
-                account_label: "A_test: Test (t@e.st)".to_string(),
-            },
-        )
-        .await
-        .unwrap();
+    adapter.start_account(account_id, params_for(gm.server(), &[&archive])).await.unwrap();
 
     // The engine adopts the server's real UIDVALIDITY (rollover handled) and
     // resets+re-advances the cursor.
@@ -649,8 +629,6 @@ async fn bad_credentials_surface_failure_signal() {
             id: inbox.id,
             path: inbox.path.clone(),
             idle_enabled: false,
-            uidvalidity: inbox.uidvalidity,
-            last_uid: inbox.last_uid,
         }],
         account_label: "A_test: Test (t@e.st)".to_string(),
     };

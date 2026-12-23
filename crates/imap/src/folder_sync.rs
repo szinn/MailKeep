@@ -13,7 +13,7 @@ use async_imap::{
 };
 use chrono::{DateTime, Utc};
 use mk_core::{
-    Error,
+    Error, RepositoryError,
     account::AccountId,
     folder::{FolderId, FolderService},
     imap::{FolderConfig, SyncState, SyncStatus},
@@ -94,16 +94,6 @@ pub(crate) enum ConnectionState {
     Closed,
 }
 
-/// How far a complete pass over a folder got.
-#[derive(Debug)]
-pub(crate) struct Synced {
-    pub position: u32,
-    pub uidvalidity: u32,
-    /// Not `Ready` if the connection closed on a message that was tried again,
-    /// which doesn't fail the pass.
-    pub connection: ConnectionState,
-}
-
 /// Why a folder's pass failed. Its position was saved as far as was safe.
 #[derive(Debug)]
 pub(crate) struct SyncFailure {
@@ -153,11 +143,16 @@ enum Fetch {
     Skip,
 }
 
-/// SELECT a folder, check UIDVALIDITY, list the UIDs above `last_uid`, then
-/// fetch and store them in batches, saving the position after each. Then try
-/// again a few of the messages that couldn't be downloaded before. Returns the
-/// new position together with the server's current UIDVALIDITY, so a caller
-/// (the IDLE loop) can keep an accurate cursor across re-SELECTs.
+/// SELECT a folder, check UIDVALIDITY, list the UIDs above the saved position,
+/// then fetch and store them in batches, saving the position after each. Then
+/// try again a few of the messages that couldn't be downloaded before.
+///
+/// The position is read from the database here, so that every pass continues
+/// where the last one stopped. If it can't be read, or the folder's row is
+/// gone, the pass fails before anything is asked of the server.
+///
+/// Returns the state of the connection. It isn't `Ready` if it closed on a
+/// message that was tried again, which doesn't fail the pass.
 ///
 /// The saved position never passes a message that wasn't stored, recorded as
 /// unreadable or confirmed gone (see [`position_after`]). `last_synced_at` is
@@ -167,8 +162,10 @@ pub(crate) async fn sync_folder<T: Transport>(
     context: &SyncContext,
     folder: &FolderConfig,
     memory: &mut SyncMemory,
-) -> Result<Synced, SyncFailure> {
+) -> Result<ConnectionState, SyncFailure> {
     let account = context.account_label.as_str();
+    let saved = context.folders.get_folder(context.account_id, folder.id).await?;
+    let saved = saved.ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
     let selected = match commands::select(session, &folder.path).await {
         Ok(selected) => selected,
         Err(refusal @ CommandError::Refused(_)) => return Err(refused_select(session, &folder.path, &refusal).await),
@@ -181,8 +178,8 @@ pub(crate) async fn sync_folder<T: Transport>(
     // UIDVALIDITY rollover: if the server's value changed, the old UIDs are
     // meaningless. `handle_uidvalidity_change` resets the cursor and drops the
     // stale message locations; restart this pass from UID 1.
-    let mut position = folder.last_uid;
-    if let Some(known) = folder.uidvalidity
+    let mut position = saved.last_uid;
+    if let Some(known) = saved.uidvalidity
         && known != uidvalidity
     {
         handle_uidvalidity_change(folder.id, uidvalidity, &context.folders, &context.messages).await?;
@@ -283,11 +280,7 @@ pub(crate) async fn sync_folder<T: Transport>(
             "folder sync: new messages"
         );
     }
-    Ok(Synced {
-        position,
-        uidvalidity,
-        connection,
-    })
+    Ok(connection)
 }
 
 /// The folder's unreadable messages. Drops those from another UIDVALIDITY,
@@ -764,6 +757,11 @@ fn is_selectable(entry: &MailboxListData<'_>, path: &str) -> bool {
 /// messages would be skipped on the next pass and the archive view would lose
 /// their locations.
 ///
+/// The new UIDVALIDITY is saved with the cursor, so the next pass sees no
+/// change and doesn't repeat the second step. If that step failed, the re-fetch
+/// updates the locations of all messages still in the folder. Those of messages
+/// no longer there stay, under the old UIDVALIDITY.
+///
 /// Records of unreadable messages are dropped after both steps, by
 /// [`current_records`].
 ///
@@ -806,12 +804,13 @@ mod tests {
     async fn sync_with(session: &mut TestSession, archive: &TestArchive, position: u32, memory: &mut SyncMemory) -> Result<(u32, u32), SyncFailure> {
         sync_at(session, archive, position, memory)
             .await
-            .map(|synced| (synced.position, synced.uidvalidity))
+            .map(|_| (archive.position(1), archive.row(1).0))
     }
 
-    async fn sync_at(session: &mut TestSession, archive: &TestArchive, position: u32, memory: &mut SyncMemory) -> Result<Synced, SyncFailure> {
+    async fn sync_at(session: &mut TestSession, archive: &TestArchive, position: u32, memory: &mut SyncMemory) -> Result<ConnectionState, SyncFailure> {
+        archive.set_position(1, 1, position);
         let context = archive.context();
-        let folder = folder(1, "Archive", position);
+        let folder = folder(1, "Archive");
         in_time(sync_folder(session, &context, &folder, memory)).await
     }
 
@@ -1157,7 +1156,7 @@ mod tests {
         }
     }
 
-    async fn sync_from(server: &TestServer, archive: &TestArchive, position: u32, now: DateTime<Utc>) -> Result<Synced, SyncFailure> {
+    async fn sync_from(server: &TestServer, archive: &TestArchive, position: u32, now: DateTime<Utc>) -> Result<ConnectionState, SyncFailure> {
         archive.set_time(now);
         let mut session = server.connect().await.unwrap();
         sync_at(&mut session, archive, position, &mut SyncMemory::default()).await
@@ -1173,9 +1172,9 @@ mod tests {
         let (server, archive, now) = (archive_server(), TestArchive::default(), Utc::now());
         server.script(refuse(100..=100));
 
-        let synced = sync_from(&server, &archive, 0, now).await.unwrap();
+        let connection = sync_from(&server, &archive, 0, now).await.unwrap();
 
-        assert_eq!((synced.position, synced.connection), (400, ConnectionState::Ready));
+        assert_eq!(connection, ConnectionState::Ready);
         assert_only_100_is_missing(&archive);
         let record = &archive.unreadable()[0];
         assert_eq!((record.folder_id, record.uidvalidity, record.attempts), (1, 1, 1));
@@ -1781,8 +1780,8 @@ mod tests {
 
         // Still refused an hour later.
         server.take_commands();
-        let synced = sync_from(&server, &archive, 400, now + hours(1)).await.unwrap();
-        assert_eq!((synced.position, archive.position(1)), (400, 400));
+        sync_from(&server, &archive, 400, now + hours(1)).await.unwrap();
+        assert_eq!(archive.position(1), 400);
         assert_eq!(fetched(&server), ["100"], "a recorded message needs no check");
         let record = &archive.unreadable()[0];
         assert_eq!((record.attempts, record.next_try_at), (2, now + hours(3)));
@@ -1828,9 +1827,9 @@ mod tests {
         archive.add_unreadable(1, 1, 101, now).await;
         server.script(close_at(100));
 
-        let synced = sync_from(&server, &archive, 400, now + hours(1)).await.unwrap();
+        let connection = sync_from(&server, &archive, 400, now + hours(1)).await.unwrap();
 
-        assert_eq!((synced.position, synced.connection), (400, ConnectionState::Closed));
+        assert_eq!((archive.position(1), connection), (400, ConnectionState::Closed));
         assert!(archive.synced(1));
         let attempts: Vec<_> = archive.unreadable().iter().map(|record| (record.uid, record.attempts)).collect();
         assert_eq!(attempts, [(100, 2), (101, 1)]);
@@ -1859,10 +1858,8 @@ mod tests {
             let (server, archive, now) = (archive_server(), TestArchive::default(), Utc::now());
             archive.add_unreadable(1, 9, 100, now).await;
             archive.add_unreadable(1, 1, 50, now).await;
-            let folder = FolderConfig {
-                uidvalidity: Some(known),
-                ..folder(1, "Archive", position)
-            };
+            archive.set_position(1, known, position);
+            let folder = folder(1, "Archive");
             let mut session = server.connect().await.unwrap();
 
             in_time(sync_folder(&mut session, &archive.context(), &folder, &mut SyncMemory::default()))
@@ -2245,10 +2242,8 @@ mod tests {
         };
         server.script(|_, command| command.is_fetch().then(|| Reply::tagged("", REFUSED)));
         let mut session = server.connect().await.unwrap();
-        let folder = FolderConfig {
-            uidvalidity: Some(9),
-            ..folder(1, "Archive", 300)
-        };
+        archive.set_position(1, 9, 300);
+        let folder = folder(1, "Archive");
 
         sync_folder(&mut session, &archive.context(), &folder, &mut memory).await.unwrap_err();
 
@@ -2366,7 +2361,7 @@ mod tests {
             let listed = in_time(commands::list(&mut session)).await.unwrap();
             assert_eq!(listed[0].delimiter.as_deref(), Some(delimiter));
 
-            let folder = folder(1, &listed[0].name, 0);
+            let folder = folder(1, &listed[0].name);
             in_time(sync_folder(&mut session, &archive.context(), &folder, &mut SyncMemory::default()))
                 .await
                 .unwrap();

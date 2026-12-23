@@ -20,6 +20,8 @@ pub trait FolderService: Send + Sync {
 
     async fn list_folders(&self, account_id: AccountId) -> Result<Vec<Folder>, Error>;
 
+    async fn get_folder(&self, account_id: AccountId, folder_id: FolderId) -> Result<Option<Folder>, Error>;
+
     async fn list_enabled_folders(&self, account_id: AccountId) -> Result<Vec<Folder>, Error>;
 
     async fn set_enabled(&self, folder_id: FolderId, enabled: bool) -> Result<(), Error>;
@@ -71,6 +73,12 @@ impl FolderService for FolderServiceImpl {
 
     async fn list_folders(&self, account_id: AccountId) -> Result<Vec<Folder>, Error> {
         with_read_only_transaction!(self, folder_repository, |tx| folder_repository.list_for_account(tx, account_id).await)
+    }
+
+    async fn get_folder(&self, account_id: AccountId, folder_id: FolderId) -> Result<Option<Folder>, Error> {
+        with_read_only_transaction!(self, folder_repository, |tx| folder_repository
+            .find_by_id_for_account(tx, account_id, folder_id)
+            .await)
     }
 
     async fn list_enabled_folders(&self, account_id: AccountId) -> Result<Vec<Folder>, Error> {
@@ -220,6 +228,18 @@ mod tests {
         let svc = setup_with_folder_repo(repo);
         let folders = svc.list_folders(42).await.unwrap();
         assert_eq!(folders, []);
+    }
+
+    #[tokio::test]
+    async fn get_folder_delegates_to_repo() {
+        let mut repo = MockFolderRepository::new();
+        repo.expect_find_by_id_for_account()
+            .with(always(), eq(42u64), eq(7u64))
+            .times(1)
+            .returning(|_, _, _| Box::pin(async { Ok(None) }));
+
+        let svc = setup_with_folder_repo(repo);
+        assert_eq!(svc.get_folder(42, 7).await.unwrap(), None);
     }
 
     #[tokio::test]

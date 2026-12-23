@@ -42,6 +42,10 @@ impl FolderService for NopFolderService {
         unimplemented!("{PANIC_MSG}")
     }
 
+    async fn get_folder(&self, _account_id: AccountId, _folder_id: FolderId) -> Result<Option<Folder>, Error> {
+        unimplemented!("{PANIC_MSG}")
+    }
+
     async fn list_enabled_folders(&self, _account_id: AccountId) -> Result<Vec<Folder>, Error> {
         unimplemented!("{PANIC_MSG}")
     }

@@ -82,8 +82,6 @@ impl ImapAccountServiceImpl {
             id: f.id,
             path: f.path.clone(),
             idle_enabled: f.idle_enabled,
-            uidvalidity: f.uidvalidity,
-            last_uid: f.last_uid,
         }
     }
 
