@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -402,6 +405,61 @@ async fn test_transient_error_reschedules() {
 
     toplevel_handle.abort();
     let _ = toplevel_handle.await;
+}
+
+// ─── Tests: a job type's own retry policy ──────────────────────────────────
+
+/// Always fails with a permanent error, and asks to have it retried.
+struct RetryAllHandler<const LIMIT: i16> {
+    ran: Arc<AtomicBool>,
+}
+impl<const LIMIT: i16> JobHandler for RetryAllHandler<LIMIT> {
+    const JOB_TYPE: &'static str = "integration.test";
+    const DISPLAY_NAME: &'static str = "Retry-All Handler (integration test)";
+    const RETRY_ALL_ERRORS: bool = true;
+    const MAX_ATTEMPTS: Option<i16> = Some(LIMIT);
+    type Payload = TestPayload;
+    async fn handle(&self, _payload: TestPayload) -> Result<(), Error> {
+        self.ran.store(true, Ordering::SeqCst);
+        Err(Error::Validation("permanently bad message".into()))
+    }
+}
+
+/// Runs one job with the registered handler until the worker records its first
+/// failure, then returns how many jobs are still pending or running.
+async fn pending_after_first_failure<const LIMIT: i16>() -> u64 {
+    let ctx = setup().await;
+    let ran = Arc::new(AtomicBool::new(false));
+    ctx.services.job_service.register(RetryAllHandler::<LIMIT> { ran: ran.clone() });
+
+    let core = ctx.services.clone();
+    let toplevel_handle = tokio::spawn(async move {
+        Toplevel::new(async move |s: &mut SubsystemHandle| {
+            s.start(SubsystemBuilder::new("Core", create_core_subsystem(&core).into_subsystem()));
+        })
+        .handle_shutdown_requests(Duration::from_secs(5))
+        .await
+    });
+
+    ctx.services.job_service.enqueue(&TestPayload { value: 3 }).await.unwrap();
+    assert!(wait_until(|| ran.load(Ordering::SeqCst), Duration::from_secs(5)).await, "handler must run");
+    // Let the worker record the failure.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pending = count_pending(&ctx).await;
+
+    toplevel_handle.abort();
+    let _ = toplevel_handle.await;
+    pending
+}
+
+#[tokio::test]
+async fn test_retry_all_errors_reschedules_permanent_error() {
+    assert_eq!(pending_after_first_failure::<10>().await, 1);
+}
+
+#[tokio::test]
+async fn test_own_attempt_limit_fails_job_for_good() {
+    assert_eq!(pending_after_first_failure::<1>().await, 0);
 }
 
 // ─── Test 4: crash recovery on startup ─────────────────────────────────────

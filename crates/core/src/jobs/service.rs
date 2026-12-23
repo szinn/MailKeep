@@ -55,6 +55,14 @@ pub trait JobService: Send + Sync {
     /// per-record work that should log completion at DEBUG rather than INFO).
     /// Returns `false` if no handler is registered for the type.
     fn handler_quiet(&self, job_type: &str) -> bool;
+
+    /// Whether the handler registered for `job_type` wants permanent errors
+    /// retried. Returns `false` if no handler is registered for the type.
+    fn handler_retry_all_errors(&self, job_type: &str) -> bool;
+
+    /// The attempt limit of the handler registered for `job_type`. Returns
+    /// `None` if it has none, or no handler is registered for the type.
+    fn handler_max_attempts(&self, job_type: &str) -> Option<i16>;
 }
 
 /// Extension methods on [`JobService`] for typed enqueueing and registration.
@@ -183,6 +191,16 @@ impl JobService for JobServiceImpl {
     fn handler_quiet(&self, job_type: &str) -> bool {
         let handlers = self.handlers.read().expect("handler lock poisoned");
         handlers.get(job_type).is_some_and(|h| h.quiet())
+    }
+
+    fn handler_retry_all_errors(&self, job_type: &str) -> bool {
+        let handlers = self.handlers.read().expect("handler lock poisoned");
+        handlers.get(job_type).is_some_and(|h| h.retry_all_errors())
+    }
+
+    fn handler_max_attempts(&self, job_type: &str) -> Option<i16> {
+        let handlers = self.handlers.read().expect("handler lock poisoned");
+        handlers.get(job_type).and_then(|h| h.max_attempts())
     }
 }
 

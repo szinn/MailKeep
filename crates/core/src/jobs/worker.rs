@@ -4,9 +4,31 @@ use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle};
 
 use crate::{
     CoreServices, Error,
-    jobs::{JobRepository, JobService},
+    jobs::{Job, JobRepository, JobService},
     repository::{Repository, transaction},
 };
+
+/// What becomes of a failed job.
+#[derive(Debug, PartialEq, Eq)]
+struct RetryDecision {
+    /// The error may be retried, subject to the job's attempt limit.
+    retryable: bool,
+    /// This failure is final: not retryable, or the last attempt is used up.
+    terminal: bool,
+}
+
+/// Applies the job type's retry policy to a failed job, putting the type's
+/// attempt limit (if it has one) on `job` for [`JobRepository::fail`] to use.
+fn apply_retry_policy(job_service: &dyn JobService, job: &mut Job, error: &Error) -> RetryDecision {
+    if let Some(max_attempts) = job_service.handler_max_attempts(&job.job_type) {
+        job.max_attempts = max_attempts;
+    }
+    let retryable = error.is_transient() || job_service.handler_retry_all_errors(&job.job_type);
+    RetryDecision {
+        retryable,
+        terminal: !retryable || job.attempt >= job.max_attempts,
+    }
+}
 
 pub(crate) struct JobWorker {
     job_service: Arc<dyn JobService>,
@@ -130,7 +152,8 @@ impl IntoSubsystem<Error> for JobWorker {
                     }
                 }
                 Err(e) => {
-                    let terminal = !e.is_transient();
+                    let mut job = job;
+                    let RetryDecision { retryable, terminal } = apply_retry_policy(&*job_service, &mut job, &e);
                     tracing::error!(job_type, job_id, error = %e, terminal, "job handler failed");
                     let msg = e.to_string();
                     let job_repo = job_repo.clone();
@@ -138,10 +161,10 @@ impl IntoSubsystem<Error> for JobWorker {
                         let job = job.clone();
                         let msg = msg.clone();
                         Box::pin(async move {
-                            if terminal {
-                                job_repo.fail_terminal(tx, job, msg).await
-                            } else {
+                            if retryable {
                                 job_repo.fail(tx, job, msg).await
+                            } else {
+                                job_repo.fail_terminal(tx, job, msg).await
                             }
                         })
                     })
@@ -226,7 +249,129 @@ pub(crate) fn create_job_worker_subsystem(core: &Arc<CoreServices>) -> JobWorker
 
 #[cfg(test)]
 mod tests {
-    use crate::{Error, RepositoryError};
+    use std::sync::Arc;
+
+    use super::{RetryDecision, apply_retry_policy};
+    use crate::{
+        Error, RepositoryError,
+        jobs::{Job, JobHandler, JobService, JobServiceExt, JobStatus, create_job_service},
+    };
+
+    struct DefaultPolicyHandler;
+
+    impl JobHandler for DefaultPolicyHandler {
+        const JOB_TYPE: &'static str = "test.default_policy";
+        const DISPLAY_NAME: &'static str = "Default Policy";
+        type Payload = serde_json::Value;
+
+        async fn handle(&self, _payload: serde_json::Value) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    struct PersistentHandler;
+
+    impl JobHandler for PersistentHandler {
+        const JOB_TYPE: &'static str = "test.persistent";
+        const DISPLAY_NAME: &'static str = "Persistent";
+        const RETRY_ALL_ERRORS: bool = true;
+        const MAX_ATTEMPTS: Option<i16> = Some(10);
+        type Payload = serde_json::Value;
+
+        async fn handle(&self, _payload: serde_json::Value) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn job_service() -> Arc<dyn JobService> {
+        let repository_service = Arc::new(
+            crate::repository::testing::default_repository_service_builder()
+                .build()
+                .expect("all fields provided"),
+        );
+        let (service, _notify) = create_job_service(repository_service);
+        service.register(DefaultPolicyHandler);
+        service.register(PersistentHandler);
+        service
+    }
+
+    /// A claimed job as the adapter returns it: `max_attempts` is the stored 3.
+    fn claimed_job(job_type: &str, attempt: i16) -> Job {
+        let now = chrono::Utc::now();
+        Job {
+            id: 1,
+            job_type: job_type.to_owned(),
+            payload: serde_json::json!({}),
+            status: JobStatus::Running,
+            priority: 0,
+            attempt,
+            max_attempts: 3,
+            version: 1,
+            scheduled_at: now,
+            started_at: Some(now),
+            completed_at: None,
+            error_message: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn permanent() -> Error {
+        Error::Infrastructure("permanent".into())
+    }
+
+    fn transient() -> Error {
+        Error::StorageUnavailable("transient".into())
+    }
+
+    /// Returns the decision and the attempt limit left on the job.
+    fn decide(job_type: &str, attempt: i16, error: &Error) -> (RetryDecision, i16) {
+        let mut job = claimed_job(job_type, attempt);
+        let decision = apply_retry_policy(&*job_service(), &mut job, error);
+        (decision, job.max_attempts)
+    }
+
+    const RETRY: RetryDecision = RetryDecision {
+        retryable: true,
+        terminal: false,
+    };
+    const EXHAUSTED: RetryDecision = RetryDecision {
+        retryable: true,
+        terminal: true,
+    };
+    const REJECTED: RetryDecision = RetryDecision {
+        retryable: false,
+        terminal: true,
+    };
+
+    #[test]
+    fn default_policy_rejects_permanent_error_on_first_attempt() {
+        assert_eq!(decide("test.default_policy", 1, &permanent()), (REJECTED, 3));
+    }
+
+    #[test]
+    fn default_policy_gives_transient_error_three_attempts() {
+        assert_eq!(decide("test.default_policy", 2, &transient()), (RETRY, 3));
+        assert_eq!(decide("test.default_policy", 3, &transient()), (EXHAUSTED, 3));
+    }
+
+    #[test]
+    fn own_policy_retries_permanent_error_up_to_own_limit() {
+        assert_eq!(decide("test.persistent", 1, &permanent()), (RETRY, 10));
+        assert_eq!(decide("test.persistent", 9, &permanent()), (RETRY, 10));
+        assert_eq!(decide("test.persistent", 10, &permanent()), (EXHAUSTED, 10));
+    }
+
+    #[test]
+    fn own_limit_applies_to_transient_errors_too() {
+        assert_eq!(decide("test.persistent", 3, &transient()), (RETRY, 10));
+    }
+
+    #[test]
+    fn unregistered_type_keeps_default_policy() {
+        assert_eq!(decide("test.unknown", 1, &permanent()), (REJECTED, 3));
+        assert_eq!(decide("test.unknown", 1, &transient()), (RETRY, 3));
+    }
 
     #[test]
     fn transient_connection_error_is_transient() {

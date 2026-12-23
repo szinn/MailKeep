@@ -12,6 +12,12 @@ pub trait JobHandler: Send + Sync + 'static {
     /// High-volume per-record jobs set this `true` so their completion logs at
     /// DEBUG instead of INFO. Defaults to `false` (control jobs log at INFO).
     const QUIET: bool = false;
+    /// Set `true` to have permanent errors retried too. By default only
+    /// transient errors are retried.
+    const RETRY_ALL_ERRORS: bool = false;
+    /// Attempts before a job of this type fails for good. `None` keeps the
+    /// limit stored with the job.
+    const MAX_ATTEMPTS: Option<i16> = None;
     type Payload: DeserializeOwned + Send;
 
     fn handle(&self, payload: Self::Payload) -> impl Future<Output = Result<(), Error>> + Send;
@@ -28,6 +34,10 @@ pub trait ErasedJobHandler: Send + Sync {
     fn display_name(&self) -> &str;
     /// Whether this handler is high-volume and should log completion at DEBUG.
     fn quiet(&self) -> bool;
+    /// Whether permanent errors are retried as well as transient ones.
+    fn retry_all_errors(&self) -> bool;
+    /// This handler's own attempt limit, if it has one.
+    fn max_attempts(&self) -> Option<i16>;
     fn handle<'a>(&'a self, payload: serde_json::Value) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 }
 
@@ -42,6 +52,14 @@ impl<H: JobHandler> ErasedJobHandler for H {
 
     fn quiet(&self) -> bool {
         H::QUIET
+    }
+
+    fn retry_all_errors(&self) -> bool {
+        H::RETRY_ALL_ERRORS
+    }
+
+    fn max_attempts(&self) -> Option<i16> {
+        H::MAX_ATTEMPTS
     }
 
     fn handle<'a>(&'a self, payload: serde_json::Value) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
@@ -127,5 +145,32 @@ mod tests {
         let quiet_erased: &dyn ErasedJobHandler = &quiet;
         assert!(!loud_erased.quiet());
         assert!(quiet_erased.quiet());
+    }
+
+    struct PersistentHandler;
+
+    impl JobHandler for PersistentHandler {
+        const JOB_TYPE: &'static str = "test.persistent";
+        const DISPLAY_NAME: &'static str = "Persistent Handler";
+        const RETRY_ALL_ERRORS: bool = true;
+        const MAX_ATTEMPTS: Option<i16> = Some(10);
+        type Payload = TestPayload;
+
+        async fn handle(&self, _payload: TestPayload) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn retry_policy_reflects_consts() {
+        let default = TestHandler {
+            observed: Arc::new(Mutex::new(vec![])),
+        };
+        let default_erased: &dyn ErasedJobHandler = &default;
+        let persistent_erased: &dyn ErasedJobHandler = &PersistentHandler;
+        assert!(!default_erased.retry_all_errors());
+        assert_eq!(default_erased.max_attempts(), None);
+        assert!(persistent_erased.retry_all_errors());
+        assert_eq!(persistent_erased.max_attempts(), Some(10));
     }
 }
