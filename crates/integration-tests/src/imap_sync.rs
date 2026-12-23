@@ -91,6 +91,7 @@ fn make_adapter(ctx: &TestContext, poll_interval: Duration) -> ImapAdapter {
         ctx.services.ingest_service.clone(),
         ctx.services.folder_service.clone(),
         ctx.services.message_service.clone(),
+        ctx.services.unreadable_message_service.clone(),
         poll_interval,
         insecure_tls(),
     )

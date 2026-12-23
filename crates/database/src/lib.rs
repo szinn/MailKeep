@@ -19,6 +19,7 @@ use mk_core::{
     message::{MessageAttachmentRepository, MessageLocationRepository, MessageRepository},
     repository::{Repository, RepositoryService, RepositoryServiceBuilder},
     stats::StatsRepository,
+    unreadable::UnreadableMessageRepository,
     user::{UserRepository, UserSettingRepository},
 };
 use sea_orm::{ConnectOptions, Database, DatabaseConnection};
@@ -38,7 +39,8 @@ use crate::{
     adapters::{
         account::AccountRepositoryAdapter, folder::FolderRepositoryAdapter, jobs::JobRepositoryAdapter, message::MessageRepositoryAdapter,
         message_attachment::MessageAttachmentRepositoryAdapter, message_location::MessageLocationRepositoryAdapter, session::SessionRepositoryAdapter,
-        stats::StatsRepositoryAdapter, user::UserRepositoryAdapter, user_settings::UserSettingRepositoryAdapter,
+        stats::StatsRepositoryAdapter, unreadable_message::UnreadableMessageRepositoryAdapter, user::UserRepositoryAdapter,
+        user_settings::UserSettingRepositoryAdapter,
     },
     migrations::Migrator,
     repository::RepositoryImpl,
@@ -98,6 +100,7 @@ pub async fn create_repository_service(database: DatabaseConnection) -> Result<A
         .message_location_repository(Arc::new(MessageLocationRepositoryAdapter::new()) as Arc<dyn MessageLocationRepository>)
         .message_attachment_repository(Arc::new(MessageAttachmentRepositoryAdapter::new()) as Arc<dyn MessageAttachmentRepository>)
         .stats_repository(Arc::new(StatsRepositoryAdapter::new()) as Arc<dyn StatsRepository>)
+        .unreadable_message_repository(Arc::new(UnreadableMessageRepositoryAdapter::new()) as Arc<dyn UnreadableMessageRepository>)
         .build()
         .map_err(|e| Error::Infrastructure(e.to_string()))?;
 

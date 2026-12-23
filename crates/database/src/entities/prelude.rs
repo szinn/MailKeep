@@ -2,6 +2,6 @@
 
 pub(crate) use super::{
     accounts::Entity as Accounts, folders::Entity as Folders, jobs::Entity as Jobs, message_attachments::Entity as MessageAttachments,
-    message_locations::Entity as MessageLocations, messages::Entity as Messages, sessions::Entity as Sessions, user_settings::Entity as UserSettings,
-    users::Entity as Users,
+    message_locations::Entity as MessageLocations, messages::Entity as Messages, sessions::Entity as Sessions,
+    unreadable_messages::Entity as UnreadableMessages, user_settings::Entity as UserSettings, users::Entity as Users,
 };

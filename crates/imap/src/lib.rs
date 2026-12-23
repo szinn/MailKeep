@@ -25,5 +25,5 @@ pub use subsystem::{ImapSubsystem, create_imap_subsystem};
 /// decision) so `main.rs` stays adapter-agnostic and the value never lands on
 /// `ExternalServices`.
 pub fn create_imap_port_factory(poll_interval: Duration) -> ImapPortFactory {
-    Box::new(move |ingest, folders, messages| Arc::new(ImapAdapter::new(ingest, folders, messages, poll_interval)) as Arc<dyn ImapPort>)
+    Box::new(move |ingest, folders, messages, unreadable| Arc::new(ImapAdapter::new(ingest, folders, messages, unreadable, poll_interval)) as Arc<dyn ImapPort>)
 }

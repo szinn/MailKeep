@@ -249,6 +249,47 @@ pub(crate) struct Found {
     pub doubt: Option<String>,
 }
 
+/// The answer to one `UID SEARCH`.
+struct SearchAnswer {
+    /// Only UIDs in the range asked for.
+    uids: BTreeSet<u32>,
+    /// Whether there was a SEARCH line, which may be empty.
+    has_result: bool,
+    limit: Option<MessageLimit>,
+    warning: Option<String>,
+}
+
+async fn search_once<T: Transport>(session: &mut Session<T>, first: u32, last: Option<u32>) -> Result<SearchAnswer, CommandError> {
+    let range_end = last.map_or_else(|| "*".to_string(), |last| last.to_string());
+    let mut answers = Answers::request(session, &format!("UID SEARCH UID {first}:{range_end}")).await?;
+    let mut uids = BTreeSet::new();
+    let mut has_result = false;
+    while let Some(found) = answers
+        .next(|answer| match answer {
+            Response::MailboxData(MailboxDatum::Search(uids)) => Some(uids.clone()),
+            _ => None,
+        })
+        .await?
+    {
+        has_result = true;
+        uids.extend(found);
+    }
+    // `401:*` also returns the last message when its UID is below 401.
+    uids.retain(|uid| *uid >= first && last.is_none_or(|last| *uid <= last));
+    Ok(SearchAnswer {
+        uids,
+        has_result,
+        limit: answers.limit,
+        warning: answers.warning,
+    })
+}
+
+/// Some of the UIDs that exist from `first` to `last`: those the server lists
+/// in one answer. One that is missing may exist all the same.
+pub(crate) async fn uid_search_some<T: Transport>(session: &mut Session<T>, first: u32, last: u32) -> Result<BTreeSet<u32>, CommandError> {
+    Ok(search_once(session, first, Some(last)).await?.uids)
+}
+
 /// The UIDs that exist in the selected folder from `first` to `last`, or to
 /// the end without `last`. If the server stops early, the search is repeated
 /// for the rest.
@@ -260,43 +301,34 @@ pub(crate) async fn uid_search<T: Transport>(session: &mut Session<T>, first: u3
     let mut continued = false;
     let mut end = last;
     loop {
-        let range_end = end.map_or_else(|| "*".to_string(), |end| end.to_string());
-        let mut answers = Answers::request(session, &format!("UID SEARCH UID {first}:{range_end}")).await?;
-        let mut has_result = false;
-        while let Some(found) = answers
-            .next(|answer| match answer {
-                Response::MailboxData(MailboxDatum::Search(uids)) => Some(uids.clone()),
-                _ => None,
-            })
-            .await?
-        {
-            has_result = true;
-            uids.extend(found);
-        }
-        doubt = doubt.or(answers.warning.map(|text| format!("the server warned: {text}")));
+        let answer = search_once(session, first, end).await?;
+        doubt = doubt.or(answer.warning.map(|text| format!("the server warned: {text}")));
 
-        if !has_result {
+        if !answer.has_result {
             // RFC 3501 requires a SEARCH line, but some servers leave it out
             // when nothing matches. If the server stopped early, though, the
             // line is needed to know that no message was passed over.
-            if continued || answers.limit.is_some() {
+            if continued || answer.limit.is_some() {
                 return Err(CommandError::Failed(NO_RESULT.into()));
             }
             doubt.get_or_insert_with(|| NO_RESULT.into());
         }
 
+        let lowest_listed = answer.uids.first().copied();
+        uids.extend(answer.uids);
+
         // The server works from the highest UID down (RFC 9738, 3.1), so what
-        // is left is below the lowest one it got to.
-        let Some(limit) = answers.limit else { break };
-        match limit.lowest_uid {
+        // is left is below the lowest one it got to. If it claims to have got
+        // lower than what it listed, don't believe it: the messages in between
+        // would be passed over. So if it listed nothing, nothing is known.
+        let Some(limit) = answer.limit else { break };
+        match limit.lowest_uid.zip(lowest_listed).map(|(lowest, listed)| lowest.max(listed)) {
             Some(lowest) if lowest == first => break,
             Some(lowest) if lowest > first && end.is_none_or(|end| lowest <= end) => end = Some(lowest - 1),
             _ => return Err(CommandError::Failed("the server limited the search and can't continue it".into())),
         }
         continued = true;
     }
-    // `401:*` also returns the last message when its UID is below 401.
-    uids.retain(|uid| *uid >= first && last.is_none_or(|last| *uid <= last));
     Ok(Found { uids, doubt })
 }
 

@@ -14,6 +14,7 @@ use mk_core::{
     imap::{ImapConnectionParams, ImapCredentials, ImapPort, ImapServerConfig, RemoteFolder, SyncStatus, special_use_from_attributes},
     ingest::IngestService,
     message::MessageService,
+    unreadable::UnreadableMessageService,
 };
 use rustls::ClientConfig;
 use tokio::{sync::Mutex, task::JoinSet};
@@ -35,6 +36,7 @@ pub struct ImapAdapter {
     ingest_service: Arc<dyn IngestService>,
     folder_service: Arc<dyn FolderService>,
     message_service: Arc<dyn MessageService>,
+    unreadable_message_service: Arc<dyn UnreadableMessageService>,
     // Interval between poll passes over the non-IDLE folders.
     poll_interval: Duration,
     tracked: Mutex<HashMap<AccountId, AccountHandle>>,
@@ -48,6 +50,7 @@ impl ImapAdapter {
         ingest_service: Arc<dyn IngestService>,
         folder_service: Arc<dyn FolderService>,
         message_service: Arc<dyn MessageService>,
+        unreadable_message_service: Arc<dyn UnreadableMessageService>,
         poll_interval: Duration,
     ) -> Self {
         Self {
@@ -55,6 +58,7 @@ impl ImapAdapter {
             ingest_service,
             folder_service,
             message_service,
+            unreadable_message_service,
             poll_interval,
             tracked: Mutex::new(HashMap::new()),
         }
@@ -66,12 +70,13 @@ impl ImapAdapter {
     /// into production sync.
     #[must_use]
     pub fn probe() -> Self {
-        let (ingest_service, folder_service, message_service) = crate::probe::nop_services();
+        let (ingest_service, folder_service, message_service, unreadable_message_service) = crate::probe::nop_services();
         Self {
             tls_config: production_client_config(),
             ingest_service,
             folder_service,
             message_service,
+            unreadable_message_service,
             poll_interval: Duration::from_secs(300),
             tracked: Mutex::new(HashMap::new()),
         }
@@ -88,6 +93,7 @@ impl ImapAdapter {
         ingest_service: Arc<dyn IngestService>,
         folder_service: Arc<dyn FolderService>,
         message_service: Arc<dyn MessageService>,
+        unreadable_message_service: Arc<dyn UnreadableMessageService>,
         poll_interval: Duration,
         tls_config: Arc<ClientConfig>,
     ) -> Self {
@@ -96,6 +102,7 @@ impl ImapAdapter {
             ingest_service,
             folder_service,
             message_service,
+            unreadable_message_service,
             poll_interval,
             tracked: Mutex::new(HashMap::new()),
         }
@@ -107,12 +114,13 @@ impl ImapAdapter {
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn probe_with_tls_config(tls_config: Arc<ClientConfig>) -> Self {
-        let (ingest_service, folder_service, message_service) = crate::probe::nop_services();
+        let (ingest_service, folder_service, message_service, unreadable_message_service) = crate::probe::nop_services();
         Self {
             tls_config,
             ingest_service,
             folder_service,
             message_service,
+            unreadable_message_service,
             poll_interval: Duration::from_secs(300),
             tracked: Mutex::new(HashMap::new()),
         }
@@ -218,6 +226,7 @@ impl ImapPort for ImapAdapter {
             let ingest = self.ingest_service.clone();
             let folders = self.folder_service.clone();
             let messages = self.message_service.clone();
+            let unreadable = self.unreadable_message_service.clone();
             let tls = self.tls_config.clone();
             let server = params.server.clone();
             let creds = params.credentials.clone();
@@ -234,6 +243,7 @@ impl ImapPort for ImapAdapter {
                     ingest,
                     folders,
                     messages,
+                    unreadable,
                     tls,
                     status_for_task,
                     cancel_for_task,
@@ -249,6 +259,7 @@ impl ImapPort for ImapAdapter {
             let ingest = self.ingest_service.clone();
             let folders = self.folder_service.clone();
             let messages = self.message_service.clone();
+            let unreadable = self.unreadable_message_service.clone();
             let tls = self.tls_config.clone();
             let poll_interval = self.poll_interval;
             let server = params.server.clone();
@@ -267,6 +278,7 @@ impl ImapPort for ImapAdapter {
                     ingest,
                     folders,
                     messages,
+                    unreadable,
                     tls,
                     status_for_task,
                     cancel_for_task,

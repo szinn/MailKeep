@@ -37,6 +37,7 @@ use mk_core::{
     repository::{RepositoryService, transaction},
     test_support::{default_external_services_builder, test_cipher_service},
     types::{ContentHash, EmailAddress},
+    unreadable::UnreadableMessageService,
     user::{NewUser, User},
 };
 use mk_database::create_repository_service;
@@ -66,8 +67,15 @@ async fn setup_pipeline() -> TestContext {
     let repository_service = create_repository_service(db).await.unwrap();
 
     let imap_port_factory: ImapPortFactory = Box::new(
-        |ingest: Arc<dyn IngestService>, folders: Arc<dyn FolderService>, messages: Arc<dyn MessageService>| {
-            Arc::new(ImapAdapter::with_tls_config(ingest, folders, messages, Duration::from_secs(1), insecure_tls())) as Arc<dyn ImapPort>
+        |ingest: Arc<dyn IngestService>, folders: Arc<dyn FolderService>, messages: Arc<dyn MessageService>, unreadable: Arc<dyn UnreadableMessageService>| {
+            Arc::new(ImapAdapter::with_tls_config(
+                ingest,
+                folders,
+                messages,
+                unreadable,
+                Duration::from_secs(1),
+                insecure_tls(),
+            )) as Arc<dyn ImapPort>
         },
     );
 

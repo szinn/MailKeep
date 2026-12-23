@@ -72,7 +72,7 @@ async fn setup() -> Stack {
             .raw_storage_service(storage.raw_storage_service)
             .attachment_storage_service(storage.attachment_storage_service)
             .search_service(create_search_service(index.clone(), repos.clone()))
-            .imap_port_factory(Box::new(move |_, _, _| Arc::new(port) as Arc<dyn ImapPort>))
+            .imap_port_factory(Box::new(move |_, _, _, _| Arc::new(port) as Arc<dyn ImapPort>))
             .build()
             .unwrap(),
     )

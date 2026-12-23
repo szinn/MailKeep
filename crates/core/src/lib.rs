@@ -14,6 +14,7 @@ pub mod stats;
 pub mod storage;
 pub mod token;
 pub mod types;
+pub mod unreadable;
 pub mod user;
 
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use crate::{
     search::SearchService,
     stats::{StatsService, StatsServiceImpl},
     storage::{AttachmentStorageService, RawStorageService},
+    unreadable::{UnreadableMessageService, UnreadableMessageServiceImpl},
     user::{UserService, UserServiceImpl, UserSettingService, UserSettingServiceImpl},
 };
 
@@ -74,6 +76,7 @@ pub struct CoreServices {
     pub search_service: Arc<dyn SearchService>,
     pub job_service: Arc<dyn JobService>,
     pub stats_service: Arc<dyn StatsService>,
+    pub unreadable_message_service: Arc<dyn UnreadableMessageService>,
     pub repository_service: Arc<RepositoryService>,
     pub job_concurrency: usize,
     pub(crate) wake_notify: Arc<tokio::sync::Notify>,
@@ -97,6 +100,7 @@ impl CoreServices {
         let folder_service: Arc<dyn FolderService> = Arc::new(FolderServiceImpl::new(repository_service.clone()));
         let message_service: Arc<dyn MessageService> = Arc::new(MessageServiceImpl::new(repository_service.clone()));
         let stats_service: Arc<dyn StatsService> = Arc::new(StatsServiceImpl::new(repository_service.clone()));
+        let unreadable_message_service: Arc<dyn UnreadableMessageService> = Arc::new(UnreadableMessageServiceImpl::new(repository_service.clone()));
         let ingest_service = create_ingest_service(raw_storage_service.clone(), job_service.clone());
 
         let account_service: Arc<dyn AccountService> = Arc::new(AccountServiceImpl::new(
@@ -105,7 +109,12 @@ impl CoreServices {
             event_service.clone(),
         ));
 
-        let imap_port = imap_port_factory(ingest_service.clone(), folder_service.clone(), message_service.clone());
+        let imap_port = imap_port_factory(
+            ingest_service.clone(),
+            folder_service.clone(),
+            message_service.clone(),
+            unreadable_message_service.clone(),
+        );
         let imap_account_service = create_imap_account_service(imap_port, account_service.clone(), folder_service.clone(), cipher_service.clone());
 
         Self {
@@ -124,6 +133,7 @@ impl CoreServices {
             search_service,
             job_service,
             stats_service,
+            unreadable_message_service,
             repository_service,
             job_concurrency,
             wake_notify,

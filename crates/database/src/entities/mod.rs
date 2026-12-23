@@ -9,5 +9,6 @@ pub(crate) mod message_attachments;
 pub(crate) mod message_locations;
 pub(crate) mod messages;
 pub(crate) mod sessions;
+pub(crate) mod unreadable_messages;
 pub(crate) mod user_settings;
 pub(crate) mod users;

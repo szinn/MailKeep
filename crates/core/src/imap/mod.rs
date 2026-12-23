@@ -9,7 +9,7 @@ mod service;
 
 use std::sync::Arc;
 
-use crate::{folder::FolderService, ingest::IngestService, message::MessageService};
+use crate::{folder::FolderService, ingest::IngestService, message::MessageService, unreadable::UnreadableMessageService};
 
 /// Factory that constructs the IMAP adapter inside `CoreServices::new`, given
 /// the core services it depends on. Keeps `core` adapter-agnostic: the concrete
@@ -17,9 +17,10 @@ use crate::{folder::FolderService, ingest::IngestService, message::MessageServic
 /// depending on the adapter crate. Consumed exactly once.
 ///
 /// Takes `IngestService` (raw-message ingestion), `FolderService` (sync-cursor
-/// persistence), and `MessageService` (location cleanup on UIDVALIDITY
-/// rollover).
-pub type ImapPortFactory = Box<dyn FnOnce(Arc<dyn IngestService>, Arc<dyn FolderService>, Arc<dyn MessageService>) -> Arc<dyn ImapPort> + Send>;
+/// persistence), `MessageService` (location cleanup on UIDVALIDITY rollover),
+/// and `UnreadableMessageService` (messages to ask for again later).
+pub type ImapPortFactory =
+    Box<dyn FnOnce(Arc<dyn IngestService>, Arc<dyn FolderService>, Arc<dyn MessageService>, Arc<dyn UnreadableMessageService>) -> Arc<dyn ImapPort> + Send>;
 
 pub use model::{
     FolderConfig, ImapConnectionParams, ImapCredentials, ImapServerConfig, RemoteFolder, SyncState, SyncStatus, TlsMode, special_use_from_attributes,

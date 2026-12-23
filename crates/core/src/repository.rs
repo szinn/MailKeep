@@ -10,6 +10,7 @@ use crate::{
     jobs::JobRepository,
     message::{MessageAttachmentRepository, MessageLocationRepository, MessageRepository},
     stats::StatsRepository,
+    unreadable::UnreadableMessageRepository,
     user::{UserRepository, UserSettingRepository},
 };
 
@@ -27,6 +28,7 @@ pub struct RepositoryService {
     message_location_repository: Arc<dyn MessageLocationRepository>,
     message_attachment_repository: Arc<dyn MessageAttachmentRepository>,
     stats_repository: Arc<dyn StatsRepository>,
+    unreadable_message_repository: Arc<dyn UnreadableMessageRepository>,
 }
 
 impl RepositoryService {
@@ -94,6 +96,12 @@ impl RepositoryService {
     #[must_use]
     pub fn stats_repository(&self) -> &Arc<dyn StatsRepository> {
         &self.stats_repository
+    }
+
+    /// Returns a reference to the unreadable message repository.
+    #[must_use]
+    pub fn unreadable_message_repository(&self) -> &Arc<dyn UnreadableMessageRepository> {
+        &self.unreadable_message_repository
     }
 }
 
@@ -232,6 +240,7 @@ pub mod testing {
         jobs::repository::MockJobRepository,
         message::repository::{MockMessageAttachmentRepository, MockMessageLocationRepository, MockMessageRepository},
         stats::repository::MockStatsRepository,
+        unreadable::repository::MockUnreadableMessageRepository,
         user::repository::{user::MockUserRepository, user_settings::MockUserSettingRepository},
     };
 
@@ -323,5 +332,6 @@ pub mod testing {
             .message_location_repository(Arc::new(MockMessageLocationRepository::new()))
             .message_attachment_repository(Arc::new(MockMessageAttachmentRepository::new()))
             .stats_repository(Arc::new(MockStatsRepository::new()))
+            .unreadable_message_repository(Arc::new(MockUnreadableMessageRepository::new()))
     }
 }

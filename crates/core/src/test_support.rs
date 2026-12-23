@@ -13,6 +13,7 @@ use crate::{
     search::{SearchResults, SearchService},
     storage::{AttachmentStorageService, RawStorageService},
     types::ContentHash,
+    unreadable::UnreadableMessageService,
     user::UserId,
 };
 
@@ -126,6 +127,9 @@ pub fn default_external_services_builder() -> ExternalServicesBuilder {
         .search_service(Arc::new(NopSearchService) as Arc<dyn SearchService>)
         .job_concurrency(1)
         .imap_port_factory(Box::new(
-            |_ingest: Arc<dyn IngestService>, _folders: Arc<dyn FolderService>, _messages: Arc<dyn MessageService>| Arc::new(NopImapPort) as Arc<dyn ImapPort>,
+            |_ingest: Arc<dyn IngestService>,
+             _folders: Arc<dyn FolderService>,
+             _messages: Arc<dyn MessageService>,
+             _unreadable: Arc<dyn UnreadableMessageService>| Arc::new(NopImapPort) as Arc<dyn ImapPort>,
         ))
 }

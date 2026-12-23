@@ -5,7 +5,7 @@
 //! can replace any answer.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write,
     ops::RangeInclusive,
     sync::{Arc, Mutex},
@@ -23,6 +23,7 @@ use mk_core::{
     ingest::{IngestRequest, IngestResult, IngestService},
     message::{Message, MessageAttachment, MessageFlags, MessageId, MessageService, MessageToken, ParsedMessage, RecordedMessage},
     types::ContentHash,
+    unreadable::{UnreadableMessage, UnreadableMessageService, retry_delay},
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
@@ -274,6 +275,22 @@ struct Records {
     stored: Vec<(FolderId, u32)>,
     saved: Vec<Saved>,
     fails_to_store: Option<u32>,
+    unreadable: Vec<UnreadableMessage>,
+    /// Makes changes to the unreadable messages fail.
+    fails_to_record: bool,
+    /// The real time, unless set.
+    time: Option<DateTime<Utc>>,
+    /// What changed, in order: positions, locations and unreadable messages.
+    changes: Vec<&'static str>,
+}
+
+impl Records {
+    fn check_can_record(&self) -> Result<(), Error> {
+        if self.fails_to_record {
+            return Err(Error::Infrastructure("database is locked".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Stands in for storage and the database.
@@ -284,6 +301,15 @@ impl TestArchive {
     /// Makes storing message `uid` fail.
     pub(crate) fn fail_to_store(&self, uid: Option<u32>) {
         self.0.lock().unwrap().fails_to_store = uid;
+    }
+
+    /// Makes recording and removing unreadable messages fail.
+    pub(crate) fn fail_to_record(&self, fails: bool) {
+        self.0.lock().unwrap().fails_to_record = fails;
+    }
+
+    pub(crate) fn set_time(&self, time: DateTime<Utc>) {
+        self.0.lock().unwrap().time = Some(time);
     }
 
     /// The stored UIDs of a folder, in order and without repeats.
@@ -307,11 +333,36 @@ impl TestArchive {
         self.saved().iter().any(|saved| saved.folder == folder && saved.synced)
     }
 
+    /// Every message handed to storage, in order and with repeats.
+    pub(crate) fn stored_log(&self) -> Vec<u32> {
+        self.0.lock().unwrap().stored.iter().map(|(_, uid)| *uid).collect()
+    }
+
+    pub(crate) fn unreadable(&self) -> Vec<UnreadableMessage> {
+        self.0.lock().unwrap().unreadable.clone()
+    }
+
+    /// The UIDs recorded as unreadable, in the order they were recorded.
+    pub(crate) fn unreadable_uids(&self) -> Vec<u32> {
+        self.unreadable().iter().map(|record| record.uid).collect()
+    }
+
+    /// Records a message as unreadable since `at`.
+    pub(crate) async fn add_unreadable(&self, folder: FolderId, uidvalidity: u32, uid: u32, at: DateTime<Utc>) {
+        self.record_failure(folder, uidvalidity, uid, "refused", at).await.unwrap();
+    }
+
+    pub(crate) fn take_changes(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.0.lock().unwrap().changes)
+    }
+
     pub(crate) fn context(&self) -> SyncContext {
         let mut folders = MockFolderService::new();
         let records = self.0.clone();
         folders.expect_record_sync_progress().returning(move |folder, uidvalidity, uid, synced_at| {
-            records.lock().unwrap().saved.push(Saved {
+            let mut records = records.lock().unwrap();
+            records.changes.push("position");
+            records.saved.push(Saved {
                 folder,
                 uidvalidity,
                 uid,
@@ -319,12 +370,15 @@ impl TestArchive {
             });
             Ok(())
         });
+        let clock = self.0.clone();
         SyncContext {
             account_id: 1,
             account_label: "test".into(),
             ingest: Arc::new(self.clone()),
             folders: Arc::new(folders),
             messages: Arc::new(self.clone()),
+            unreadable: Arc::new(self.clone()),
+            clock: Arc::new(move || clock.lock().unwrap().time.unwrap_or_else(Utc::now)),
             status: Arc::new(tokio::sync::Mutex::new(initial_status())),
         }
     }
@@ -359,6 +413,7 @@ impl IngestService for TestArchive {
 #[async_trait]
 impl MessageService for TestArchive {
     async fn delete_locations_for_folder(&self, _folder_id: FolderId) -> Result<u64, Error> {
+        self.0.lock().unwrap().changes.push("locations");
         Ok(0)
     }
 
@@ -392,6 +447,61 @@ impl MessageService for TestArchive {
         _user_id: mk_core::user::UserId,
         _token: MessageToken,
     ) -> Result<Option<(Message, Vec<MessageAttachment>)>, Error> {
+        unimplemented!()
+    }
+}
+
+#[async_trait]
+impl UnreadableMessageService for TestArchive {
+    async fn list_for_folder(&self, folder_id: FolderId) -> Result<Vec<UnreadableMessage>, Error> {
+        Ok(self.unreadable().into_iter().filter(|record| record.folder_id == folder_id).collect())
+    }
+
+    async fn record_failure(&self, folder_id: FolderId, uidvalidity: u32, uid: u32, error: &str, now: DateTime<Utc>) -> Result<UnreadableMessage, Error> {
+        let mut records = self.0.lock().unwrap();
+        records.check_can_record()?;
+        let key = (folder_id, uidvalidity, uid);
+        let index = records.unreadable.iter().position(|r| (r.folder_id, r.uidvalidity, r.uid) == key);
+        let index = index.unwrap_or_else(|| {
+            records.unreadable.push(UnreadableMessage {
+                id: 1,
+                version: 1,
+                folder_id,
+                uidvalidity,
+                uid,
+                attempts: 0,
+                next_try_at: now,
+                last_error: String::new(),
+                created_at: now,
+                updated_at: now,
+            });
+            records.unreadable.len() - 1
+        });
+        let record = &mut records.unreadable[index];
+        record.attempts += 1;
+        record.next_try_at = now + retry_delay(record.attempts);
+        record.last_error = error.into();
+        Ok(record.clone())
+    }
+
+    async fn remove(&self, folder_id: FolderId, uidvalidity: u32, uid: u32) -> Result<(), Error> {
+        let mut records = self.0.lock().unwrap();
+        records.check_can_record()?;
+        records
+            .unreadable
+            .retain(|r| (r.folder_id, r.uidvalidity, r.uid) != (folder_id, uidvalidity, uid));
+        Ok(())
+    }
+
+    async fn remove_outdated(&self, folder_id: FolderId, uidvalidity: u32) -> Result<u64, Error> {
+        let mut records = self.0.lock().unwrap();
+        records.changes.push("unreadable");
+        let before = records.unreadable.len();
+        records.unreadable.retain(|r| r.folder_id != folder_id || r.uidvalidity == uidvalidity);
+        Ok((before - records.unreadable.len()) as u64)
+    }
+
+    async fn count_by_account(&self, _account_ids: &[AccountId]) -> Result<HashMap<AccountId, u64>, Error> {
         unimplemented!()
     }
 }

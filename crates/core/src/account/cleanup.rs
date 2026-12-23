@@ -509,7 +509,7 @@ mod tests {
             .attachment_storage_service(Arc::new(attachments))
             .search_service(Arc::new(search))
             .job_concurrency(1)
-            .imap_port_factory(Box::new(move |_, _, _| Arc::new(port) as Arc<dyn ImapPort>))
+            .imap_port_factory(Box::new(move |_, _, _, _| Arc::new(port) as Arc<dyn ImapPort>))
             .build()
             .unwrap();
         let core = Arc::new(CoreServices::new(external));

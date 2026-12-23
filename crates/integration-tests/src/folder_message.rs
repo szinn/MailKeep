@@ -164,6 +164,40 @@ async fn cascade_on_account_delete_removes_all_child_tables() {
     assert!(!location_exists(&ctx.repos, message_id, folder.id).await, "locations should cascade");
 }
 
+/// Records of unreadable messages go with the account's folders, so deleting an
+/// account needs no step of its own for them.
+#[tokio::test]
+async fn unreadable_messages_are_counted_and_go_with_their_account() {
+    let ctx = setup().await;
+    let service = &ctx.services.unreadable_message_service;
+    let user = make_user(&ctx, "alice", "alice@example.com").await;
+    let gone = make_account(&ctx, user.id, "gone.example.com").await;
+    let kept = make_account(&ctx, user.id, "kept.example.com").await;
+    let gone_folder = make_folder(&ctx, gone, "INBOX", Some(SpecialUse::Inbox)).await;
+    let kept_folder = make_folder(&ctx, kept, "INBOX", Some(SpecialUse::Inbox)).await;
+    let now = Utc::now();
+    for (folder_id, uid) in [(gone_folder.id, 1), (gone_folder.id, 2), (gone_folder.id, 2), (kept_folder.id, 1)] {
+        service.record_failure(folder_id, 1000, uid, "refused", now).await.unwrap();
+    }
+    assert_eq!(service.count_by_account(&[gone, kept]).await.unwrap(), [(gone, 2), (kept, 1)].into());
+    let attempts: Vec<_> = service
+        .list_for_folder(gone_folder.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.uid, r.attempts))
+        .collect();
+    assert_eq!(attempts, [(1, 1), (2, 2)]);
+
+    ctx.services.account_service.delete_account(user.id, gone).await.unwrap();
+
+    assert_eq!(service.list_for_folder(gone_folder.id).await.unwrap(), []);
+    assert_eq!(service.count_by_account(&[gone, kept]).await.unwrap(), [(kept, 1)].into());
+
+    service.remove(kept_folder.id, 1000, 1).await.unwrap();
+    assert!(service.count_by_account(&[gone, kept]).await.unwrap().is_empty());
+}
+
 // ─── Test 2: UIDVALIDITY rollover drops only locations ────────────────────
 
 #[tokio::test]

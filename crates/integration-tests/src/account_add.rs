@@ -35,6 +35,7 @@ use mk_core::{
     message::MessageService,
     test_support::{default_external_services_builder, test_cipher_service},
     types::EmailAddress,
+    unreadable::UnreadableMessageService,
     user::NewUser,
 };
 use mk_database::create_repository_service;
@@ -70,8 +71,15 @@ async fn setup_pipeline() -> TestContext {
     // The adapter is built inside `create_services` via this factory, so the
     // start_account path drives the same port the server fn would.
     let imap_port_factory: ImapPortFactory = Box::new(
-        |ingest: Arc<dyn IngestService>, folders: Arc<dyn FolderService>, messages: Arc<dyn MessageService>| {
-            Arc::new(ImapAdapter::with_tls_config(ingest, folders, messages, Duration::from_secs(1), insecure_tls())) as Arc<dyn ImapPort>
+        |ingest: Arc<dyn IngestService>, folders: Arc<dyn FolderService>, messages: Arc<dyn MessageService>, unreadable: Arc<dyn UnreadableMessageService>| {
+            Arc::new(ImapAdapter::with_tls_config(
+                ingest,
+                folders,
+                messages,
+                unreadable,
+                Duration::from_secs(1),
+                insecure_tls(),
+            )) as Arc<dyn ImapPort>
         },
     );
 

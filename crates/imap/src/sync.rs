@@ -23,6 +23,7 @@ use mk_core::{
     imap::{FolderConfig, ImapCredentials, ImapServerConfig, SyncState, SyncStatus},
     ingest::IngestService,
     message::MessageService,
+    unreadable::UnreadableMessageService,
 };
 use rustls::ClientConfig;
 use tokio::{sync::Mutex, task::JoinSet};
@@ -31,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     commands::Transport,
     connect::connect_and_login,
-    folder_sync::{ConnectionState, OneAtATime, SyncContext, sync_folder},
+    folder_sync::{ConnectionState, SyncContext, SyncMemory, sync_folder},
 };
 
 /// Live handle for one tracked account's background work. To stop it cleanly,
@@ -106,6 +107,7 @@ pub(crate) async fn poll_task(
     ingest: Arc<dyn IngestService>,
     folders: Arc<dyn FolderService>,
     messages: Arc<dyn MessageService>,
+    unreadable: Arc<dyn UnreadableMessageService>,
     tls: Arc<ClientConfig>,
     status: Arc<Mutex<SyncStatus>>,
     cancel: CancellationToken,
@@ -120,9 +122,11 @@ pub(crate) async fn poll_task(
         ingest,
         folders,
         messages,
+        unreadable,
+        clock: Arc::new(Utc::now),
         status: status.clone(),
     };
-    let mut one_at_a_time = OneAtATime::default();
+    let mut memory = SyncMemory::default();
     let mut failures: u32 = 0;
 
     loop {
@@ -133,7 +137,7 @@ pub(crate) async fn poll_task(
         };
 
         let connect = || connect_and_login(&server, &creds, tls.clone());
-        let pass = sync_all(connect, &context, &folders_cfg, &mut one_at_a_time, &cancel).await;
+        let pass = sync_all(connect, &context, &folders_cfg, &mut memory, &cancel).await;
 
         let wait = match pass {
             Ok(()) => {
@@ -166,6 +170,14 @@ pub(crate) async fn poll_task(
     }
 }
 
+/// Why the IDLE task is done with a connection, other than a failure.
+enum IdleEnd {
+    Cancelled,
+    /// It closed on an unreadable message that was tried again. The folder is
+    /// up to date, so this isn't a failure, but IDLE needs a new connection.
+    ConnectionUsedUp,
+}
+
 /// IDLE-sync the single `idle_enabled` folder on its own dedicated connection.
 ///
 /// Connects, SELECTs the folder (re-checking UIDVALIDITY through
@@ -190,6 +202,7 @@ pub(crate) async fn idle_task(
     ingest: Arc<dyn IngestService>,
     folders: Arc<dyn FolderService>,
     messages: Arc<dyn MessageService>,
+    unreadable: Arc<dyn UnreadableMessageService>,
     tls: Arc<ClientConfig>,
     status: Arc<Mutex<SyncStatus>>,
     cancel: CancellationToken,
@@ -204,9 +217,11 @@ pub(crate) async fn idle_task(
         ingest,
         folders,
         messages,
+        unreadable,
+        clock: Arc::new(Utc::now),
         status: status.clone(),
     };
-    let mut one_at_a_time = OneAtATime::default();
+    let mut memory = SyncMemory::default();
     let mut failures: u32 = 0;
 
     loop {
@@ -221,10 +236,9 @@ pub(crate) async fn idle_task(
         };
 
         // One connection's lifetime: connect, then loop fetch→IDLE→fetch until
-        // cancelled or an error forces a reconnect. Returns `Ok(())` when the
-        // loop exited because of cancellation (clean shutdown); `Err` forces a
-        // backoff + reconnect.
-        let outcome: Result<(), Error> = async {
+        // cancelled or a reconnect is needed. `Err` counts as a failure and
+        // forces a backoff + reconnect.
+        let outcome: Result<IdleEnd, Error> = async {
             let mut session = connect_and_login(&server, &creds, tls.clone()).await?;
             // Local cursor, kept accurate across re-SELECTs from sync_folder's
             // returned (high_uid, uidvalidity).
@@ -233,14 +247,12 @@ pub(crate) async fn idle_task(
             loop {
                 if cancel.is_cancelled() {
                     let _ = session.logout().await;
-                    return Ok(());
+                    return Ok(IdleEnd::Cancelled);
                 }
 
-                let (high, server_uidvalidity) = sync_folder(&mut session, &context, &cur, &mut one_at_a_time)
-                    .await
-                    .map_err(|failure| failure.error)?;
-                cur.last_uid = high;
-                cur.uidvalidity = Some(server_uidvalidity);
+                let synced = sync_folder(&mut session, &context, &cur, &mut memory).await.map_err(|failure| failure.error)?;
+                cur.last_uid = synced.position;
+                cur.uidvalidity = Some(synced.uidvalidity);
 
                 // A fetch pass succeeded: reset failures and report Idle while
                 // parked in IDLE.
@@ -250,6 +262,10 @@ pub(crate) async fn idle_task(
                     s.state = SyncState::Idle;
                     s.last_sync_finished_at = Some(Utc::now());
                 };
+
+                if synced.connection != ConnectionState::Ready {
+                    return Ok(IdleEnd::ConnectionUsedUp);
+                }
 
                 // Enter IDLE. `idle()` consumes the session; `done()` returns
                 // it.
@@ -282,7 +298,7 @@ pub(crate) async fn idle_task(
 
                 if cancelled {
                     let _ = session.logout().await;
-                    return Ok(());
+                    return Ok(IdleEnd::Cancelled);
                 }
                 // Otherwise loop: re-SELECT + fetch + re-enter IDLE.
             }
@@ -290,7 +306,13 @@ pub(crate) async fn idle_task(
         .await;
 
         match outcome {
-            Ok(()) => break, // cancelled cleanly
+            Ok(IdleEnd::Cancelled) => break,
+            Ok(IdleEnd::ConnectionUsedUp) => {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(backoff_delay(0)) => {}
+                }
+            }
             Err(e) => {
                 failures = failures.saturating_add(1);
                 tracing::warn!(account = %account_label, failures, folder = %folder.path, error = %e, "IDLE connection failed");
@@ -313,14 +335,14 @@ pub(crate) async fn idle_task(
 /// One pass over an account's polled folders, connecting with `connect`.
 ///
 /// A folder's failure doesn't stop the others, but the pass still fails, with
-/// the first folder's error. If a failure used up the connection, the remaining
+/// the first folder's error. If a folder used up the connection, the remaining
 /// folders get a new one. If that can't be had, the pass ends there, so that a
 /// server refusing connections isn't asked once per folder.
 async fn sync_all<T, C, F>(
     connect: C,
     context: &SyncContext,
     folders: &[FolderConfig],
-    one_at_a_time: &mut OneAtATime,
+    memory: &mut SyncMemory,
     cancel: &CancellationToken,
 ) -> Result<(), Error>
 where
@@ -346,8 +368,12 @@ where
                 }
             },
         };
-        match sync_folder(&mut current, context, folder, one_at_a_time).await {
-            Ok(_) => session = Some(current),
+        match sync_folder(&mut current, context, folder, memory).await {
+            Ok(synced) => {
+                if synced.connection == ConnectionState::Ready {
+                    session = Some(current);
+                }
+            }
             Err(failure) => {
                 if failure.connection == ConnectionState::Ready {
                     session = Some(current);
@@ -403,8 +429,8 @@ mod tests {
     async fn pass(server: &TestServer, archive: &TestArchive) -> Result<(), Error> {
         let folders = [folder(1, "Archive", 0), folder(2, "Drafts", 0), folder(3, "Sent", 0)];
         let context = archive.context();
-        let (mut one_at_a_time, cancel) = (OneAtATime::default(), CancellationToken::new());
-        in_time(sync_all(|| server.connect(), &context, &folders, &mut one_at_a_time, &cancel)).await
+        let (mut memory, cancel) = (SyncMemory::default(), CancellationToken::new());
+        in_time(sync_all(|| server.connect(), &context, &folders, &mut memory, &cancel)).await
     }
 
     fn three_folders() -> TestServer {
@@ -437,6 +463,42 @@ mod tests {
 
         assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (false, true, true));
         assert_eq!(server.connections(), 2);
+    }
+
+    /// A message that is tried again and closes the connection must not cost
+    /// the other folders their pass.
+    #[tokio::test]
+    async fn a_connection_closed_by_a_due_message_is_replaced_for_the_other_folders() {
+        let (server, archive, now) = (three_folders(), TestArchive::default(), Utc::now());
+        archive.add_unreadable(1, 1, 3, now).await;
+        server.script(|_, command| (command.is_fetch() && command.folder == "Archive" && command.uids.contains(&3)).then(|| Reply::close("")));
+        archive.set_time(now + chrono::Duration::hours(1));
+
+        pass(&server, &archive).await.unwrap();
+
+        assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (true, true, true));
+        assert_eq!(archive.stored(1), [1, 2, 4, 5]);
+        assert_eq!(archive.unreadable()[0].attempts, 2);
+        assert_eq!(server.connections(), 2);
+    }
+
+    /// Archive's messages arrive on the same connection, but say nothing about
+    /// whether the server can read Drafts.
+    #[tokio::test]
+    async fn mail_from_another_folder_does_not_show_that_a_message_is_unreadable() {
+        let server = TestServer::new([("Archive", 1..=5), ("Drafts", 1..=1), ("Sent", 1..=5)]);
+        let archive = TestArchive::default();
+        server.script(|_, command| (command.is_fetch() && command.folder == "Drafts").then(|| Reply::tagged("", REFUSED)));
+
+        let error = pass(&server, &archive).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Infrastructure error: the server refused to send mail from \"Drafts\": [UNAVAILABLE] refused"
+        );
+        assert_eq!(archive.unreadable(), []);
+        assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (true, false, true));
+        assert_eq!(server.connections(), 1);
     }
 
     #[tokio::test]
