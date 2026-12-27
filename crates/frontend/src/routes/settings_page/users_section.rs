@@ -509,7 +509,7 @@ pub(crate) fn UsersSection(is_super_admin: bool, current_user_token: String) -> 
                     p { class: "text-sm text-gray-600 mb-6 dark:text-slate-400",
                         "Are you sure you want to delete "
                         span { class: "font-medium text-gray-900 dark:text-slate-100", "{target.username}" }
-                        "? This cannot be undone."
+                        "? This also permanently deletes their mail accounts and all archived mail. This cannot be undone."
                     }
                     div { class: "flex justify-end gap-3",
                         button {
@@ -531,8 +531,13 @@ pub(crate) fn UsersSection(is_super_admin: bool, current_user_token: String) -> 
                                             *refresh.write() += 1;
                                         }
                                         Err(e) => {
-                                            delete_error.set(Some(e.to_string()));
+                                            delete_error.set(Some(match e {
+                                                ServerFnError::ServerError { message, .. } => message,
+                                                other => other.to_string(),
+                                            }));
                                             delete_target.set(None);
+                                            // The list may be out of date, which can be why it was refused.
+                                            *refresh.write() += 1;
                                         }
                                     }
                                     deleting.set(false);
