@@ -41,15 +41,21 @@ With Docker:
 docker exec -it <container> /app/mailkeep leftovers --delete A_KYW2RCUH7U6FW
 ```
 
-Dates in the list are in UTC. Outside Docker, run the command as the same user and with the
+If the server runs in Docker, always use the `docker exec` form. Running the command outside
+the container could damage the database.
+
+Dates in the list are in UTC. Without Docker, run the command as the same user and with the
 same `MAILKEEP__METADATA_PATH` and `MAILKEEP__STORAGE_PATH` as the server.
 
 MailKeep finds out from its database which accounts were deleted. In these cases that can be
 wrong, and you could delete mail that is still in use:
 
-- **Restoring a database:** stop the server first. If it keeps running, an account added after
-  the backup can later look deleted. If you have ever restored one while MailKeep was running,
-  don't use `--delete` for an account that you don't remember deleting.
+- **Restoring a database:** stop the server, then move the old `mailkeep.db`, `mailkeep.db-wal`
+  and `mailkeep.db-shm` (those that exist) to another folder, all together. Only then put the
+  backup in place, with its own `-wal` file if one was saved with it. If an old `-wal` file
+  stays beside the backup, or the server keeps running, an account added after the backup can
+  look deleted. Keep the old files until you know that the backup works. If you have ever
+  restored one another way, don't use `--delete` for an account that you don't remember deleting.
 - **Two servers that share storage**, where one's database began as a copy of the other's: an
   account deleted on one server looks deleted there, even if the other still uses it. Don't
   use `--delete` in this setup.
