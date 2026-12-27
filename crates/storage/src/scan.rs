@@ -1,5 +1,5 @@
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{DirEntry, FileType},
     io,
     path::{Path, PathBuf},
@@ -69,7 +69,7 @@ type Counter = fn(&mut AccountFiles) -> &mut u64;
 fn scan_root(data_dir: &Path, root_name: &str, counter: Counter, scan: &mut StorageScan) -> Result<(), Error> {
     let root = Folder {
         path: data_dir.join(root_name),
-        parent: None,
+        depth: 0,
     };
     root.read(|entry, file_type| {
         let name = entry.file_name();
@@ -79,7 +79,7 @@ fn scan_root(data_dir: &Path, root_name: &str, counter: Counter, scan: &mut Stor
         {
             // Kept only if the folder is still there after reading it.
             let mut files = scan.accounts.get(&account_id).cloned().unwrap_or_default();
-            if count_files(&root.child(entry), &mut Vec::new(), counter, &mut files)? {
+            if count_files(&root.child(&name), &mut Vec::new(), counter, &mut files)? {
                 scan.accounts.insert(account_id, files);
             }
         } else if name != WRITE_TEST_FILE || !file_type.is_file() {
@@ -96,16 +96,17 @@ fn scan_root(data_dir: &Path, root_name: &str, counter: Counter, scan: &mut Stor
 
 /// Add the content of an account's folder, or of the shard folder at `shards`
 /// inside it, to `files`. Returns `false` if the folder is gone.
-fn count_files(folder: &Folder<'_>, shards: &mut Vec<String>, counter: Counter, files: &mut AccountFiles) -> Result<bool, Error> {
+fn count_files(folder: &Folder, shards: &mut Vec<String>, counter: Counter, files: &mut AccountFiles) -> Result<bool, Error> {
     folder.read(|entry, file_type| {
         let name = entry.file_name();
         let name = name.to_str().unwrap_or_default();
         match shards.as_slice() {
             [] | [_] if file_type.is_dir() && is_shard_name(name) => {
                 shards.push(name.to_owned());
-                count_files(&folder.child(entry), shards, counter, files)?;
+                count_files(&folder.child(&entry.file_name()), shards, counter, files)?;
                 shards.pop();
             }
+            _ if file_type.is_dir() => count_other_folder(folder.child(&entry.file_name()), files)?,
             [ab, cd] if file_type.is_file() && is_blob_name(ab, cd, name) => match entry.metadata().and_then(|m| Ok((m.len(), m.modified()?))) {
                 Ok((bytes, saved_at)) => {
                     *counter(files) += 1;
@@ -113,11 +114,62 @@ fn count_files(folder: &Folder<'_>, shards: &mut Vec<String>, counter: Counter, 
                 }
                 Err(e) => folder.unless_entry_gone(&e)?,
             },
-            [ab, cd] if file_type.is_file() && is_partly_written(ab, cd, name) => {}
-            _ => files.other_items += 1,
+            [ab, cd] if file_type.is_file() && is_partly_written(ab, cd, name) => {
+                if let Some(bytes) = folder.size(entry, file_type)? {
+                    files.add_bytes(bytes);
+                }
+            }
+            _ => count_other_item(folder, entry, file_type, files)?,
         }
         Ok(())
     })
+}
+
+/// Add everything in `top`, a folder that MailKeep didn't make, to `files`.
+///
+/// It can be nested very deeply. So this keeps only one folder open at a time,
+/// and remembers the names of the folders still to be read, but not of files.
+fn count_other_folder(top: Folder, files: &mut AccountFiles) -> Result<(), Error> {
+    let mut folder = top;
+    // For the folder being read and each one above it, down from `top`: the
+    // folders in it that are still to be read.
+    let mut unread: Vec<Vec<OsString>> = Vec::new();
+    loop {
+        let (mut inside, mut is_empty) = (Vec::new(), true);
+        let still_there = folder.read(|entry, file_type| {
+            is_empty = false;
+            if file_type.is_dir() {
+                inside.push(entry.file_name());
+                return Ok(());
+            }
+            count_other_item(&folder, entry, file_type, files)
+        })?;
+        if still_there && is_empty {
+            files.other_items += 1;
+        }
+        unread.push(inside);
+
+        let next = loop {
+            let Some(names) = unread.last_mut() else {
+                return Ok(());
+            };
+            if let Some(name) = names.pop() {
+                break name;
+            }
+            unread.pop();
+            folder.leave();
+        };
+        folder = folder.child(&next);
+    }
+}
+
+/// Count something that isn't a folder and that MailKeep didn't put there.
+fn count_other_item(folder: &Folder, entry: &DirEntry, file_type: FileType, files: &mut AccountFiles) -> Result<(), Error> {
+    if let Some(bytes) = folder.size(entry, file_type)? {
+        files.other_items += 1;
+        files.add_bytes(bytes);
+    }
+    Ok(())
 }
 
 /// Whether this is the temporary file of an `atomic_write_all` that is running
@@ -129,17 +181,36 @@ fn is_partly_written(ab: &str, cd: &str, name: &str) -> bool {
 }
 
 /// A folder to read: `raw/` or `attachments/`, or one at any depth below.
-struct Folder<'a> {
+struct Folder {
     path: PathBuf,
-    /// `None` for `raw/` and `attachments/`, which must exist and may be links.
-    parent: Option<&'a Self>,
+    /// How far below `raw/` or `attachments/` it is. Those two have 0, must
+    /// exist and may be links.
+    depth: usize,
 }
 
-impl Folder<'_> {
-    fn child(&self, entry: &DirEntry) -> Folder<'_> {
-        Folder {
-            path: entry.path(),
-            parent: Some(self),
+impl Folder {
+    fn child(&self, name: &OsStr) -> Self {
+        Self {
+            path: self.path.join(name),
+            depth: self.depth + 1,
+        }
+    }
+
+    /// Go to the folder that this one is in.
+    fn leave(&mut self) {
+        self.path.pop();
+        self.depth -= 1;
+    }
+
+    /// The size of an item that isn't a folder, which is 0 unless it's a file.
+    /// Returns `None` if it's gone.
+    fn size(&self, entry: &DirEntry, file_type: FileType) -> Result<Option<u64>, Error> {
+        if !file_type.is_file() {
+            return Ok(Some(0));
+        }
+        match entry.metadata() {
+            Ok(metadata) => Ok(Some(metadata.len())),
+            Err(e) => self.unless_entry_gone(&e).map(|()| None),
         }
     }
 
@@ -168,14 +239,13 @@ impl Folder<'_> {
     /// Fails unless this and every folder above it, up to `raw/` or
     /// `attachments/`, is still a folder and not a link to one.
     fn check_no_links(&self) -> io::Result<()> {
-        let metadata = match self.parent {
-            Some(_) => self.path.symlink_metadata()?,
-            None => self.path.metadata()?,
-        };
-        if !metadata.is_dir() {
-            return Err(io::Error::other("it was replaced during the scan"));
+        for (above, path) in self.path.ancestors().take(self.depth + 1).enumerate() {
+            let metadata = if above < self.depth { path.symlink_metadata()? } else { path.metadata()? };
+            if !metadata.is_dir() {
+                return Err(io::Error::other("it was replaced during the scan"));
+            }
         }
-        self.parent.map_or(Ok(()), Folder::check_no_links)
+        Ok(())
     }
 
     /// An error that names this folder, unless `e` says that an item in it has
@@ -191,7 +261,7 @@ impl Folder<'_> {
     /// disappeared. `raw/` and `attachments/` themselves never may: that would
     /// make every account look gone.
     fn unless_gone(&self, e: &io::Error) -> Result<(), Error> {
-        if e.kind() == io::ErrorKind::NotFound && self.parent.is_some() {
+        if e.kind() == io::ErrorKind::NotFound && self.depth > 0 {
             return Ok(());
         }
         Err(self.unreadable(e))
@@ -354,13 +424,15 @@ mod tests {
 
         let scan = scan(dir.path()).await;
 
-        let with_other_items = |other_items| AccountFiles {
+        let others = |other_items, bytes| AccountFiles {
             other_items,
+            bytes,
             ..Default::default()
         };
+        // The partly written file has a size, but isn't counted or dated.
         assert_eq!(
             scan.accounts.into_iter().collect::<Vec<_>>(),
-            [(1, with_other_items(1)), (2, with_other_items(0)), (3, with_other_items(0))]
+            [(1, others(1, 1)), (2, others(0, 14)), (3, others(0, 0))]
         );
         assert_eq!(scan.unexpected, []);
     }
@@ -378,7 +450,7 @@ mod tests {
         fs::write(cd.join(ContentHash::compute(b"other").as_hex() + ".bin"), "x").unwrap();
         // A temporary file where storage doesn't write one.
         fs::write(account.join(format!(".{}.tmp", name.to_str().unwrap())), "x").unwrap();
-        // Folders where they don't belong, with content that isn't looked at.
+        // Folders where they don't belong.
         fs::create_dir_all(account.join("2g").join("f2")).unwrap();
         fs::write(account.join("2g").join("f2").join(name), "x").unwrap();
         fs::create_dir(cd.join("00")).unwrap();
@@ -387,8 +459,67 @@ mod tests {
         let scan = scan(dir.path()).await;
 
         let files = &scan.accounts[&7];
-        assert_eq!((files.messages, files.bytes, files.other_items), (1, 5, 7));
+        assert_eq!((files.messages, files.bytes, files.other_items), (1, 10, 7));
         assert_eq!(names(&scan), Vec::<String>::new());
+    }
+
+    /// Deleting the account's mail deletes all of these.
+    #[tokio::test]
+    async fn everything_in_other_folders_is_counted() {
+        let dir = storage();
+        let raw = dir.path().join("raw");
+        let blob = save(&raw, 7, b"hello", 1_000);
+        let account = raw.join("7");
+        fs::write(account.join("backup.tar"), [0; 2_000]).unwrap();
+        let photos = account.join("photos");
+        fs::create_dir_all(photos.join("2026/empty/empty")).unwrap();
+        fs::write(photos.join("a.jpg"), [0; 300]).unwrap();
+        fs::write(photos.join("2026/b.jpg"), [0; 40]).unwrap();
+        // Neither a message nor a partly written one here.
+        save(&photos, 7, b"message", 9_000);
+        fs::write(photos.join("2026/.x.bin.tmp"), "x").unwrap();
+        // Links have no size, and what they lead to isn't counted.
+        symlink(&account, photos.join("2026/link")).unwrap();
+        symlink(&blob, photos.join("file-link")).unwrap();
+        // Also deeper than messages are.
+        fs::create_dir(blob.with_file_name("notes")).unwrap();
+        fs::write(blob.with_file_name("notes").join("n.txt"), "note").unwrap();
+
+        let scan = scan(dir.path()).await;
+
+        let day = Some((UNIX_EPOCH + Duration::from_secs(1_000)).into());
+        assert_eq!(
+            scan.accounts[&7],
+            AccountFiles {
+                messages: 1,
+                attachments: 0,
+                bytes: 5 + 2_000 + 300 + 40 + 7 + 1 + 4,
+                first_saved_at: day,
+                last_saved_at: day,
+                other_items: 9,
+            }
+        );
+        assert_eq!(scan.unexpected, []);
+    }
+
+    /// As deep as a path can be on macOS. Folders must not all be open at once:
+    /// a program may have only 256 open files there.
+    #[tokio::test]
+    async fn other_folders_may_be_very_deep() {
+        let dir = storage();
+        let mut deepest = dir.path().join("raw/7/deep");
+        while deepest.as_os_str().len() < 1_000 {
+            deepest.push("d");
+        }
+        fs::create_dir_all(&deepest).unwrap();
+        fs::write(deepest.join("f"), "deep").unwrap();
+        for folder in deepest.ancestors().skip(1).step_by(50).take(5) {
+            fs::create_dir(folder.join("e")).unwrap();
+        }
+
+        let scan = scan(dir.path()).await;
+
+        assert_eq!((scan.accounts[&7].other_items, scan.accounts[&7].bytes), (6, 4));
     }
 
     #[tokio::test]
@@ -554,9 +685,12 @@ mod tests {
         let dir = storage();
         let raw = dir.path().join("raw");
         let blob = save(&raw, 7, b"hello", 1_000);
+        let photos = raw.join("7/photos/2026");
+        fs::create_dir_all(&photos).unwrap();
+        fs::write(photos.join("a.jpg"), "a").unwrap();
         // Unreadable, then readable but without access to what it lists.
         for mode in [0o000, 0o444] {
-            for folder in blob.ancestors().skip(1).take(4) {
+            for folder in blob.ancestors().skip(1).take(4).chain([&*photos]) {
                 fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
                 let result = try_scan(dir.path()).await;
                 fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
@@ -569,8 +703,16 @@ mod tests {
         }
     }
 
-    fn folder<'a>(path: PathBuf, parent: Option<&'a Folder<'a>>) -> Folder<'a> {
-        Folder { path, parent }
+    /// `raw/` in this storage.
+    fn raw_folder(dir: &TempDir) -> Folder {
+        Folder {
+            path: dir.path().join("raw"),
+            depth: 0,
+        }
+    }
+
+    fn child(folder: &Folder, name: &str) -> Folder {
+        folder.child(OsStr::new(name))
     }
 
     /// An account whose only message is in a folder at `raw/7/2c/f2`, and a
@@ -587,9 +729,8 @@ mod tests {
         // The folder being read itself, then one above it.
         for replaced in ["7/2c", "7"] {
             let (dir, copy) = storage_and_copy();
-            let root = folder(dir.path().join("raw"), None);
-            let account = folder(root.path.join("7"), Some(&root));
-            let shard = folder(account.path.join("2c"), Some(&account));
+            let root = raw_folder(&dir);
+            let shard = child(&child(&root, "7"), "2c");
             fs::remove_dir_all(root.path.join(replaced)).unwrap();
             symlink(copy.path().join(replaced), root.path.join(replaced)).unwrap();
 
@@ -604,8 +745,8 @@ mod tests {
     #[test]
     fn a_folder_replaced_by_a_link_while_it_is_read_is_an_error() {
         let (dir, copy) = storage_and_copy();
-        let root = folder(dir.path().join("raw"), None);
-        let account = folder(root.path.join("7"), Some(&root));
+        let root = raw_folder(&dir);
+        let account = child(&root, "7");
 
         let err = account
             .read(|_, _| {
@@ -621,8 +762,8 @@ mod tests {
     #[test]
     fn folders_that_vanish_are_gone_but_not_an_error() {
         let (dir, _copy) = storage_and_copy();
-        let root = folder(dir.path().join("raw"), None);
-        let account = folder(root.path.join("7"), Some(&root));
+        let root = raw_folder(&dir);
+        let account = child(&root, "7");
 
         // While it's read, then before it's opened.
         let still_there = account.read(|_, _| {
@@ -636,9 +777,10 @@ mod tests {
     #[test]
     fn a_file_that_vanishes_is_not_counted_and_not_an_error() {
         let dir = storage();
-        let root = folder(dir.path().join("raw"), None);
+        let root = raw_folder(&dir);
         let blob = save(&root.path, 7, b"hello", 1_000);
-        let shard = folder(blob.parent().unwrap().to_path_buf(), Some(&root));
+        let shard = child(&child(&child(&root, "7"), "2c"), "f2");
+        assert_eq!(blob.parent(), Some(&*shard.path));
 
         let still_there = shard.read(|entry, _| {
             fs::remove_file(entry.path()).unwrap();
@@ -651,7 +793,7 @@ mod tests {
     #[test]
     fn an_item_directly_under_a_root_may_vanish_but_not_be_unreadable() {
         let dir = storage();
-        let root = folder(dir.path().join("raw"), None);
+        let root = raw_folder(&dir);
 
         root.unless_entry_gone(&io::ErrorKind::NotFound.into()).unwrap();
 
@@ -725,7 +867,7 @@ mod tests {
     #[test]
     fn a_root_that_vanishes_while_it_is_read_is_an_error() {
         let (dir, _copy) = storage_and_copy();
-        let root = folder(dir.path().join("raw"), None);
+        let root = raw_folder(&dir);
 
         let err = root
             .read(|_, _| {

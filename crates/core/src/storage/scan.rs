@@ -40,16 +40,19 @@ pub struct StorageScan {
 pub struct AccountFiles {
     pub messages: u64,
     pub attachments: u64,
-    /// Total size of the message and attachment files.
+    /// Total size of all files in the account's folders, so of everything that
+    /// deleting its mail deletes: also the other items, and partly written
+    /// files left by a crash.
     pub bytes: u64,
-    /// When the first and last of them were saved. This isn't when the mail was
-    /// sent, and copying or restoring storage can reset it.
+    /// When the first and last message or attachment were saved. This isn't
+    /// when the mail was sent, and copying or restoring storage can reset it.
     pub first_saved_at: Option<DateTime<Utc>>,
     pub last_saved_at: Option<DateTime<Utc>>,
     /// Items in the account's folders that MailKeep didn't put there. Deleting
-    /// the account's mail deletes these too. A folder counts as one, and its
-    /// content isn't looked at. Partly written files left by a crash aren't
-    /// counted.
+    /// the account's mail deletes these too. Those inside other folders count
+    /// one by one, and a folder counts only if it's empty. A link counts as
+    /// one, and what it leads to isn't looked at or deleted. Partly written
+    /// files left by a crash aren't counted.
     pub other_items: u64,
 }
 
@@ -57,13 +60,18 @@ impl AccountFiles {
     /// Add a message's or attachment's size and date to the totals. The caller
     /// counts it.
     pub fn add_file(&mut self, bytes: u64, saved_at: SystemTime) {
-        self.bytes = self.bytes.saturating_add(bytes);
+        self.add_bytes(bytes);
         // A damaged date can be too far off to represent; the file still
         // counts.
         if let Some(at) = to_utc(saved_at) {
             self.first_saved_at = Some(self.first_saved_at.map_or(at, |first| first.min(at)));
             self.last_saved_at = Some(self.last_saved_at.map_or(at, |last| last.max(at)));
         }
+    }
+
+    /// Add the size of any other file.
+    pub fn add_bytes(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
     }
 }
 
