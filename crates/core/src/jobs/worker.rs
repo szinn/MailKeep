@@ -38,8 +38,9 @@ fn apply_retry_policy(job_service: &dyn JobService, job: &mut Job, error: &Error
 /// Runs the job's handler, and turns a panic in it into an error. Otherwise it
 /// would stop the server, and again at every start, which resets the job.
 ///
-/// Nothing of the job is used again after a panic. A transaction it had open is
-/// rolled back when dropped.
+/// A transaction the job had open is rolled back when dropped. State that a
+/// handler shares with other code must survive a panic, such as the search
+/// index writer.
 async fn run_handler(job_service: &dyn JobService, job: &Job) -> Result<(), Error> {
     let run = async { job_service.dispatch(&job.job_type, job.payload.clone()).await };
     let result = AssertUnwindSafe(run).catch_unwind().await;

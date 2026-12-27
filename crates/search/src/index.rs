@@ -3,7 +3,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
 };
 
 use tantivy::{
@@ -46,9 +46,6 @@ pub enum SearchIndexError {
     #[error("writing to the index: {source}")]
     Write { source: TantivyError },
 
-    #[error("index writer unusable after a panic; restart MailKeep")]
-    WriterPoisoned,
-
     #[error("creating index reader: {source}")]
     Reader { source: TantivyError },
 
@@ -73,7 +70,7 @@ pub struct SearchIndex {
     fields: Fields,
     dir: PathBuf,
     /// The one writer permitted for this directory. `None` after a failed
-    /// rollback, until the next write opens it again.
+    /// rollback or a panic, until the next write opens it again.
     writer: Mutex<Option<IndexWriter>>,
 }
 
@@ -183,17 +180,17 @@ impl SearchIndex {
     /// of its indexing thread only once: after that it accepts documents and
     /// commits, but throws the documents away. So the writer is rolled back,
     /// which starts a new thread. If that fails too, the writer is closed, and
-    /// opened again before the next write.
+    /// opened again before the next write. A panic in `change` closes it too.
     ///
     /// Blocks while another write is in progress. Keep `change` short.
     ///
     /// # Errors
     ///
     /// Returns [`SearchIndexError::Write`] if the change or its commit fails,
-    /// [`SearchIndexError::Writer`] if a closed writer can't be opened, and
-    /// [`SearchIndexError::WriterPoisoned`] after an earlier write panicked.
+    /// and [`SearchIndexError::Writer`] if a closed writer can't be opened.
     pub fn write(&self, change: impl FnOnce(&IndexWriter) -> tantivy::Result<()>) -> Result<(), SearchIndexError> {
-        let mut slot = self.writer.lock().map_err(|_| SearchIndexError::WriterPoisoned)?;
+        // A write that panicked left the slot empty, so the lock can be used.
+        let mut slot = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let mut writer = match slot.take() {
             Some(writer) => writer,
             None => open_writer(&self.index)?,
@@ -274,7 +271,12 @@ mod tests {
         message::{Message, MessageBuilder, MessageToken},
         types::{ContentHash, EmailAddress},
     };
-    use tantivy::{TantivyDocument, collector::TopDocs, query::QueryParser, schema::Value};
+    use tantivy::{
+        TantivyDocument,
+        collector::{Count, TopDocs},
+        query::QueryParser,
+        schema::Value,
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -348,16 +350,27 @@ mod tests {
     }
 
     #[test]
-    fn every_write_fails_after_a_panic() {
+    fn a_write_that_panics_leaves_nothing_behind_and_the_next_one_works() {
         let dir = TempDir::new().unwrap();
         let si = SearchIndex::open_or_create(dir.path()).unwrap();
-        std::thread::scope(|scope| scope.spawn(|| si.write(|_| panic!("simulated"))).join().unwrap_err());
+        add(&si, &message(1, "first", ""), "body").unwrap();
 
-        for _ in 0..2 {
-            let error = add(&si, &message(1, "first", ""), "body").unwrap_err();
-            assert!(matches!(error, SearchIndexError::WriterPoisoned), "{error:?}");
+        for id in [3, 4] {
+            let crash = || {
+                si.write(|writer| {
+                    writer.delete_all_documents()?;
+                    writer.add_document(to_document(si.fields(), &message(2, "second", ""), "body"))?;
+                    panic!("simulated")
+                })
+            };
+            std::thread::scope(|scope| scope.spawn(crash).join().unwrap_err());
+            add(&si, &message(id, "later", ""), "body").unwrap();
         }
-        assert_eq!(num_docs(&si), 0);
+
+        let searcher = si.reader().unwrap().searcher();
+        let parser = QueryParser::for_index(si.index(), vec![si.fields().subject]);
+        let count = |word| searcher.search(&parser.parse_query(word).unwrap(), &Count).unwrap();
+        assert_eq!((count("first"), count("second"), count("later")), (1, 0, 2));
     }
 
     #[test]

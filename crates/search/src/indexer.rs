@@ -1550,8 +1550,7 @@ mod tests {
     async fn index_error_marks_nothing_and_skips_nothing() {
         let server = Server::new();
         server.add(1);
-        let index = server.index.clone();
-        std::thread::spawn(move || index.write(|_| panic!("poison the lock"))).join().unwrap_err();
+        let _failure = WriteFailure::read_only(server.index.dir());
         let running = server.start();
 
         server.at(5).await;
