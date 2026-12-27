@@ -69,7 +69,7 @@ impl MigrationTrait for Migration {
 }
 
 #[derive(DeriveIden)]
-enum Jobs {
+pub(crate) enum Jobs {
     Table,
     Id,
     JobType,

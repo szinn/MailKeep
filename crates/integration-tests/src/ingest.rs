@@ -575,9 +575,14 @@ impl Mailbox {
     /// Makes the job due, whatever its delay, and starts the job worker until
     /// it has run the job once more.
     async fn run_job(&self) -> FinishedRun {
-        let attempt = self.job().await.attempt + 1;
         self.execute("UPDATE jobs SET scheduled_at = created_at, version = version + 1 WHERE status = 'Pending'")
             .await;
+        self.run_due_job().await
+    }
+
+    /// Starts the job worker until it has run the job, which must be due.
+    async fn run_due_job(&self) -> FinishedRun {
+        let attempt = self.job().await.attempt + 1;
         let worker = run_core(&self.ctx);
         let finished = async {
             loop {
@@ -594,6 +599,18 @@ impl Mailbox {
         worker.abort();
         let _ = worker.await;
         job
+    }
+
+    /// Makes the job fail for good, as 0.1.15 did after one disk error, then
+    /// starts this version on that database.
+    async fn upgrade_with_failed_job(&self) {
+        self.execute(
+            "UPDATE jobs SET status = 'Failed', attempt = 1, completed_at = updated_at, error_message = 'Infrastructure error: Input/output error (os error \
+             5)', version = version + 1",
+        )
+        .await;
+        self.execute("DELETE FROM seaql_migrations WHERE version LIKE 'm20261227_000015_%'").await;
+        create_repository_service(self.db.clone()).await.unwrap();
     }
 
     async fn assert_recorded(&self) {
@@ -706,4 +723,51 @@ async fn a_message_whose_account_is_gone_is_a_conflict_while_its_file_is_there()
         ("Pending", 1, "Conflict Error"),
         "{job:?}"
     );
+}
+
+#[tokio::test]
+async fn a_message_that_an_older_version_gave_up_on_appears_after_the_upgrade() {
+    let mailbox = Mailbox::new().await;
+    mailbox.ingest(SIMPLE_ATTACHMENT).await;
+
+    mailbox.upgrade_with_failed_job().await;
+    let job = mailbox.job().await;
+    assert_eq!((job.status.as_str(), job.attempt, job.error.as_str()), ("Pending", 0, ""), "{job:?}");
+
+    let job = mailbox.run_due_job().await;
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", 1), "{job:?}");
+    mailbox.assert_recorded().await;
+}
+
+/// As when the message was downloaded again after its first job failed.
+#[tokio::test]
+async fn an_old_job_for_a_message_recorded_since_adds_no_second_message() {
+    let mailbox = Mailbox::new().await;
+    mailbox.ingest(SIMPLE_ATTACHMENT).await;
+    mailbox.run_job().await;
+    mailbox.assert_recorded().await;
+    let recorded = list_messages(&mailbox.ctx.repos, mailbox.account_id).await;
+
+    mailbox.upgrade_with_failed_job().await;
+    let job = mailbox.run_due_job().await;
+
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", 1), "{job:?}");
+    mailbox.assert_recorded().await;
+    let messages = list_messages(&mailbox.ctx.repos, mailbox.account_id).await;
+    assert_eq!((messages[0].id, messages[0].version), (recorded[0].id, recorded[0].version));
+}
+
+/// The job itself still says 3.
+#[tokio::test]
+async fn an_old_job_gets_ten_attempts_after_the_upgrade() {
+    let mailbox = Mailbox::new().await;
+    std::fs::remove_file(mailbox.ingest(SIMPLE_ATTACHMENT).await).unwrap();
+    mailbox.upgrade_with_failed_job().await;
+
+    for attempt in 1..10 {
+        let job = mailbox.run_job().await;
+        assert_eq!((job.status.as_str(), job.attempt), ("Pending", attempt), "{job:?}");
+    }
+    let job = mailbox.run_job().await;
+    assert_eq!((job.status.as_str(), job.attempt), ("Failed", 10), "{job:?}");
 }

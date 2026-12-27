@@ -14,6 +14,7 @@ mod m20260704_000011_add_messages_indexed_column;
 mod m20261222_000012_add_oidc_identity_to_users;
 mod m20261223_000013_create_unreadable_messages_table;
 mod m20261223_000014_add_folders_needs_check_column;
+mod m20261227_000015_retry_failed_parse_jobs;
 
 pub struct Migrator;
 
@@ -35,6 +36,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222_000012_add_oidc_identity_to_users::Migration),
             Box::new(m20261223_000013_create_unreadable_messages_table::Migration),
             Box::new(m20261223_000014_add_folders_needs_check_column::Migration),
+            Box::new(m20261227_000015_retry_failed_parse_jobs::Migration),
         ]
     }
 }
