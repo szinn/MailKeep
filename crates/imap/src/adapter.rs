@@ -370,7 +370,7 @@ mod tests {
     use super::*;
     use crate::{
         folder_sync::{SyncMemory, sync_folder},
-        test_server::{Command, Folders, Reply, TestArchive, TestServer, any_server_config, in_time},
+        test_server::{CRASHES_PARSER, Command, Folders, Reply, TestArchive, TestServer, any_server_config, in_time},
     };
 
     #[test]
@@ -646,6 +646,35 @@ mod tests {
                 .await;
             }
         }
+    }
+
+    /// The connection can't be used any more, not even to say goodbye.
+    #[tokio::test]
+    async fn a_folder_listing_that_crashes_the_parser_is_an_error() {
+        in_time(async {
+            let server = TestServer::new([]);
+            server.script(|_, _| Some(Reply::tagged(format!("* LIST () \"/\" \"INBOX\"\r\n{CRASHES_PARSER}"), "OK")));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = params_for(&listener, &[]).server;
+            config.tls = TlsMode::Tls;
+            let adapter = adapter_with(Limits::default());
+            // Until the server sees that the connection is closed.
+            let serve = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                server.clone().serve_tls(stream, TlsMode::Tls, 1).await;
+            };
+
+            let creds = creds();
+            let (listed, ()) = tokio::join!(adapter.list_folders(&config, &creds), serve);
+
+            let error = listed.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Infrastructure error: IMAP LIST failed: the server sent an answer that couldn't be read"
+            );
+            assert_eq!(server.take_commands(), ["LIST \"\" *"]);
+        })
+        .await;
     }
 
     /// Whether or not some folders have arrived.

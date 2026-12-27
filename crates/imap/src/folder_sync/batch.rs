@@ -553,7 +553,7 @@ mod tests {
             REFUSED, REFUSED_ERROR, archive_server, assert_complete, assert_only_100_is_missing, assert_stopped_at, close_at, fetched, on_fetch, slow_sync,
             sync, sync_at, sync_cancelled, sync_with, uids,
         },
-        test_server::{Command, Folders, Reply, TestArchive, TestServer, message, stall_on},
+        test_server::{Command, Folders, NilDate, Reply, TestArchive, TestServer, cancel_when_idle, message, nil_dates, stall_on},
     };
 
     // --- Cancelling ---
@@ -1058,6 +1058,121 @@ mod tests {
         assert_eq!(fetched(&server), ["3", "2"]);
         assert_eq!(archive.unreadable_uids(), [3]);
         assert!(!memory.closed_on.contains_key(&(1, 1, 2)), "it arrived");
+    }
+
+    // --- Answers that crash the parser ---
+
+    const PLACES: [NilDate; 2] = [NilDate::BeforeBody, NilDate::AfterBody];
+
+    /// As when the connection closes on it.
+    #[tokio::test]
+    async fn a_message_that_crashes_the_parser_is_recorded_and_the_rest_arrives() {
+        for place in PLACES {
+            let (server, archive) = (archive_server(), TestArchive::default());
+            let mut memory = SyncMemory::default();
+            server.script(nil_dates([100], place));
+
+            // On the batch, then twice on the message alone.
+            for recorded in [vec![], vec![], vec![100]] {
+                let failure = sync(&server, &archive, &mut memory).await.unwrap_err();
+                assert_eq!(failure.connection, ConnectionState::Closed);
+                assert_eq!(archive.unreadable_uids(), recorded);
+            }
+            assert_eq!(
+                archive.unreadable()[0].last_error,
+                "Infrastructure error: UID FETCH 100:100 for \"Archive\" failed: the server sent an answer that couldn't be read"
+            );
+
+            sync(&server, &archive, &mut memory).await.unwrap();
+            assert_only_100_is_missing(&archive);
+            assert_eq!(archive.stored_log().len(), 399, "nothing is stored twice");
+        }
+    }
+
+    #[tokio::test]
+    async fn several_messages_that_crash_the_parser_are_all_recorded() {
+        // In one batch, in two, and both.
+        for (broken, passes) in [(vec![100, 101], 6), (vec![100, 300], 7), (vec![100, 101, 300], 9)] {
+            for place in PLACES {
+                let (server, archive) = (archive_server(), TestArchive::default());
+                server.script(nil_dates(broken.clone(), place));
+
+                assert_eq!(passes_until_complete(&server, &archive, 0, &mut SyncMemory::default()).await, passes);
+
+                assert_eq!(archive.unreadable_uids(), broken);
+                let others: Vec<u32> = (1..=400).filter(|uid| !broken.contains(uid)).collect();
+                assert_eq!(archive.stored_log(), others, "each is stored once");
+                assert_eq!(archive.position(1), 400);
+            }
+        }
+    }
+
+    /// Nothing shows that the server sends any mail.
+    #[tokio::test]
+    async fn a_folder_that_always_crashes_the_parser_records_nothing() {
+        for place in PLACES {
+            let (server, archive) = (archive_server(), TestArchive::default());
+            let mut memory = SyncMemory::default();
+            server.script(nil_dates(1..=400, place));
+
+            for _ in 0..10 {
+                let failure = sync(&server, &archive, &mut memory).await.unwrap_err();
+                assert_eq!(failure.connection, ConnectionState::Closed);
+            }
+
+            assert_eq!((archive.unreadable(), archive.saved()), (vec![], vec![]));
+            server.script(|_, _| None);
+            sync(&server, &archive, &mut memory).await.unwrap();
+            assert_complete(&archive);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_due_message_that_crashes_the_parser_does_not_fail_the_pass() {
+        for place in PLACES {
+            let (server, archive, now) = (archive_server(), TestArchive::default(), Utc::now());
+            archive.add_unreadable(1, 1, 100, now).await;
+            archive.add_unreadable(1, 1, 101, now).await;
+            server.script(nil_dates([100], place));
+
+            let connection = sync_from(&server, &archive, 400, now + hours(1)).await.unwrap();
+
+            assert_eq!((connection, archive.synced(1)), (ConnectionState::Closed, true));
+            let attempts: Vec<_> = archive.unreadable().iter().map(|record| (record.uid, record.attempts)).collect();
+            assert_eq!(attempts, [(100, 2), (101, 1)]);
+        }
+    }
+
+    /// One more failure on message 100 would record it. The answer has arrived
+    /// whole, or only up to the date.
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_during_an_answer_that_crashes_the_parser_records_nothing() {
+        for whole in [true, false] {
+            let (server, archive, mut memory) = (archive_server(), TestArchive::default(), SyncMemory::default());
+            server.script(nil_dates([100], NilDate::BeforeBody));
+            for _ in 0..2 {
+                sync(&server, &archive, &mut memory).await.unwrap_err();
+            }
+            assert_eq!(memory.closed_on, [((1, 1, 100), 1)].into());
+
+            let cancel = CancellationToken::new();
+            let (mut broken, asked) = (nil_dates([100], NilDate::BeforeBody), cancel.clone());
+            server.script(move |folders, command| {
+                if !command.text.starts_with("UID FETCH 100 ") {
+                    return None;
+                }
+                if whole {
+                    asked.cancel();
+                    return broken(folders, command);
+                }
+                cancel_when_idle(&asked);
+                Some(Reply::stall("* 100 FETCH (UID 100 INTERNALDATE N"))
+            });
+            sync_cancelled(&server, &archive, &mut memory, &cancel).await;
+
+            assert_eq!((archive.unreadable(), archive.position(1)), (vec![], 99));
+            assert_eq!(memory.closed_on, [((1, 1, 100), 1)].into());
+        }
     }
 
     /// Refuses every range that includes one of the `bad` messages.

@@ -229,6 +229,45 @@ pub(crate) fn message(uid: u32) -> String {
     )
 }
 
+/// An answer that crashes the parser.
+pub(crate) const CRASHES_PARSER: &str = "* 1 FETCH (UID 1 INTERNALDATE NIL)\r\n";
+
+/// Where a message has its `INTERNALDATE NIL`, which crashes the parser.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NilDate {
+    BeforeBody,
+    AfterBody,
+}
+
+/// Like [`message`], with `NIL` as the server date.
+fn message_with_nil_date(uid: u32, place: NilDate) -> String {
+    const DATE: &str = "INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" ";
+    let message = message(uid);
+    let (start, end) = message.split_once(DATE).unwrap();
+    match place {
+        NilDate::BeforeBody => format!("{start}INTERNALDATE NIL {end}"),
+        NilDate::AfterBody => format!("{start}{} INTERNALDATE NIL)\r\n", end.strip_suffix(")\r\n").unwrap()),
+    }
+}
+
+/// A script that sends the messages `broken` with `NIL` as their server date,
+/// even if the client didn't ask for the date.
+pub(crate) fn nil_dates(broken: impl IntoIterator<Item = u32>, place: NilDate) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send {
+    let broken: BTreeSet<u32> = broken.into_iter().collect();
+    move |folders, command| {
+        let send = |uid: &u32| {
+            if broken.contains(uid) {
+                message_with_nil_date(*uid, place)
+            } else {
+                message(*uid)
+            }
+        };
+        command
+            .is_fetch()
+            .then(|| Reply::tagged(folders[&command.folder].range(command.uids.clone()).map(send).collect::<String>(), "OK fetched"))
+    }
+}
+
 /// A script that closes each connection when asked for more than `limit`
 /// messages in total, after sending that many.
 pub(crate) fn hang_up_after(limit: usize) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send {

@@ -6,7 +6,7 @@
 //! an error instead. Each ends at once when its token is cancelled, except
 //! [`log_out`], which has a time limit instead.
 
-use std::{collections::BTreeSet, fmt::Debug, io, time::Duration};
+use std::{collections::BTreeSet, fmt::Debug, io, panic::AssertUnwindSafe, time::Duration};
 
 use async_imap::{
     Session,
@@ -15,6 +15,7 @@ use async_imap::{
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::FutureExt;
 use mk_core::message::MessageFlags;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -54,10 +55,14 @@ impl CommandError {
         // async-imap reports an answer it can't parse as `Other`, with the
         // answer in the text. That can be somebody's mail, so leave it out.
         if error.kind() == io::ErrorKind::Other {
-            Self::Disconnected("the server sent an answer that couldn't be read".into())
+            Self::unreadable()
         } else {
             Self::Disconnected(format!("the connection closed: {error}"))
         }
+    }
+
+    fn unreadable() -> Self {
+        Self::Disconnected("the server sent an answer that couldn't be read".into())
     }
 }
 
@@ -150,11 +155,15 @@ impl<'a, T: Transport> Answers<'a, T> {
     /// no more of them, even if they have already arrived.
     async fn next<R>(&mut self, pick: fn(&Response<'_>) -> Option<R>) -> Result<Option<R>, CommandError> {
         loop {
-            let read = unless_cancelled(&self.cancel, self.session.read_response()).await;
-            let answer = match read.ok_or(CommandError::Cancelled)? {
-                Ok(Some(answer)) => answer,
-                Ok(None) => return Err(self.closed(CommandError::Disconnected("the connection closed".into()))),
-                Err(e) => return Err(self.closed(CommandError::from_io(&e))),
+            // imap-proto panics on some answers, such as `INTERNALDATE NIL`.
+            // async-imap has lost what it had read by then, so the session must
+            // not be used again. The panic's text could contain mail.
+            let read = AssertUnwindSafe(self.session.read_response()).catch_unwind();
+            let answer = match unless_cancelled(&self.cancel, read).await.ok_or(CommandError::Cancelled)? {
+                Ok(Ok(Some(answer))) => answer,
+                Ok(Ok(None)) => return Err(self.closed(CommandError::Disconnected("the connection closed".into()))),
+                Ok(Err(e)) => return Err(self.closed(CommandError::from_io(&e))),
+                Err(_) => return Err(self.closed(CommandError::unreadable())),
             };
             let limit = match answer.parsed() {
                 Response::Done { outcome, .. } | Response::Data { outcome, .. } => MessageLimit::find(outcome),
@@ -486,7 +495,7 @@ mod tests {
     use std::borrow::Cow;
 
     use super::*;
-    use crate::test_server::{Reply, TestServer, TestSession, deaf_server, in_paused_time, in_time, message};
+    use crate::test_server::{CRASHES_PARSER, Logs, Reply, TestServer, TestSession, deaf_server, in_paused_time, in_time, message};
 
     // The commands as these tests use them: nothing is cancelled, except where
     // a test says so.
@@ -579,6 +588,68 @@ mod tests {
             let mut session = answering("* 1 FETCH (secret\r\n", Some("OK")).await;
             let error = fetch_all(&mut session).await.unwrap_err();
             assert_eq!(error, CommandError::Disconnected("the server sent an answer that couldn't be read".into()));
+        })
+        .await;
+    }
+
+    /// It may come as news in the answer to any command. The panic's text could
+    /// contain mail.
+    #[tokio::test]
+    async fn an_answer_that_crashes_the_parser_is_unreadable() {
+        in_time(async {
+            let (logs, _guard) = Logs::capture();
+            for (goodbye, error) in [
+                ("", CommandError::Disconnected("the server sent an answer that couldn't be read".into())),
+                ("* BYE FETCH failed\r\n", CommandError::HungUp("FETCH failed".into())),
+            ] {
+                let session = async || {
+                    let server = TestServer::new([("Archive", 1..=3)]);
+                    let mut session = server.connect().await.unwrap();
+                    select(&mut session, "Archive").await.unwrap();
+                    server.script(move |_, _| Some(Reply::tagged(format!("{goodbye}{CRASHES_PARSER}"), "OK")));
+                    session
+                };
+                assert_eq!(uid_search(&mut session().await, 1, Some(3)).await.unwrap_err(), error);
+                assert_eq!(fetch_all(&mut session().await).await.unwrap_err(), error);
+                assert_eq!(list(&mut session().await).await.unwrap_err(), error);
+                assert_eq!(select(&mut session().await, "Archive").await.unwrap_err(), error);
+            }
+            assert_eq!(logs.with(""), [] as [String; 0]);
+        })
+        .await;
+    }
+
+    /// Only the parser's panics are the server's doing.
+    #[tokio::test]
+    async fn a_crash_in_our_own_code_is_not_an_unreadable_answer() {
+        in_time(async {
+            let mut session = answering("* 9 EXISTS\r\n", Some("OK")).await;
+            let mut answers = Answers::request(&mut session, &CancellationToken::new(), "NOOP").await.unwrap();
+
+            let next = answers.next(|_| -> Option<()> { panic!("simulated") });
+
+            AssertUnwindSafe(next).catch_unwind().await.unwrap_err();
+        })
+        .await;
+    }
+
+    /// By the time the client goes on, the answer is there too.
+    #[tokio::test]
+    async fn cancelling_wins_over_a_crash_of_the_parser_at_the_same_moment() {
+        in_time(async {
+            let server = TestServer::new([("Archive", 1..=3)]);
+            let mut session = server.connect().await.unwrap();
+            let cancel = CancellationToken::new();
+            let asked = cancel.clone();
+            server.script(move |_, _| {
+                asked.cancel();
+                Some(Reply::tagged(CRASHES_PARSER, "OK"))
+            });
+
+            let error = super::select(&mut session, &cancel, "Archive").await.unwrap_err();
+
+            assert_eq!(error, CommandError::Cancelled);
+            assert_eq!(server.take_commands(), ["SELECT \"Archive\""]);
         })
         .await;
     }

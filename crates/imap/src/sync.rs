@@ -459,8 +459,8 @@ mod tests {
     use crate::{
         status::account_status,
         test_server::{
-            Command, Folders, Logs, PANIC_TEXT, Reply, TestArchive, TestServer, TestSession, any_server_config, cancel_when_idle, folder, hang_up_after,
-            in_paused_time, in_time, message, stall_on,
+            CRASHES_PARSER, Command, Folders, Logs, NilDate, PANIC_TEXT, Reply, TestArchive, TestServer, TestSession, any_server_config, cancel_when_idle,
+            folder, hang_up_after, in_paused_time, in_time, message, nil_dates, stall_on,
         },
     };
 
@@ -1290,6 +1290,104 @@ mod tests {
 
             assert_eq!(state, SyncState::Idle);
             assert_eq!((archive.stored(1), archive.position(1)), (uids(1..=5), 5));
+        }
+    }
+
+    /// It is no crash of the sync, and the other folders get a new connection.
+    #[tokio::test]
+    async fn a_message_that_crashes_the_parser_does_not_stop_the_other_folders() {
+        for place in [NilDate::BeforeBody, NilDate::AfterBody] {
+            let (server, archive) = (three_folders(), TestArchive::default());
+            let mut broken = nil_dates([3], place);
+            server.script(move |folders, command| if command.folder == "Archive" { broken(folders, command) } else { None });
+            let mut task = Task::new(false, &server, &archive, &["Archive", "Drafts", "Sent"]);
+            let (logs, _guard) = Logs::capture();
+
+            task.pass().await;
+
+            assert_eq!((archive.synced(1), archive.synced(2), archive.synced(3)), (false, true, true));
+            assert_eq!((archive.position(1), server.connections()), (2, 2));
+            let status = account_status(std::slice::from_ref(&task.context.status)).await;
+            assert_eq!(
+                status.last_error.as_deref(),
+                Some("Infrastructure error: UID FETCH 1:5 for \"Archive\" failed: the server sent an answer that couldn't be read")
+            );
+            assert_eq!(logs.with("ERROR"), [] as [String; 0]);
+            assert_eq!(logs.with("unwrap"), [] as [String; 0], "the panic's text isn't logged");
+
+            for _ in 0..3 {
+                task.pass().await;
+            }
+
+            assert_eq!((archive.stored(1), archive.unreadable_uids()), (vec![1, 2, 4, 5], vec![3]));
+            assert!(archive.synced(1));
+        }
+    }
+
+    /// Crashes the parser on each command of a pass in turn, up to those that
+    /// aren't checked.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_is_not_used_after_an_answer_that_crashes_the_parser() {
+        const UNCHECKED: [&str; 2] = ["IDLE", "LOGOUT"];
+        // With new, due and skipped mail, or a folder that is refused.
+        const ALL: [&str; 12] = [
+            "SELECT \"Archive\"",
+            "UID SEARCH UID 3:5",
+            "UID FETCH 3:5",
+            "UID SEARCH UID 4:4",
+            "UID FETCH 4",
+            "UID SEARCH UID 4:4",
+            "UID SEARCH UID 1:2",
+            "UID FETCH 5",
+            "UID FETCH 1",
+            "UID SEARCH UID 1:5",
+            "UID FETCH 2",
+            // IDLE syncs once more after the check for skipped mail.
+            "SELECT \"Archive\"",
+        ];
+        for (idle, refused_folder, expected) in [
+            (false, false, &ALL[..11]),
+            (true, false, &ALL[..]),
+            (false, true, &["SELECT \"Archive\"", "LIST \"\" *"]),
+            (true, true, &["SELECT \"Archive\"", "LIST \"\" *"]),
+        ] {
+            let mut crashed = vec![];
+            for n in 0.. {
+                let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+                archive.set_position(1, 1, 2);
+                archive.set_needs_check(1);
+                archive.add_unreadable(1, 1, 1, Utc::now() - chrono::Duration::hours(2)).await;
+                let received = Arc::new(std::sync::Mutex::new(vec![]));
+                let log = received.clone();
+                server.script(move |folders, command| {
+                    let mut log = log.lock().unwrap();
+                    log.push(command.text.clone());
+                    if UNCHECKED.contains(&command.text.as_str()) {
+                        return Some(Reply::close(""));
+                    }
+                    if log.len() == n + 1 {
+                        return Some(Reply::tagged(CRASHES_PARSER, "OK"));
+                    }
+                    if refused_folder && command.text.starts_with("SELECT") {
+                        return Some(Reply::tagged("", REFUSED));
+                    }
+                    let refused = command.is_fetch() && command.uids.contains(&4);
+                    refused.then(|| Reply::tagged(command.messages_except(folders, 4..=4), REFUSED))
+                });
+
+                Task::new(idle, &server, &archive, &["Archive"]).pass().await;
+                // Time moves on once the server has read everything.
+                sleep(Duration::from_millis(1)).await;
+
+                let received = received.lock().unwrap();
+                if received.len() <= n || UNCHECKED.contains(&received[n].as_str()) {
+                    break;
+                }
+                assert_eq!(received.len(), n + 1, "idle {idle}: {received:?}");
+                assert_eq!(server.connections(), 1);
+                crashed.push(received[n].split(" (").next().unwrap().to_string());
+            }
+            assert_eq!(crashed, expected, "idle {idle}");
         }
     }
 
