@@ -145,7 +145,9 @@ impl Error {
 
     /// Returns `true` for errors caused by transient infrastructure failures
     /// (DB connectivity loss, NFS unavailable). The server can recover without
-    /// a restart; subsystems should retry rather than propagating these.
+    /// a restart; subsystems should retry rather than propagating these. Others
+    /// may be worth retrying too: the job worker retries every error of its own
+    /// database calls.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         matches!(

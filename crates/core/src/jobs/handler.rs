@@ -18,8 +18,9 @@ pub trait JobHandler: Send + Sync + 'static {
     type Payload: DeserializeOwned + Send;
 
     /// Whether a job that failed with `error` is tried again, up to its attempt
-    /// limit. By default only transient errors are. An override replaces that
-    /// rule, so it must return `true` for transient errors too.
+    /// limit. By default only transient errors are, so a crash isn't. An
+    /// override replaces that rule, so it must return `true` for transient
+    /// errors too.
     fn should_retry(&self, error: &Error) -> bool {
         error.is_transient()
     }

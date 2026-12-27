@@ -180,7 +180,7 @@ impl SearchIndex {
     /// of its indexing thread only once: after that it accepts documents and
     /// commits, but throws the documents away. So the writer is rolled back,
     /// which starts a new thread. If that fails too, the writer is closed, and
-    /// opened again before the next write. A panic in `change` closes it too.
+    /// opened again before the next write. A panic closes it too.
     ///
     /// Blocks while another write is in progress. Keep `change` short.
     ///

@@ -4,10 +4,11 @@
 //! index toward the database:
 //!
 //! - **Startup reconcile/rebuild.** When the on-disk schema version no longer
-//!   matches [`crate::SCHEMA_VERSION`] (see [`needs_rebuild`]), the whole index
-//!   is cleared, every message row is reset to `indexed = false`, and the
-//!   version sidecar is rewritten. Otherwise the rows still flagged `indexed =
-//!   false` are simply the pending backlog.
+//!   matches [`crate::SCHEMA_VERSION`] (see [`needs_rebuild`]), every message
+//!   row is reset to `indexed = false`, the whole index is cleared, and the
+//!   version sidecar is rewritten. If that fails it is tried again, and no
+//!   message is indexed until it works. Otherwise the rows still flagged
+//!   `indexed = false` are simply the pending backlog.
 //! - **Idempotent passes.** [`SearchSubsystem::index_pass`] walks all `indexed
 //!   = false` messages once, in batches by ascending id. For each batch it
 //!   decrypts the blobs on demand, extracts the text bodies, and writes one
@@ -71,6 +72,10 @@ const MANY_SKIPPED: usize = 1000;
 /// without success, up to the maximum.
 const MIN_RETRY_DELAY: Duration = Duration::from_mins(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_hours(1);
+
+/// Delay before a failed startup rebuild is tried again. The reset changes
+/// every message row, so not as often as the polls.
+const REBUILD_RETRY_DELAY: Duration = MIN_RETRY_DELAY;
 
 /// How many failures of a round are logged as warnings.
 const LOGGED_FAILURES: usize = 10;
@@ -217,28 +222,58 @@ impl SearchSubsystem {
     /// Startup reconcile: rebuild the index from source when the on-disk schema
     /// version is missing or stale.
     ///
-    /// On a version mismatch this clears every document, resets every message
-    /// row to `indexed = false`, and rewrites the version sidecar — leaving the
-    /// entire corpus queued for the drain. When the version already matches it
-    /// is a no-op; the pending `indexed = false` rows are the only work.
+    /// On a version mismatch this resets every message row to `indexed =
+    /// false`, clears every document, and rewrites the version sidecar —
+    /// leaving the entire corpus queued for the drain. When the version already
+    /// matches it is a no-op; the pending `indexed = false` rows are the only
+    /// work.
     async fn reconcile_on_startup(&self) -> Result<(), Error> {
-        if !needs_rebuild(self.index.dir()) {
-            return Ok(());
+        if self.rebuild_needed() {
+            self.rebuild(&mut false).await?;
         }
-        tracing::info!("search schema version changed; rebuilding index from source");
+        Ok(())
+    }
+
+    /// Like [`reconcile_on_startup`](Self::reconcile_on_startup), but tries
+    /// again after an error until it works.
+    async fn keep_reconciling(&self) {
+        if !self.rebuild_needed() {
+            return;
+        }
+        let mut rows_reset = false;
+        while let Err(e) = self.rebuild(&mut rows_reset).await {
+            tracing::error!(error = %e, "search startup reconcile failed");
+            tokio::time::sleep(REBUILD_RETRY_DELAY).await;
+        }
+    }
+
+    fn rebuild_needed(&self) -> bool {
+        let needed = needs_rebuild(self.index.dir());
+        if needed {
+            tracing::info!("search schema version changed; rebuilding index from source");
+        }
+        needed
+    }
+
+    /// Queue every message for indexing and empty the index. `rows_reset` keeps
+    /// a retry from resetting the rows again. That is safe while no message is
+    /// indexed between the tries.
+    async fn rebuild(&self, rows_reset: &mut bool) -> Result<(), Error> {
+        // Before the index is cleared, so that the old one can be searched
+        // until this has worked.
+        if !*rows_reset {
+            let repo = self.repository_service.repository().clone();
+            let msg_repo = self.repository_service.message_repository().clone();
+            let reset = transaction(&*repo, |tx| Box::pin(async move { msg_repo.reset_all_indexed(tx).await })).await?;
+            tracing::info!(rows = reset, "reset all messages to unindexed for rebuild");
+            *rows_reset = true;
+        }
 
         self.clear_index()?;
 
-        // Re-queue every message for indexing.
-        let repo = self.repository_service.repository().clone();
-        let msg_repo = self.repository_service.message_repository().clone();
-        let reset = transaction(&*repo, |tx| Box::pin(async move { msg_repo.reset_all_indexed(tx).await })).await?;
-        tracing::info!(rows = reset, "reset all messages to unindexed for rebuild");
-
-        // Only record the new version once the reset succeeded, so a failure
-        // mid-rebuild retries on the next start rather than skipping the drain.
-        write_version(self.index.dir()).map_err(|e| index_error(&e))?;
-        Ok(())
+        // Last, so that a rebuild that was interrupted starts over at the next
+        // start.
+        write_version(self.index.dir()).map_err(|e| index_error(&e))
     }
 
     /// Go through all pending messages once, in batches by ascending id, and
@@ -371,19 +406,20 @@ impl IntoSubsystem<Error> for SearchSubsystem {
     async fn run(self, subsys: &mut SubsystemHandle) -> Result<(), Error> {
         tracing::info!("SearchSubsystem starting...");
 
-        if let Err(e) = self.reconcile_on_startup().await {
-            tracing::error!(error = %e, "search startup reconcile failed; continuing with existing index state");
-        }
         tracing::info!("SearchSubsystem started");
 
-        // Shutdown cancels the indexing wherever it waits, so even a first-boot
+        // Shutdown cancels the work wherever it waits, so even a first-boot
         // full rebuild or a long pass of failures stops promptly rather than
-        // running past the graceful-shutdown timeout. Cancelling within a batch
-        // is safe: the delete-before-add write makes indexing it again
-        // idempotent.
+        // running past the graceful-shutdown timeout. Cancelling is safe: an
+        // interrupted reconcile starts over at the next start, and the
+        // delete-before-add write makes indexing a batch again idempotent.
+        let work = async {
+            self.keep_reconciling().await;
+            self.keep_indexing().await;
+        };
         tokio::select! {
             () = subsys.on_shutdown_requested() => {}
-            () = self.keep_indexing() => {}
+            () = work => {}
         }
 
         tracing::info!("SearchSubsystem stopped");
@@ -458,7 +494,7 @@ mod tests {
         fmt::Write as _,
         sync::{
             Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
 
@@ -1000,6 +1036,7 @@ mod tests {
             let fx = fixture().await;
             let user = make_user(&fx.repo, "alice", "alice@example.com").await;
             let account = make_account(&fx.repo, user, "Primary").await;
+            let deleted = make_account(&fx.repo, user, "Deleted").await;
             add_messages(&fx, account, "widget", 5).await;
             fx.subsystem.reindex_to_idle().await.unwrap();
             std::fs::write(fx.index.dir().join("schema_version"), "0").unwrap();
@@ -1008,13 +1045,12 @@ mod tests {
             fx.subsystem.reconcile_on_startup().await.unwrap_err();
             drop(failure);
 
-            // The server goes on with the existing index.
-            add_messages(&fx, account, "late", 5).await;
-            assert_eq!(fx.subsystem.index_pass(&mut Skipped::default()).await.unwrap(), 5);
-            assert_eq!(hits(&fx, "late"), 5);
-            assert_eq!(hits(&fx, "widget"), 5, "the failed clear must not be committed with later messages");
+            // Accounts can be deleted before the next try.
+            let service = create_search_service(fx.index.clone(), fx.repo.clone());
+            service.delete_account(deleted).await.unwrap();
+            assert_eq!(hits(&fx, "widget"), 5, "the failed clear must not be committed with a later write");
 
-            // The next start rebuilds.
+            add_messages(&fx, account, "late", 5).await;
             assert!(needs_rebuild(fx.index.dir()));
             fx.subsystem.reindex_to_idle().await.unwrap();
             assert_eq!((hits(&fx, "widget"), hits(&fx, "late")), (5, 5));
@@ -1068,6 +1104,10 @@ mod tests {
         list_fails: AtomicBool,
         mark_fails: AtomicBool,
         reset_fails: AtomicBool,
+        /// While set, a reset doesn't end.
+        reset_hangs: AtomicBool,
+        /// How many resets succeeded.
+        resets: AtomicUsize,
         /// When each pass started.
         passes: Mutex<Vec<Instant>>,
         /// While set, listing messages adds one with the next higher id.
@@ -1115,9 +1155,13 @@ mod tests {
         }
 
         async fn reset_all_indexed(&self, _: &dyn Transaction) -> Result<u64, Error> {
+            if self.reset_hangs.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             if self.reset_fails.load(Ordering::SeqCst) {
                 return Err(database_error());
             }
+            self.resets.fetch_add(1, Ordering::SeqCst);
             let mut rows = self.rows.lock().unwrap();
             rows.values_mut().for_each(|row| row.1 = false);
             Ok(rows.len() as u64)
@@ -1507,9 +1551,10 @@ mod tests {
     async fn running_indexer_recovers_from_failed_writes_without_a_restart() {
         for fail in WRITE_FAILURES {
             let server = Server::new();
-            (1..=300).for_each(|id| server.add(id));
-            let failure = fail(server.index.dir());
             let running = server.start();
+            server.at(0).await;
+            let failure = fail(server.index.dir());
+            (1..=300).for_each(|id| server.add(id));
 
             server.at(5).await;
             assert_eq!(server.marked(), [] as [u64; 0]);
@@ -1520,30 +1565,116 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn index_is_complete_after_a_restart_if_the_reset_failed() {
+    /// Makes a step of the rebuild fail until the returned closure is called.
+    type RebuildFailure = fn(&Server) -> Box<dyn FnOnce()>;
+
+    const REBUILD_FAILURES: [(&str, RebuildFailure); 4] = [
+        ("reset", |server| {
+            let messages = server.messages.clone();
+            messages.reset_fails.store(true, Ordering::SeqCst);
+            Box::new(move || messages.reset_fails.store(false, Ordering::SeqCst))
+        }),
+        ("clear, read-only", |server| {
+            let failure = WriteFailure::read_only(server.index.dir());
+            Box::new(move || drop(failure))
+        }),
+        ("clear, gone", |server| {
+            let failure = WriteFailure::gone(server.index.dir());
+            Box::new(move || drop(failure))
+        }),
+        ("version file", |server| {
+            // A directory can't be written as a file.
+            let path = server.index.dir().join("schema_version");
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            Box::new(move || std::fs::remove_dir(path).unwrap())
+        }),
+    ];
+
+    /// A stopped server with messages 1 to 5 in an index of an older version.
+    /// Takes the first second.
+    async fn upgraded_server() -> Server {
         let server = Server::new();
         (1..=5).for_each(|id| server.add(id));
         let running = server.start();
-        server.at(1).await;
+        server.at(0).await;
         assert_eq!(server.indexed(), [1, 2, 3, 4, 5]);
         running.stop().await;
-
-        // The index is cleared, but the rows stay marked.
         std::fs::write(server.index.dir().join("schema_version"), "0").unwrap();
+        server
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_rebuild_is_tried_again_without_a_restart() {
+        for (step, fail) in REBUILD_FAILURES {
+            let server = upgraded_server().await;
+            let repair = fail(&server);
+            let running = server.start();
+            server.add(6);
+
+            server.at(50).await;
+            assert_eq!(server.reads(6), [] as [u64; 0], "{step}: indexing waits for the rebuild");
+            repair();
+            server.at(61).await;
+            assert_eq!(server.indexed(), [1, 2, 3, 4, 5, 6], "{step}");
+            assert!(!needs_rebuild(server.index.dir()), "{step}");
+            assert_eq!(server.messages.resets.load(Ordering::SeqCst), 1, "{step}: a reset that worked isn't repeated");
+            running.stop().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_rebuild_is_done_after_a_restart() {
+        for (step, fail) in REBUILD_FAILURES {
+            let server = upgraded_server().await;
+            let repair = fail(&server);
+            let running = server.start();
+            server.add(6);
+            server.at(3).await;
+            running.stop().await;
+            assert!(needs_rebuild(server.index.dir()), "{step}");
+
+            repair();
+            let running = server.start();
+            server.at(4).await;
+            assert_eq!(server.indexed(), [1, 2, 3, 4, 5, 6], "{step}");
+            assert!(!needs_rebuild(server.index.dir()), "{step}");
+            running.stop().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_index_can_be_searched_while_the_reset_fails() {
+        let (logs, _guard) = Logs::capture();
+        let server = upgraded_server().await;
         server.messages.reset_fails.store(true, Ordering::SeqCst);
+        logs.0.lock().unwrap().clear();
         let running = server.start();
-        server.add(6);
-        server.at(4).await;
-        assert!(server.searchable(6));
-        assert!(!server.searchable(1));
+
+        server.at(150).await;
+        assert!((1..=5).all(|id| server.searchable(id)));
         running.stop().await;
 
-        server.messages.reset_fails.store(false, Ordering::SeqCst);
-        let running = server.start();
-        server.at(5).await;
-        assert_eq!(server.indexed(), [1, 2, 3, 4, 5, 6]);
-        running.stop().await;
+        let lines = logs.0.lock().unwrap();
+        let count = |text: &str| lines.iter().filter(|line| line.starts_with(text)).count();
+        let failed = "ERROR search startup reconcile failed error=Database error: disk I/O error";
+        assert_eq!(lines.iter().filter(|line| *line == failed).count(), 3, "once a minute: {lines:#?}");
+        assert_eq!(count("INFO search schema version changed"), 1, "{lines:#?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_a_rebuild() {
+        for (state, hangs) in [("pause", false), ("reset", true)] {
+            let server = upgraded_server().await;
+            server.messages.reset_fails.store(true, Ordering::SeqCst);
+            server.messages.reset_hangs.store(hangs, Ordering::SeqCst);
+            let running = server.start();
+
+            server.at(10).await;
+            let asked = Instant::now();
+            running.stop().await;
+            assert!(asked.elapsed() < Duration::from_secs(1), "{state}: took {:?}", asked.elapsed());
+        }
     }
 
     #[tokio::test(start_paused = true)]
