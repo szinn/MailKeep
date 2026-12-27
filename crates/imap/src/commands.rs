@@ -402,10 +402,18 @@ pub(crate) async fn uid_search<T: Transport>(
 #[derive(Debug)]
 pub(crate) struct FetchedMessage {
     pub uid: u32,
-    /// Now, if the server didn't say.
+    /// Now, if the server didn't say or wasn't asked.
     pub internal_date: DateTime<Utc>,
     pub flags: MessageFlags,
     pub body: Bytes,
+}
+
+/// Whether to ask for the date on which the server received a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerDate {
+    Ask,
+    /// For a message that may be unreadable only because of it.
+    LeaveOut,
 }
 
 /// Messages arriving from [`uid_fetch`]. Read to the end: only then is it known
@@ -419,12 +427,17 @@ pub(crate) async fn uid_fetch<'a, T: Transport>(
     cancel: &CancellationToken,
     first: u32,
     last: u32,
+    date: ServerDate,
 ) -> Result<FetchedMessages<'a, T>, CommandError> {
     let range = if first == last { first.to_string() } else { format!("{first}:{last}") };
     // BODY.PEEK[] (not BODY[]) so fetching the message does NOT implicitly set
     // the \Seen flag server-side (RFC 3501 §6.4.5). Archiving must never mark
     // the origin mail as read.
-    let command = format!("UID FETCH {range} (UID FLAGS INTERNALDATE BODY.PEEK[])");
+    let date = match date {
+        ServerDate::Ask => " INTERNALDATE",
+        ServerDate::LeaveOut => "",
+    };
+    let command = format!("UID FETCH {range} (UID FLAGS{date} BODY.PEEK[])");
     Answers::request(session, cancel, &command).await.map(FetchedMessages)
 }
 
@@ -513,7 +526,7 @@ mod tests {
     }
 
     async fn uid_fetch<T: Transport>(session: &mut Session<T>, first: u32, last: u32) -> Result<FetchedMessages<'_, T>, CommandError> {
-        super::uid_fetch(session, &CancellationToken::new(), first, last).await
+        super::uid_fetch(session, &CancellationToken::new(), first, last, ServerDate::Ask).await
     }
 
     /// A session with a folder of 3 messages selected, on a server that gives
@@ -663,13 +676,14 @@ mod tests {
             select(&mut session, "Archive").await.unwrap();
             let cancel = CancellationToken::new();
 
-            let mut messages = super::uid_fetch(&mut session, &cancel, 1, 3).await.unwrap();
+            let mut messages = super::uid_fetch(&mut session, &cancel, 1, 3, ServerDate::Ask).await.unwrap();
             assert_eq!(messages.next().await.unwrap().unwrap().uid, 1);
             cancel.cancel();
             assert_eq!(messages.next().await.unwrap_err(), CommandError::Cancelled);
 
             server.take_commands();
-            assert_eq!(super::uid_fetch(&mut session, &cancel, 1, 3).await.err(), Some(CommandError::Cancelled));
+            let fetched = super::uid_fetch(&mut session, &cancel, 1, 3, ServerDate::Ask).await;
+            assert_eq!(fetched.err(), Some(CommandError::Cancelled));
             assert_eq!(super::select(&mut session, &cancel, "Archive").await.unwrap_err(), CommandError::Cancelled);
             tokio::task::yield_now().await;
             assert_eq!(server.take_commands(), [] as [String; 0]);

@@ -1330,11 +1330,12 @@ mod tests {
     async fn a_connection_is_not_used_after_an_answer_that_crashes_the_parser() {
         const UNCHECKED: [&str; 2] = ["IDLE", "LOGOUT"];
         // With new, due and skipped mail, or a folder that is refused.
-        const ALL: [&str; 12] = [
+        const ALL: [&str; 13] = [
             "SELECT \"Archive\"",
             "UID SEARCH UID 3:5",
             "UID FETCH 3:5",
             "UID SEARCH UID 4:4",
+            "UID FETCH 4",
             "UID FETCH 4",
             "UID SEARCH UID 4:4",
             "UID SEARCH UID 1:2",
@@ -1346,7 +1347,7 @@ mod tests {
             "SELECT \"Archive\"",
         ];
         for (idle, refused_folder, expected) in [
-            (false, false, &ALL[..11]),
+            (false, false, &ALL[..12]),
             (true, false, &ALL[..]),
             (false, true, &["SELECT \"Archive\"", "LIST \"\" *"]),
             (true, true, &["SELECT \"Archive\"", "LIST \"\" *"]),

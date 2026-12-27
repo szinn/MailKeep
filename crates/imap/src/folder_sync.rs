@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(failure.connection, ConnectionState::Ready);
         assert_eq!(archive.stored(1), uids(1..=50));
         assert_eq!(archive.unreadable(), []);
-        assert_eq!(fetched(&server), ["1:200", "51", "52", "50", "49", "48"]);
+        assert_eq!(fetched(&server), ["1:200", "51", "51", "52", "52", "50", "49", "48"]);
         assert_stopped_at(&server, &archive, &failure, 50, REFUSED_ERROR).await;
     }
 

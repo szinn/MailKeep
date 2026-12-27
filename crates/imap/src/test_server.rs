@@ -80,12 +80,21 @@ impl Command {
         self.text.starts_with("UID FETCH")
     }
 
+    fn asks_for_date(&self) -> bool {
+        self.text.contains("INTERNALDATE")
+    }
+
+    /// Message `uid`, with its server date only if that was asked for.
+    fn message(&self, uid: u32) -> String {
+        if self.asks_for_date() { message(uid) } else { message_with_date(uid, "") }
+    }
+
     /// The UIDs asked for that `folders` has, without `except`.
     pub(crate) fn messages_except(&self, folders: &Folders, except: RangeInclusive<u32>) -> String {
         folders[&self.folder]
             .range(self.uids.clone())
             .filter(|uid| !except.contains(uid))
-            .map(|uid| message(*uid))
+            .map(|uid| self.message(*uid))
             .collect()
     }
 }
@@ -229,6 +238,14 @@ pub(crate) fn message(uid: u32) -> String {
     )
 }
 
+/// Like [`message`], with `date` instead of its server date: empty, or such as
+/// `INTERNALDATE "" ` with a space at the end.
+pub(crate) fn message_with_date(uid: u32, date: &str) -> String {
+    let message = message(uid);
+    let (start, end) = message.split_once("INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" ").unwrap();
+    format!("{start}{date}{end}")
+}
+
 /// An answer that crashes the parser.
 pub(crate) const CRASHES_PARSER: &str = "* 1 FETCH (UID 1 INTERNALDATE NIL)\r\n";
 
@@ -241,17 +258,14 @@ pub(crate) enum NilDate {
 
 /// Like [`message`], with `NIL` as the server date.
 fn message_with_nil_date(uid: u32, place: NilDate) -> String {
-    const DATE: &str = "INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" ";
-    let message = message(uid);
-    let (start, end) = message.split_once(DATE).unwrap();
     match place {
-        NilDate::BeforeBody => format!("{start}INTERNALDATE NIL {end}"),
-        NilDate::AfterBody => format!("{start}{} INTERNALDATE NIL)\r\n", end.strip_suffix(")\r\n").unwrap()),
+        NilDate::BeforeBody => message_with_date(uid, "INTERNALDATE NIL "),
+        NilDate::AfterBody => format!("{} INTERNALDATE NIL)\r\n", message_with_date(uid, "").strip_suffix(")\r\n").unwrap()),
     }
 }
 
 /// A script that sends the messages `broken` with `NIL` as their server date,
-/// even if the client didn't ask for the date.
+/// even if the client didn't ask for the date. So they can't be read at all.
 pub(crate) fn nil_dates(broken: impl IntoIterator<Item = u32>, place: NilDate) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send {
     let broken: BTreeSet<u32> = broken.into_iter().collect();
     move |folders, command| {
@@ -266,6 +280,13 @@ pub(crate) fn nil_dates(broken: impl IntoIterator<Item = u32>, place: NilDate) -
             .is_fetch()
             .then(|| Reply::tagged(folders[&command.folder].range(command.uids.clone()).map(send).collect::<String>(), "OK fetched"))
     }
+}
+
+/// Like [`nil_dates`], but only if the client asked for the date, as a real
+/// server would.
+pub(crate) fn nil_dates_if_asked(broken: impl IntoIterator<Item = u32>, place: NilDate) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send {
+    let mut script = nil_dates(broken, place);
+    move |folders, command| if command.asks_for_date() { script(folders, command) } else { None }
 }
 
 /// A script that closes each connection when asked for more than `limit`
@@ -605,6 +626,8 @@ struct Records {
     /// How long each save takes.
     saves_for: Duration,
     stored: Vec<(FolderId, u32)>,
+    /// The server date each message was last stored with, by UID.
+    server_dates: HashMap<u32, DateTime<Utc>>,
     /// The last message stored.
     last_body: Bytes,
     saved: Vec<Saved>,
@@ -684,6 +707,15 @@ impl TestArchive {
     /// Makes each save take this long.
     pub(crate) fn save_slowly(&self, time: Duration) {
         self.0.lock().unwrap().saves_for = time;
+    }
+
+    /// The stored messages that don't have the server date of [`message`].
+    pub(crate) fn without_server_date(&self) -> Vec<u32> {
+        let sent: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let records = self.0.lock().unwrap();
+        let mut uids: Vec<u32> = records.server_dates.iter().filter(|(_, date)| **date != sent).map(|(uid, _)| *uid).collect();
+        uids.sort_unstable();
+        uids
     }
 
     /// The last message stored.
@@ -899,6 +931,7 @@ impl IngestService for TestArchive {
             return Err(Error::AccountRowNotFound);
         }
         records.stored.push((request.folder_id, request.uid));
+        records.server_dates.insert(request.uid, request.internal_date);
         records.last_body = request.raw_bytes.clone();
         if !records.parses_nothing {
             records.locations.insert((request.folder_id, request.uidvalidity, request.uid));

@@ -107,7 +107,7 @@ mod tests {
             ConnectionState, SyncFailure, SyncMemory, sync_folder,
             tests::{REFUSED, REFUSED_ERROR, archive_server, close_at, fetched, slow_sync, sync_cancelled, uids},
         },
-        test_server::{Command, Logs, Reply, Saved, TestArchive, TestServer, folder, hang_up_after, in_time, message, stall_on},
+        test_server::{Command, Logs, NilDate, Reply, Saved, TestArchive, TestServer, folder, hang_up_after, in_time, message, nil_dates_if_asked, stall_on},
     };
 
     const FINISHED: &str = "looked for mail skipped by earlier versions";
@@ -274,9 +274,21 @@ mod tests {
 
         pass(&server, &archive, &mut memory).await.unwrap();
 
-        assert_eq!(fetched(&server), ["99:101", "99", "100", "101"]);
+        assert_eq!(fetched(&server), ["99:101", "99", "100", "100", "101"]);
         assert_eq!(archive.stored_log(), [99, 101]);
         assert_eq!(archive.unreadable_uids(), [100]);
+        assert_finished(&archive);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_message_with_a_broken_date_arrives() {
+        let (server, archive) = (archive_server(), archive_without(99..=101));
+        server.script(nil_dates_if_asked([100], NilDate::BeforeBody));
+
+        finish_check(&server, &archive, &mut SyncMemory::default()).await;
+
+        assert_eq!(archive.stored_log(), [99, 100, 101]);
+        assert_eq!((archive.unreadable(), archive.without_server_date()), (vec![], vec![100]));
         assert_finished(&archive);
     }
 
@@ -292,7 +304,7 @@ mod tests {
 
         pass(&server, &archive, &mut SyncMemory::default()).await.unwrap();
 
-        assert_eq!(fetched(&server), ["400", "400", "399"]);
+        assert_eq!(fetched(&server), ["400", "400", "400", "399"]);
         assert_eq!(archive.stored_log(), [] as [u32; 0]);
         assert_eq!(archive.unreadable_uids(), [400]);
         assert_finished(&archive);
@@ -310,7 +322,7 @@ mod tests {
 
         pass(&server, &archive, &mut SyncMemory::default()).await.unwrap();
 
-        assert_eq!(fetched(&server), ["1", "1", "397"]);
+        assert_eq!(fetched(&server), ["1", "1", "1", "397"]);
         assert_eq!(archive.unreadable_uids(), [1]);
         assert_finished(&archive);
     }

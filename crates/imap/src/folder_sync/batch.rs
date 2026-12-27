@@ -7,7 +7,7 @@ use async_imap::Session;
 use mk_core::{Error, folder::FolderId, imap::FolderConfig, ingest::IngestRequest, unreadable::UnreadableMessage};
 
 use super::{ConnectionState, SyncContext, SyncFailure, SyncMemory};
-use crate::commands::{self, CommandError, Transport};
+use crate::commands::{self, CommandError, ServerDate, Transport};
 
 /// Most messages fetched, and then saved, together.
 const FETCH_BATCH: usize = 200;
@@ -194,7 +194,7 @@ impl Pass<'_> {
         for uid in due.iter().take(RETRIES_PER_PASS).map(|record| record.uid) {
             let uids = [uid];
             let mut batch = Batch::new(self, &uids);
-            let failure = match batch.fetch_one(session, uid).await {
+            let failure = match batch.fetch_one(session, uid, ServerDate::LeaveOut).await {
                 Ok(refusal) => refusal,
                 // If the message was stored all the same, its record goes
                 // first.
@@ -265,7 +265,7 @@ impl<'p, 'a> Batch<'p, 'a> {
                 // The UIDs between those listed don't exist, so one range will
                 // do.
                 let (first, last) = (self.uids[0], self.uids[self.uids.len() - 1]);
-                if let Some(refusal) = self.store_range(session, first, last).await? {
+                if let Some(refusal) = self.store_range(session, first, last, ServerDate::Ask).await? {
                     let (account, folder) = (&self.pass.context.account_label, &self.pass.folder.path);
                     tracing::warn!(%account, %folder, first, last, %refusal, "server refused a batch");
                 }
@@ -300,7 +300,10 @@ impl<'p, 'a> Batch<'p, 'a> {
         // If the connection closes again, it is too late to check.
         let server_works = closed_before > 0 && (self.pass.downloaded || self.server_sends_mail(session, Some(uid)).await?);
 
-        match self.fetch_one(session, uid).await {
+        // The date may be what the connection closed on. The archive can do
+        // without it, but not without the message.
+        let date = if closed_before > 0 { ServerDate::LeaveOut } else { ServerDate::Ask };
+        match self.fetch_one(session, uid, date).await {
             Ok(None) => {
                 self.pass.memory.closed_on.remove(&key);
                 // It was still missing before, so it arrived just now, after
@@ -330,8 +333,15 @@ impl<'p, 'a> Batch<'p, 'a> {
 
     /// Asks for one message alone. Returns why it didn't come, or `None` if it
     /// is accounted for.
-    async fn fetch_one<T: Transport>(&mut self, session: &mut Session<T>, uid: u32) -> Result<Option<SyncFailure>, SyncFailure> {
-        let refusal = self.store_range(session, uid, uid).await?;
+    ///
+    /// If it doesn't come with its date, it is asked for once more without. So
+    /// a refusal is never only about the date, and the check in
+    /// [`Self::arrives`], which leaves it out too, is a fair comparison.
+    async fn fetch_one<T: Transport>(&mut self, session: &mut Session<T>, uid: u32, date: ServerDate) -> Result<Option<SyncFailure>, SyncFailure> {
+        let mut refusal = self.store_range(session, uid, uid, date).await?;
+        if date == ServerDate::Ask && !self.accounted.contains(&uid) {
+            refusal = self.store_range(session, uid, uid, ServerDate::LeaveOut).await?.or(refusal);
+        }
         // It may have been deleted since it was listed.
         if !self.accounted.contains(&uid) {
             self.confirm_gone(session, &[uid]).await?;
@@ -448,11 +458,11 @@ impl<'p, 'a> Batch<'p, 'a> {
         Ok(())
     }
 
-    /// Downloads a message only to see whether it arrives.
+    /// Downloads a message, without its date, only to see whether it arrives.
     async fn arrives<T: Transport>(&mut self, session: &mut Session<T>, uid: u32) -> Result<bool, SyncFailure> {
         let mut arrived = false;
         let result = async {
-            let mut messages = commands::uid_fetch(session, &self.pass.context.cancel, uid, uid).await?;
+            let mut messages = commands::uid_fetch(session, &self.pass.context.cancel, uid, uid, ServerDate::LeaveOut).await?;
             while let Some(message) = messages.next().await? {
                 arrived |= message.uid == uid;
             }
@@ -480,10 +490,16 @@ impl<'p, 'a> Batch<'p, 'a> {
 
     /// Fetches a range and stores what arrives. Returns the server's refusal,
     /// if any, since some messages may have arrived before it.
-    async fn store_range<T: Transport>(&mut self, session: &mut Session<T>, first: u32, last: u32) -> Result<Option<CommandError>, SyncFailure> {
+    async fn store_range<T: Transport>(
+        &mut self,
+        session: &mut Session<T>,
+        first: u32,
+        last: u32,
+        date: ServerDate,
+    ) -> Result<Option<CommandError>, SyncFailure> {
         let (context, folder) = (self.pass.context, self.pass.folder);
         let failed = |e| SyncFailure::from_command(&folder.path, &format!("UID FETCH {first}:{last}"), &e);
-        let mut messages = commands::uid_fetch(session, &context.cancel, first, last).await.map_err(failed)?;
+        let mut messages = commands::uid_fetch(session, &context.cancel, first, last, date).await.map_err(failed)?;
         loop {
             let message = match messages.next().await {
                 Ok(Some(message)) => message,
@@ -553,7 +569,9 @@ mod tests {
             REFUSED, REFUSED_ERROR, archive_server, assert_complete, assert_only_100_is_missing, assert_stopped_at, close_at, fetched, on_fetch, slow_sync,
             sync, sync_at, sync_cancelled, sync_with, uids,
         },
-        test_server::{Command, Folders, NilDate, Reply, TestArchive, TestServer, cancel_when_idle, message, nil_dates, stall_on},
+        test_server::{
+            Command, Folders, NilDate, Reply, TestArchive, TestServer, cancel_when_idle, message, message_with_date, nil_dates, nil_dates_if_asked, stall_on,
+        },
     };
 
     // --- Cancelling ---
@@ -631,8 +649,8 @@ mod tests {
         assert_eq!(archive.unreadable(), before);
     }
 
-    /// Message 1 was left out twice, which means nothing until the check that
-    /// follows.
+    /// Message 1 was left out each time, which means nothing until the check
+    /// that follows.
     #[tokio::test]
     async fn cancelling_records_no_refused_message() {
         let (server, archive, cancel) = (archive_server(), TestArchive::default(), CancellationToken::new());
@@ -640,7 +658,7 @@ mod tests {
         let mut fetches = 0;
         server.script(move |_, command| {
             fetches += u32::from(command.is_fetch());
-            (command.is_fetch() && fetches <= 2).then(|| Reply::tagged("", "OK"))
+            (command.is_fetch() && fetches <= 3).then(|| Reply::tagged("", "OK"))
         });
 
         sync_cancelled(&server, &archive, &mut SyncMemory::default(), &cancel).await;
@@ -867,7 +885,7 @@ mod tests {
 
         sync(&server, &archive, &mut SyncMemory::default()).await.unwrap();
 
-        assert_eq!(fetched(&server), ["99:101", "99", "100", "101"]);
+        assert_eq!(fetched(&server), ["99:101", "99", "100", "100", "101"]);
         assert_eq!(archive.stored(1), [99, 101]);
         assert_eq!(archive.unreadable_uids(), [100]);
     }
@@ -879,7 +897,11 @@ mod tests {
 
         sync_from(&server, &archive, 99, now).await.unwrap();
 
-        assert_eq!(fetched(&server), ["100", "100", "99"], "the batch, alone, then the check");
+        assert_eq!(
+            fetched(&server),
+            ["100", "100", "100", "99"],
+            "the batch, alone with and without its date, then the check"
+        );
         assert_eq!(archive.stored_log(), [] as [u32; 0]);
         assert_eq!(archive.unreadable_uids(), [100]);
         assert_eq!(archive.position(1), 100);
@@ -897,7 +919,7 @@ mod tests {
 
             let asked = fetched(&server);
             if passes {
-                assert_eq!(asked, ["100", "100", "99", "98", "96"]);
+                assert_eq!(asked, ["100", "100", "100", "99", "98", "96"]);
                 result.unwrap();
                 assert_eq!(archive.unreadable_uids(), [recorded, 100]);
             } else {
@@ -1050,12 +1072,12 @@ mod tests {
             sync_with(&mut session, &archive, 2, &mut memory).await.unwrap_err();
             session = server.connect().await.unwrap();
         }
-        assert_eq!(fetched(&server), ["3", "3", "2", "3", "1"]);
+        assert_eq!(fetched(&server), ["3", "3", "3", "2", "3", "3", "1"]);
         server.script(refuse(3..=3));
 
         sync_with(&mut session, &archive, 2, &mut memory).await.unwrap();
 
-        assert_eq!(fetched(&server), ["3", "2"]);
+        assert_eq!(fetched(&server), ["3", "3", "2"]);
         assert_eq!(archive.unreadable_uids(), [3]);
         assert!(!memory.closed_on.contains_key(&(1, 1, 2)), "it arrived");
     }
@@ -1172,6 +1194,268 @@ mod tests {
 
             assert_eq!((archive.unreadable(), archive.position(1)), (vec![], 99));
             assert_eq!(memory.closed_on, [((1, 1, 100), 1)].into());
+        }
+    }
+
+    // --- Broken server dates ---
+
+    /// The messages asked for with `UID FETCH`, and whether with their date.
+    fn fetched_with_date(server: &TestServer) -> Vec<(String, bool)> {
+        let commands = server.take_commands();
+        let fetches = commands.iter().filter_map(|command| command.strip_prefix("UID FETCH ")?.split_once(' '));
+        fetches
+            .map(|(uids, items)| match items {
+                "(UID FLAGS INTERNALDATE BODY.PEEK[])" => (uids.into(), true),
+                "(UID FLAGS BODY.PEEK[])" => (uids.into(), false),
+                _ => panic!("asked for {items}"),
+            })
+            .collect()
+    }
+
+    /// All others keep their server date.
+    #[tokio::test]
+    async fn messages_with_a_broken_date_are_archived_without_it() {
+        for (broken, passes) in [
+            (vec![100], 3),
+            (vec![100, 101], 4),
+            (vec![100, 300], 5),
+            (vec![100, 101, 102], 5),
+            (vec![100, 101, 300], 6),
+        ] {
+            for place in PLACES {
+                let (server, archive) = (archive_server(), TestArchive::default());
+                let mut memory = SyncMemory::default();
+                server.script(nil_dates_if_asked(broken.clone(), place));
+
+                assert_eq!(passes_until_complete(&server, &archive, 0, &mut memory).await, passes);
+
+                assert_complete(&archive);
+                assert_eq!(archive.stored_log(), uids(1..=400), "each is stored once");
+                assert_eq!(archive.unreadable(), []);
+                assert_eq!(archive.without_server_date(), broken);
+                assert!(memory.closed_on.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_date_is_left_out_only_for_the_check_and_a_message_that_failed_alone() {
+        let (server, archive) = (TestServer::new([("Archive", 1..=5)]), TestArchive::default());
+        let mut memory = SyncMemory::default();
+        server.script(nil_dates_if_asked([3], NilDate::BeforeBody));
+
+        let mut asked = vec![];
+        for _ in 0..3 {
+            let _ = sync(&server, &archive, &mut memory).await;
+            asked.push(fetched_with_date(&server));
+        }
+
+        let with = |uids: &str| (uids.to_string(), true);
+        let without = |uids: &str| (uids.to_string(), false);
+        assert_eq!(
+            asked,
+            [vec![with("1:5")], vec![with("3")], vec![without("2"), without("3"), with("4"), with("5")]]
+        );
+        assert_eq!(archive.stored_log(), uids(1..=5));
+        assert_eq!(archive.without_server_date(), [3]);
+    }
+
+    /// Those tried as the check arrive without their date, but are neither
+    /// stored nor taken for archived.
+    #[tokio::test]
+    async fn a_folder_with_only_broken_dates_gets_further_in_each_pass() {
+        for place in PLACES {
+            let (server, archive) = (TestServer::new([("Archive", 1..=20)]), TestArchive::default());
+            let mut memory = SyncMemory::default();
+            server.script(nil_dates_if_asked(1..=20, place));
+
+            // The batch, then message 1 alone.
+            for _ in 0..2 {
+                sync(&server, &archive, &mut memory).await.unwrap_err();
+                assert_eq!(archive.stored_log(), [] as [u32; 0]);
+            }
+            for uid in 1..=20 {
+                let result = sync(&server, &archive, &mut memory).await;
+                assert_eq!(result.is_ok(), uid == 20);
+                assert_eq!(archive.stored_log(), uids(1..=uid));
+                assert_eq!(archive.position(1), uid);
+            }
+            assert_eq!(archive.unreadable(), []);
+        }
+    }
+
+    /// The new task doesn't know which message failed, so it finds out again.
+    #[tokio::test]
+    async fn a_message_with_a_broken_date_arrives_after_a_restart() {
+        for passes_before in [1, 2] {
+            let (server, archive) = (archive_server(), TestArchive::default());
+            server.script(nil_dates_if_asked([100], NilDate::BeforeBody));
+            let mut memory = SyncMemory::default();
+            for _ in 0..passes_before {
+                sync(&server, &archive, &mut memory).await.unwrap_err();
+            }
+
+            assert_eq!(passes_until_complete(&server, &archive, 0, &mut SyncMemory::default()).await, 3);
+
+            assert_eq!(archive.stored_log(), uids(1..=400));
+            assert_eq!((archive.unreadable(), archive.without_server_date()), (vec![], vec![100]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_message_with_a_broken_date_arrives_when_it_is_due() {
+        for place in PLACES {
+            let (server, archive, now) = (archive_server(), TestArchive::default(), Utc::now());
+            for uid in [100, 101] {
+                archive.add_unreadable(1, 1, uid, now).await;
+            }
+            server.script(nil_dates_if_asked([100, 101], place));
+
+            let connection = sync_from(&server, &archive, 400, now + hours(1)).await.unwrap();
+
+            assert_eq!((connection, archive.synced(1)), (ConnectionState::Ready, true));
+            assert_eq!(fetched_with_date(&server), [("100".into(), false), ("101".into(), false)]);
+            assert_eq!((archive.stored_log(), archive.unreadable()), (vec![100, 101], vec![]));
+        }
+    }
+
+    /// A script that refuses `uids` when they are asked for with their date,
+    /// and sends the others.
+    fn refuse_dates(refused: RangeInclusive<u32>) -> impl FnMut(&mut Folders, &Command) -> Option<Reply> + Send {
+        let mut refuse = refuse(refused);
+        move |folders, command| command.text.contains("INTERNALDATE").then(|| refuse(folders, command))?
+    }
+
+    /// Nothing is wrong with the messages, so none may be recorded. That must
+    /// not change if the connection drops once, on a message or on the check.
+    #[tokio::test]
+    async fn a_server_that_refuses_every_date_sends_everything_without_it() {
+        for archived in [0, 200] {
+            for drop_at in [None, Some(archived + 1), Some(archived + 2), Some(400)] {
+                let (server, archive) = (archive_server(), TestArchive::default());
+                let mut memory = SyncMemory::default();
+                let (mut refuse, mut drop_at) = (refuse_dates(1..=400), drop_at);
+                let passes = 1 + u32::from(drop_at.is_some());
+                server.script(move |folders, command| {
+                    let dropped = drop_at.take_if(|uid| command.text.starts_with(&format!("UID FETCH {uid} (UID FLAGS BODY")));
+                    dropped.map(|_| Reply::close("")).or_else(|| refuse(folders, command))
+                });
+
+                assert_eq!(passes_until_complete(&server, &archive, archived, &mut memory).await, passes);
+
+                assert_eq!(archive.stored_log(), uids(archived + 1..=400));
+                assert_eq!(archive.without_server_date(), uids(archived + 1..=400));
+                assert_eq!((archive.unreadable(), archive.position(1)), (vec![], 400));
+            }
+        }
+    }
+
+    /// The connection dropped before, on the check, and messages 201 to 400 are
+    /// still refused for their date.
+    #[tokio::test]
+    async fn a_dropped_check_does_not_get_good_messages_recorded() {
+        let (server, archive) = (archive_server(), TestArchive::default());
+        let mut memory = SyncMemory::default();
+        // Message 201 is refused with and without its date, and 200 is the
+        // check.
+        let mut dropped = false;
+        server.script(move |_, command| {
+            command.is_fetch().then(|| {
+                dropped |= command.uids.contains(&200);
+                if dropped { Reply::close("") } else { Reply::tagged("", REFUSED) }
+            })
+        });
+        let mut session = server.connect().await.unwrap();
+        sync_with(&mut session, &archive, 200, &mut memory).await.unwrap_err();
+        assert_eq!(memory.closed_on, [((1, 1, 200), 1)].into());
+        server.script(refuse_dates(1..=400));
+
+        assert_eq!(passes_until_complete(&server, &archive, 200, &mut memory).await, 1);
+
+        assert_eq!((archive.stored_log(), archive.unreadable()), (uids(201..=400), vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_message_refused_only_for_its_date_arrives_in_the_same_pass() {
+        let (server, archive) = (archive_server(), TestArchive::default());
+        server.script(refuse_dates(100..=100));
+
+        sync(&server, &archive, &mut SyncMemory::default()).await.unwrap();
+
+        let asked = [("1:200", true), ("100", true), ("100", false), ("201:400", true)];
+        assert_eq!(fetched_with_date(&server), asked.map(|(uids, date)| (uids.to_string(), date)));
+        assert_complete(&archive);
+        assert_eq!((archive.unreadable(), archive.without_server_date()), (vec![], vec![100]));
+    }
+
+    /// That counts as closing on the message, so once more is needed to record
+    /// it.
+    #[tokio::test]
+    async fn a_connection_that_closes_on_the_request_without_the_date_counts() {
+        let (server, archive) = (archive_server(), TestArchive::default());
+        let mut memory = SyncMemory::default();
+        let (mut refuse, mut close) = (refuse_dates(100..=100), close_at(100));
+        server.script(move |folders, command| refuse(folders, command).or_else(|| close(folders, command)));
+
+        let failure = sync(&server, &archive, &mut memory).await.unwrap_err();
+        assert_eq!(failure.connection, ConnectionState::Closed);
+        assert_eq!((archive.unreadable(), archive.position(1)), (vec![], 99));
+        assert_eq!(memory.closed_on, [((1, 1, 100), 1)].into());
+
+        sync(&server, &archive, &mut memory).await.unwrap_err();
+        assert_eq!((archive.unreadable_uids(), archive.position(1)), (vec![100], 100));
+    }
+
+    /// Every message that could show that the server works has a broken date.
+    #[tokio::test]
+    async fn broken_dates_do_not_keep_a_refused_message_from_being_recorded() {
+        for place in PLACES {
+            let (server, archive) = (archive_server(), TestArchive::default());
+            let mut broken = nil_dates_if_asked(1..=399, place);
+            server.script(move |folders, command| refuse(400..=400)(folders, command).or_else(|| broken(folders, command)));
+
+            assert_eq!(passes_until_complete(&server, &archive, 399, &mut SyncMemory::default()).await, 1);
+
+            assert_eq!((archive.stored_log(), archive.unreadable_uids()), (vec![], vec![400]));
+        }
+    }
+
+    /// Message 3 or 4 arrives as the check, which records 1 and 2, and is still
+    /// stored afterwards.
+    #[tokio::test]
+    async fn broken_dates_and_refusals_in_one_folder_are_told_apart() {
+        for place in PLACES {
+            let (server, archive) = (TestServer::new([("Archive", 1..=4)]), TestArchive::default());
+            let mut broken = nil_dates_if_asked([3, 4], place);
+            let mut refused = refuse_ranges_with(vec![1, 2]);
+            server.script(move |folders, command| refused(folders, command).or_else(|| broken(folders, command)));
+
+            passes_until_complete(&server, &archive, 0, &mut SyncMemory::default()).await;
+
+            assert_eq!((archive.stored_log(), archive.unreadable_uids()), (vec![3, 4], vec![1, 2]));
+        }
+    }
+
+    /// The parser passes these on, or leaves them out.
+    #[tokio::test]
+    async fn other_bad_dates_do_not_stop_a_message() {
+        for date in [
+            "",
+            "INTERNALDATE \"\" ",
+            "INTERNALDATE \"yesterday\" ",
+            "INTERNALDATE \"31-Feb-2026 00:00:00 +0000\" ",
+            "INTERNALDATE 01-Jan-2026 ",
+        ] {
+            let (server, archive) = (TestServer::new([("Archive", 1..=3)]), TestArchive::default());
+            server.script(move |_, command| {
+                let sent = || [message(1), message_with_date(2, date), message(3)].concat();
+                command.is_fetch().then(|| Reply::tagged(sent(), "OK"))
+            });
+
+            sync(&server, &archive, &mut SyncMemory::default()).await.unwrap();
+
+            assert_eq!(fetched(&server), ["1:3"], "{date}");
+            assert_eq!((archive.stored_log(), archive.without_server_date()), (uids(1..=3), vec![2]), "{date}");
         }
     }
 
@@ -1333,8 +1617,9 @@ mod tests {
         let failure = sync(&server, &archive, &mut SyncMemory::default()).await.unwrap_err();
 
         assert_eq!(failure.error.to_string(), REFUSED_ERROR);
-        // The batch, 1 alone, and 2 only as the check.
-        assert_eq!(fetched(&server), ["1:2", "1", "2"]);
+        // The batch, 1 alone with and without its date, and 2 only as the
+        // check.
+        assert_eq!(fetched(&server), ["1:2", "1", "1", "2"]);
         assert_eq!(archive.unreadable(), []);
         assert_eq!(archive.saved(), []);
     }
@@ -1375,7 +1660,7 @@ mod tests {
         let count = |prefix: &str| commands.iter().filter(|command| command.starts_with(prefix)).count();
         // Checks after 2, 4, 8 and then every 16 refusals: 4 + 170 / 16.
         assert_eq!(count("UID FETCH 200 "), 15);
-        assert_eq!(count("UID FETCH"), 1 + 200 + 15);
+        assert_eq!(count("UID FETCH"), 1 + 2 * 200 + 15);
         // New messages, the batch, each message alone, and the archive.
         assert_eq!(count("UID SEARCH"), 1 + 1 + 200 + 1);
     }
@@ -1403,7 +1688,7 @@ mod tests {
         assert_eq!(archive.position(1), 246);
         let asked = fetched(&server);
         assert_eq!(asked[asked.len() - 3..], ["200", "199", "198"]);
-        assert_eq!(asked.len(), 1 + 46 + 5 + 16 + 3);
+        assert_eq!(asked.len(), 1 + 2 * 46 + 5 + 2 * 16 + 3);
     }
 
     /// An archived message that is itself damaged is tried only once.
@@ -1433,7 +1718,7 @@ mod tests {
 
         sync_with(&mut session, &archive, 99, &mut SyncMemory::default()).await.unwrap();
 
-        assert_eq!(fetched(&server), ["100", "100", "99"]);
+        assert_eq!(fetched(&server), ["100", "100", "100", "99"]);
         assert_eq!(archive.unreadable_uids(), [100]);
     }
 
@@ -1626,7 +1911,7 @@ mod tests {
         let failure = sync(&server, &archive, &mut SyncMemory::default()).await.unwrap_err();
 
         // Nothing is archived, so the newest of the new messages are the check.
-        assert_eq!(fetched(&server), ["1:200", "1", "2", "400", "399", "398"]);
+        assert_eq!(fetched(&server), ["1:200", "1", "1", "2", "2", "400", "399", "398"]);
         assert_eq!(archive.unreadable(), []);
         let error = "Infrastructure error: the server refused to send mail from \"Archive\": Request is throttled";
         assert_stopped_at(&server, &archive, &failure, 0, error).await;
