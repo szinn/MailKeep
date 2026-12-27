@@ -3,7 +3,7 @@
 //! These tests wire real filesystem storage + sqlite::memory: + the real job
 //! worker to prove the full raw-.eml → encrypted storage → DB rows path.
 
-use std::{sync::Arc, time::Duration};
+use std::{fs::Permissions, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -14,6 +14,7 @@ use mk_core::{
     folder::{Folder, NewFolderRequest, SpecialUse},
     imap::{ImapServerConfig, TlsMode},
     ingest::IngestRequest,
+    jobs::PRIORITY_INGEST,
     message::{MessageFlags, MessageId},
     repository::{RepositoryService, transaction},
     test_support::{default_external_services_builder, test_cipher_service},
@@ -21,7 +22,7 @@ use mk_core::{
     user::{NewUser, User},
 };
 use mk_database::create_repository_service;
-use sea_orm::Database;
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
 use secrecy::SecretString;
 use tempfile::TempDir;
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle, Toplevel};
@@ -31,12 +32,18 @@ use crate::context::TestContext;
 // ─── Harness ───────────────────────────────────────────────────────────────
 
 async fn setup_fs() -> TestContext {
+    let (ctx, _db, dir) = setup_parts().await;
+    // `dir` is stored in the handle slot to keep the temp directory alive.
+    TestContext::new(ctx.services, ctx.repos, dir)
+}
+
+async fn setup_parts() -> (TestContext, DatabaseConnection, TempDir) {
     let dir = TempDir::new().unwrap();
     let cipher = test_cipher_service();
     let storage = mk_storage::create_filesystem_storage(dir.path(), cipher.clone()).await.unwrap();
 
     let db = Database::connect("sqlite::memory:").await.unwrap();
-    let repository_service = create_repository_service(db).await.unwrap();
+    let repository_service = create_repository_service(db.clone()).await.unwrap();
 
     let core = mk_core::create_services(
         default_external_services_builder()
@@ -51,8 +58,7 @@ async fn setup_fs() -> TestContext {
 
     mk_parser::register_handlers(&core);
 
-    // `dir` is stored in the handle slot to keep the temp directory alive.
-    TestContext::new(core, repository_service, dir)
+    (TestContext::new(core, repository_service, ()), db, dir)
 }
 
 // ─── Fixture helpers ────────────────────────────────────────────────────────
@@ -495,4 +501,209 @@ async fn mail_for_an_account_that_is_gone_gets_no_job() {
     assert!(matches!(error, Error::AccountRowNotFound), "{error:?}");
     let parse_jobs = ctx.services.job_service.count_pending_by_type("parse_message").await.unwrap();
     assert_eq!(parse_jobs, 1, "only the one from before");
+}
+
+// ─── Tests: jobs that fail ───────────────────────────────────────────────────
+
+/// One account with an INBOX, whose files and jobs a test can reach.
+struct Mailbox {
+    ctx: TestContext,
+    db: DatabaseConnection,
+    dir: TempDir,
+    account_id: AccountId,
+    folder: Folder,
+}
+
+/// The only job, after the worker ran it.
+#[derive(Debug)]
+struct FinishedRun {
+    status: String,
+    attempt: i16,
+    error: String,
+    /// Seconds from the failure to the next attempt.
+    delay: i64,
+}
+
+impl Mailbox {
+    async fn new() -> Self {
+        let (ctx, db, dir) = setup_parts().await;
+        let user = make_user(&ctx).await;
+        let account_id = make_account(&ctx, user.id).await;
+        let folder = make_folder(&ctx, account_id, "INBOX", Some(SpecialUse::Inbox)).await;
+        Self {
+            ctx,
+            db,
+            dir,
+            account_id,
+            folder,
+        }
+    }
+
+    /// Stores a message and queues its job. Returns the message's file.
+    async fn ingest(&self, raw: &'static [u8]) -> PathBuf {
+        let request = IngestRequest {
+            account_id: self.account_id,
+            folder_id: self.folder.id,
+            uid: 1,
+            uidvalidity: 1000,
+            internal_date: Utc::now(),
+            flags: MessageFlags::default(),
+            raw_bytes: Bytes::from_static(raw),
+        };
+        let hash = self.ctx.services.ingest_service.ingest_raw(request).await.unwrap().content_hash.as_hex();
+        let account = self.dir.path().join("raw").join(self.account_id.to_string());
+        account.join(&hash[..2]).join(&hash[2..4]).join(format!("{hash}.bin"))
+    }
+
+    async fn execute(&self, sql: &str) {
+        self.db.execute_unprepared(sql).await.unwrap();
+    }
+
+    async fn job(&self) -> FinishedRun {
+        let sql = "SELECT status, attempt, COALESCE(error_message, '') AS error, CAST(strftime('%s', scheduled_at) AS INTEGER) - CAST(strftime('%s', \
+                   updated_at) AS INTEGER) AS delay FROM jobs";
+        let rows = self.db.query_all_raw(Statement::from_string(DbBackend::Sqlite, sql)).await.unwrap();
+        let [row] = &*rows else { panic!("{} jobs", rows.len()) };
+        FinishedRun {
+            status: row.try_get("", "status").unwrap(),
+            attempt: row.try_get("", "attempt").unwrap(),
+            error: row.try_get("", "error").unwrap(),
+            delay: row.try_get("", "delay").unwrap(),
+        }
+    }
+
+    /// Makes the job due, whatever its delay, and starts the job worker until
+    /// it has run the job once more.
+    async fn run_job(&self) -> FinishedRun {
+        let attempt = self.job().await.attempt + 1;
+        self.execute("UPDATE jobs SET scheduled_at = created_at, version = version + 1 WHERE status = 'Pending'")
+            .await;
+        let worker = run_core(&self.ctx);
+        let finished = async {
+            loop {
+                let job = self.job().await;
+                if job.attempt == attempt && job.status != "Running" {
+                    return job;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let job = tokio::time::timeout(Duration::from_secs(10), finished)
+            .await
+            .expect("the worker must run the job");
+        worker.abort();
+        let _ = worker.await;
+        job
+    }
+
+    async fn assert_recorded(&self) {
+        let messages = list_messages(&self.ctx.repos, self.account_id).await;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(list_attachments(&self.ctx.repos, messages[0].id).await.len(), 1);
+        assert!(location_exists(&self.ctx.repos, messages[0].id, self.folder.id).await);
+    }
+}
+
+fn set_mode(path: impl AsRef<std::path::Path>, mode: u32) {
+    std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+}
+
+#[tokio::test]
+async fn a_message_appears_once_its_file_can_be_read_again() {
+    let mailbox = Mailbox::new().await;
+    let file = mailbox.ingest(SIMPLE_ATTACHMENT).await;
+
+    set_mode(&file, 0o000);
+    let job = mailbox.run_job().await;
+    assert_eq!((job.status.as_str(), job.attempt, job.delay), ("Pending", 1, 60), "{job:?}");
+    assert_eq!(message_count(&mailbox.ctx.repos, mailbox.account_id).await, 0);
+
+    set_mode(&file, 0o600);
+    let job = mailbox.run_job().await;
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", 2), "{job:?}");
+    mailbox.assert_recorded().await;
+}
+
+#[tokio::test]
+async fn a_message_appears_once_its_attachments_can_be_written() {
+    let mailbox = Mailbox::new().await;
+    mailbox.ingest(SIMPLE_ATTACHMENT).await;
+    let attachments = mailbox.dir.path().join("attachments");
+
+    set_mode(&attachments, 0o500);
+    let job = mailbox.run_job().await;
+    // Also lets the folder be deleted.
+    set_mode(&attachments, 0o700);
+    assert_eq!((job.status.as_str(), job.attempt, job.delay), ("Pending", 1, 60), "{job:?}");
+    assert_eq!(message_count(&mailbox.ctx.repos, mailbox.account_id).await, 0);
+
+    let job = mailbox.run_job().await;
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", 2), "{job:?}");
+    mailbox.assert_recorded().await;
+}
+
+/// Queued before the limit was 10, so the job itself still says 3.
+#[tokio::test]
+async fn a_message_whose_file_stays_away_fails_after_ten_attempts() {
+    let mailbox = Mailbox::new().await;
+    std::fs::remove_file(mailbox.ingest(SIMPLE_ATTACHMENT).await).unwrap();
+
+    for attempt in 1..10 {
+        let job = mailbox.run_job().await;
+        assert_eq!((job.status.as_str(), job.attempt), ("Pending", attempt), "{job:?}");
+    }
+    let job = mailbox.run_job().await;
+    assert_eq!((job.status.as_str(), job.attempt), ("Failed", 10), "{job:?}");
+}
+
+#[tokio::test]
+async fn unparseable_mail_fails_after_one_attempt() {
+    let mailbox = Mailbox::new().await;
+    mailbox.ingest(b" ").await;
+
+    let job = mailbox.run_job().await;
+
+    assert_eq!((job.status.as_str(), job.attempt), ("Failed", 1), "{job:?}");
+    assert!(job.error.starts_with("Validation error: "), "{job:?}");
+}
+
+#[tokio::test]
+async fn an_unreadable_payload_fails_after_one_attempt() {
+    let mailbox = Mailbox::new().await;
+    let jobs = &mailbox.ctx.services.job_service;
+    jobs.enqueue_raw("parse_message", serde_json::json!({}), PRIORITY_INGEST).await.unwrap();
+
+    let job = mailbox.run_job().await;
+
+    assert_eq!((job.status.as_str(), job.attempt), ("Failed", 1), "{job:?}");
+    assert!(job.error.starts_with("Validation error: "), "{job:?}");
+}
+
+#[tokio::test]
+async fn a_message_whose_folder_is_gone_fails_after_one_attempt() {
+    let mailbox = Mailbox::new().await;
+    mailbox.ingest(SIMPLE_ATTACHMENT).await;
+    mailbox.ctx.services.folder_service.delete_folder(mailbox.folder.id).await.unwrap();
+
+    let job = mailbox.run_job().await;
+
+    assert_eq!((job.status.as_str(), job.attempt), ("Failed", 1), "{job:?}");
+    assert!(job.error.starts_with("Constraint Error - Foreign key violation: "), "{job:?}");
+    assert_eq!(message_count(&mailbox.ctx.repos, mailbox.account_id).await, 0);
+}
+
+/// Recording takes a gone account for a lost race, which is worth a retry.
+#[tokio::test]
+async fn a_message_whose_account_is_gone_is_a_conflict_while_its_file_is_there() {
+    let mailbox = Mailbox::new().await;
+    mailbox.ingest(SIMPLE_ATTACHMENT).await;
+    mailbox.execute("DELETE FROM accounts").await;
+
+    let job = mailbox.run_job().await;
+
+    assert_eq!(
+        (job.status.as_str(), job.attempt, job.error.as_str()),
+        ("Pending", 1, "Conflict Error"),
+        "{job:?}"
+    );
 }

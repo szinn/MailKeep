@@ -68,7 +68,9 @@ impl<H: JobHandler> ErasedJobHandler for H {
 
     fn handle<'a>(&'a self, payload: serde_json::Value) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
-            let typed: H::Payload = serde_json::from_value(payload).map_err(|e| Error::Infrastructure(format!("job payload deserialize failed: {e}")))?;
+            // Not `Infrastructure`: that can pass, but this fails the same way
+            // every time.
+            let typed: H::Payload = serde_json::from_value(payload).map_err(|e| Error::Validation(format!("job payload deserialize failed: {e}")))?;
             JobHandler::handle(self, typed).await
         })
     }
@@ -116,14 +118,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn erased_handler_deserialise_failure_surfaces_as_infrastructure() {
+    async fn erased_handler_deserialise_failure_surfaces_as_validation() {
         let observed = Arc::new(Mutex::new(vec![]));
         let handler = TestHandler { observed };
         let erased: &dyn ErasedJobHandler = &handler;
 
         let result = erased.handle(serde_json::json!({})).await;
 
-        assert!(matches!(result, Err(Error::Infrastructure(_))));
+        assert!(matches!(result, Err(Error::Validation(_))), "{result:?}");
     }
 
     struct QuietHandler;

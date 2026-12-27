@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use mk_core::{
-    Error,
+    Error, RepositoryError,
     ingest::ParseMessageJob,
     jobs::{JobHandler, JobServiceExt},
     message::{MessageService, ParsedAttachment, ParsedMessage},
@@ -35,12 +35,26 @@ impl JobHandler for ParseMessageHandler {
     const JOB_TYPE: &'static str = "parse_message";
     const DISPLAY_NAME: &'static str = "Parse message";
     const QUIET: bool = true;
+    const MAX_ATTEMPTS: Option<i16> = Some(10);
     type Payload = ParseMessageJob;
+
+    /// Retries all but two errors, because a disk or database error doesn't
+    /// show whether it will pass. Mail that can't be parsed never will
+    /// (`Validation`), nor will a missing folder (`Constraint`).
+    ///
+    /// `Constraint` would also mean that another transaction inserted the same
+    /// row first, which is worth a retry. On SQLite that can't happen, because
+    /// only one transaction writes at a time. Another database needs a way to
+    /// tell the two apart.
+    fn should_retry(&self, error: &Error) -> bool {
+        !matches!(error, Error::Validation(_) | Error::RepositoryError(RepositoryError::Constraint(_)))
+    }
 
     async fn handle(&self, payload: ParseMessageJob) -> Result<(), Error> {
         let raw = self.raw_storage_service.get(payload.account_id, &payload.content_hash).await?;
 
-        // Terminal on parse failure (Error::Validation is non-transient).
+        // Terminal on parse failure: `should_retry` refuses
+        // `Error::Validation`.
         let parsed = parse_eml(payload.content_hash, &raw).map_err(|e| {
             tracing::warn!(account_id = payload.account_id, content_hash = %payload.content_hash, error = %e, "failed to parse message; marking job terminal");
             e
@@ -224,5 +238,36 @@ mod tests {
         assert_eq!(parsed.rfc822_message_id, "<m1@example.com>");
         assert_eq!(parsed.from_address.as_str(), "alice@example.com");
         assert_eq!(parsed.attachments, [] as [mk_core::message::ParsedAttachment; 0]);
+    }
+
+    #[test]
+    fn only_unparseable_mail_and_a_missing_folder_are_not_retried() {
+        let handler = ParseMessageHandler::new(
+            Arc::new(MockRawStorageService::new()),
+            Arc::new(MockAttachmentStorageService::new()),
+            Arc::new(FakeMessageService::new().0),
+        );
+        let text = || "text".to_owned();
+
+        for error in [Error::Validation(text()), RepositoryError::Constraint(text()).into()] {
+            assert!(!handler.should_retry(&error), "{error:?}");
+        }
+        for error in [
+            Error::Infrastructure(text()),
+            Error::StorageUnavailable(text()),
+            Error::BlobNotFound { account_id: 5, hash: text() },
+            Error::DecryptionFailed,
+            Error::Cancelled,
+            Error::OutcomeUnknown(Box::new(Error::Infrastructure(text()))),
+            RepositoryError::Database(text()).into(),
+            RepositoryError::Connection(text()).into(),
+            RepositoryError::Busy(text()).into(),
+            RepositoryError::ReadOnly.into(),
+            RepositoryError::QueryCanceled.into(),
+            RepositoryError::Conflict.into(),
+            RepositoryError::NotFound.into(),
+        ] {
+            assert!(handler.should_retry(&error), "{error:?}");
+        }
     }
 }

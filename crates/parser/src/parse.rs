@@ -76,8 +76,8 @@ fn canonical_message_id(id: &str) -> String {
 /// Parse raw `.eml` bytes. `content_hash` is used to synthesize a stable
 /// `Message-ID` when the header is absent.
 ///
-/// Returns `Err(Error::Validation)` (non-transient — terminal for the job) if
-/// the bytes are not a parseable message.
+/// Returns `Err(Error::Validation)`, which the job doesn't retry, if the bytes
+/// are not a parseable message.
 pub fn parse_eml(content_hash: ContentHash, raw: &[u8]) -> Result<ParsedEml, Error> {
     let msg = MessageParser::default()
         .parse(raw)
@@ -207,7 +207,7 @@ mod tests {
     #[test]
     fn unparseable_is_terminal_validation_error() {
         let err = parse_eml(hash(), b"").unwrap_err();
-        assert!(!err.is_transient(), "parse failure must be terminal");
+        assert!(matches!(err, Error::Validation(_)), "{err:?}");
     }
 
     #[test]
