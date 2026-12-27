@@ -35,7 +35,7 @@ impl AttachmentStorageService for FilesystemAttachmentStorage {
             return Ok(hash);
         }
         let ct = self.cipher.encrypt(account_id, plaintext);
-        atomic_write_all(&path, ct.as_bytes()).await?;
+        atomic_write_all(path, ct).await?;
         Ok(hash)
     }
 
