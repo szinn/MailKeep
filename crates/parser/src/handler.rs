@@ -5,12 +5,15 @@ use mk_core::{
     ingest::ParseMessageJob,
     jobs::{JobHandler, JobServiceExt},
     message::{MessageService, ParsedAttachment, ParsedMessage},
+    repository::RepositoryService,
     storage::{AttachmentStorageService, RawStorageService},
+    with_read_only_transaction,
 };
 
 use crate::parse::parse_eml;
 
 pub struct ParseMessageHandler {
+    repository_service: Arc<RepositoryService>,
     raw_storage_service: Arc<dyn RawStorageService>,
     attachment_storage_service: Arc<dyn AttachmentStorageService>,
     message_service: Arc<dyn MessageService>,
@@ -19,11 +22,13 @@ pub struct ParseMessageHandler {
 impl ParseMessageHandler {
     #[must_use]
     pub fn new(
+        repository_service: Arc<RepositoryService>,
         raw_storage_service: Arc<dyn RawStorageService>,
         attachment_storage_service: Arc<dyn AttachmentStorageService>,
         message_service: Arc<dyn MessageService>,
     ) -> Self {
         Self {
+            repository_service,
             raw_storage_service,
             attachment_storage_service,
             message_service,
@@ -38,19 +43,31 @@ impl JobHandler for ParseMessageHandler {
     const MAX_ATTEMPTS: Option<i16> = Some(10);
     type Payload = ParseMessageJob;
 
-    /// Retries all but two errors, because a disk or database error doesn't
+    /// Retries all but three errors, because a disk or database error doesn't
     /// show whether it will pass. Mail that can't be parsed never will
-    /// (`Validation`), nor will a missing folder (`Constraint`).
+    /// (`Validation`), nor will a missing folder (`Constraint`) or a deleted
+    /// account (`AccountRowNotFound`).
     ///
     /// `Constraint` would also mean that another transaction inserted the same
     /// row first, which is worth a retry. On SQLite that can't happen, because
     /// only one transaction writes at a time. Another database needs a way to
     /// tell the two apart.
     fn should_retry(&self, error: &Error) -> bool {
-        !matches!(error, Error::Validation(_) | Error::RepositoryError(RepositoryError::Constraint(_)))
+        !matches!(
+            error,
+            Error::Validation(_) | Error::AccountRowNotFound | Error::RepositoryError(RepositoryError::Constraint(_))
+        )
     }
 
     async fn handle(&self, payload: ParseMessageJob) -> Result<(), Error> {
+        let account_id = payload.account_id;
+        // First, so that a late job writes no attachments that the account's
+        // cleanup would miss. If the account is deleted after this, recording
+        // fails with a conflict, and the next attempt ends here.
+        if !with_read_only_transaction!(self, account_repository, |tx| account_repository.exists(tx, account_id).await)? {
+            return Err(Error::AccountRowNotFound);
+        }
+
         let raw = self.raw_storage_service.get(payload.account_id, &payload.content_hash).await?;
 
         // Terminal on parse failure: `should_retry` refuses
@@ -112,6 +129,7 @@ impl JobHandler for ParseMessageHandler {
 /// `CoreServices` is built and before the job worker subsystem starts.
 pub fn register_handlers(core: &Arc<mk_core::CoreServices>) {
     core.job_service.register(ParseMessageHandler::new(
+        core.repository_service.clone(),
         core.raw_storage_service.clone(),
         core.attachment_storage_service.clone(),
         core.message_service.clone(),
@@ -125,9 +143,10 @@ mod tests {
     use async_trait::async_trait;
     use chrono::{DateTime, Utc};
     use mk_core::{
-        account::AccountId,
+        account::{AccountId, repository::MockAccountRepository},
         folder::FolderId,
         message::{MessageFlags, RecordedMessage},
+        repository::testing::default_repository_service_builder,
         storage::{MockAttachmentStorageService, MockRawStorageService},
         types::ContentHash,
     };
@@ -204,6 +223,28 @@ mod tests {
         }
     }
 
+    /// A database in which looking for account 5 has this result.
+    fn database(account_exists: Result<bool, Error>) -> Arc<RepositoryService> {
+        let mut accounts = MockAccountRepository::new();
+        accounts.expect_exists().withf(|_, id| *id == 5).returning(move |_, _| {
+            let exists = account_exists.clone();
+            Box::pin(async move { exists })
+        });
+        Arc::new(default_repository_service_builder().account_repository(Arc::new(accounts)).build().unwrap())
+    }
+
+    fn job(content_hash: ContentHash) -> ParseMessageJob {
+        ParseMessageJob {
+            account_id: 5,
+            folder_id: 9,
+            uid: 42,
+            uidvalidity: 1000,
+            content_hash,
+            internal_date: Utc::now(),
+            flags: MessageFlags::default(),
+        }
+    }
+
     #[tokio::test]
     async fn handle_parses_and_records() {
         let content_hash = ContentHash::compute(RAW);
@@ -215,19 +256,8 @@ mod tests {
 
         let (fake_msg, captured) = FakeMessageService::new();
 
-        let handler = ParseMessageHandler::new(Arc::new(raw), Arc::new(attach), Arc::new(fake_msg));
-        handler
-            .handle(ParseMessageJob {
-                account_id: 5,
-                folder_id: 9,
-                uid: 42,
-                uidvalidity: 1000,
-                content_hash,
-                internal_date: Utc::now(),
-                flags: MessageFlags::default(),
-            })
-            .await
-            .unwrap();
+        let handler = ParseMessageHandler::new(database(Ok(true)), Arc::new(raw), Arc::new(attach), Arc::new(fake_msg));
+        handler.handle(job(content_hash)).await.unwrap();
 
         let locked = captured.lock().unwrap();
         let (account_id, folder_id, uid, uidvalidity, parsed) = locked.as_ref().expect("record_parsed_message must have been called");
@@ -240,16 +270,41 @@ mod tests {
         assert_eq!(parsed.attachments, [] as [mk_core::message::ParsedAttachment; 0]);
     }
 
+    /// The storage mocks panic if they are used.
+    #[tokio::test]
+    async fn without_a_known_account_nothing_is_read_or_written() {
+        let cases = [
+            (Ok(false), "Not found: the account is no longer in the database", false),
+            (Err(RepositoryError::Database("broken".into()).into()), "Database error: broken", true),
+        ];
+        for (account_exists, expected, retried) in cases {
+            let (message_service, captured) = FakeMessageService::new();
+            let handler = ParseMessageHandler::new(
+                database(account_exists),
+                Arc::new(MockRawStorageService::new()),
+                Arc::new(MockAttachmentStorageService::new()),
+                Arc::new(message_service),
+            );
+
+            let error = handler.handle(job(ContentHash::compute(RAW))).await.unwrap_err();
+
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(handler.should_retry(&error), retried, "{error:?}");
+            assert!(captured.lock().unwrap().is_none());
+        }
+    }
+
     #[test]
-    fn only_unparseable_mail_and_a_missing_folder_are_not_retried() {
+    fn only_unparseable_mail_and_a_missing_folder_or_account_are_not_retried() {
         let handler = ParseMessageHandler::new(
+            database(Ok(true)),
             Arc::new(MockRawStorageService::new()),
             Arc::new(MockAttachmentStorageService::new()),
             Arc::new(FakeMessageService::new().0),
         );
         let text = || "text".to_owned();
 
-        for error in [Error::Validation(text()), RepositoryError::Constraint(text()).into()] {
+        for error in [Error::Validation(text()), Error::AccountRowNotFound, RepositoryError::Constraint(text()).into()] {
             assert!(!handler.should_retry(&error), "{error:?}");
         }
         for error in [

@@ -9,7 +9,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use mk_core::{
     Error,
-    account::{AccountId, CreateAccountParams},
+    account::{AccountId, CreateAccountParams, DeletedAccount, create_leftover_service},
     create_core_subsystem,
     folder::{Folder, NewFolderRequest, SpecialUse},
     imap::{ImapServerConfig, TlsMode},
@@ -17,6 +17,7 @@ use mk_core::{
     jobs::PRIORITY_INGEST,
     message::{MessageFlags, MessageId},
     repository::{RepositoryService, transaction},
+    storage::AttachmentStorageService,
     test_support::{default_external_services_builder, test_cipher_service},
     types::{ContentHash, EmailAddress},
     user::{NewUser, User},
@@ -38,6 +39,13 @@ async fn setup_fs() -> TestContext {
 }
 
 async fn setup_parts() -> (TestContext, DatabaseConnection, TempDir) {
+    setup_parts_with(|_, attachments| attachments).await
+}
+
+/// Like [`setup_parts`], with what `wrap` makes of the attachment storage.
+async fn setup_parts_with(
+    wrap: impl FnOnce(DatabaseConnection, Arc<dyn AttachmentStorageService>) -> Arc<dyn AttachmentStorageService>,
+) -> (TestContext, DatabaseConnection, TempDir) {
     let dir = TempDir::new().unwrap();
     let cipher = test_cipher_service();
     let storage = mk_storage::create_filesystem_storage(dir.path(), cipher.clone()).await.unwrap();
@@ -50,7 +58,7 @@ async fn setup_parts() -> (TestContext, DatabaseConnection, TempDir) {
             .repository_service(repository_service.clone())
             .cipher_service(cipher)
             .raw_storage_service(storage.raw_storage_service)
-            .attachment_storage_service(storage.attachment_storage_service)
+            .attachment_storage_service(wrap(db.clone(), storage.attachment_storage_service))
             .build()
             .unwrap(),
     )
@@ -526,7 +534,10 @@ struct FinishedRun {
 
 impl Mailbox {
     async fn new() -> Self {
-        let (ctx, db, dir) = setup_parts().await;
+        Self::from_parts(setup_parts().await).await
+    }
+
+    async fn from_parts((ctx, db, dir): (TestContext, DatabaseConnection, TempDir)) -> Self {
         let user = make_user(&ctx).await;
         let account_id = make_account(&ctx, user.id).await;
         let folder = make_folder(&ctx, account_id, "INBOX", Some(SpecialUse::Inbox)).await;
@@ -611,6 +622,11 @@ impl Mailbox {
         .await;
         self.execute("DELETE FROM seaql_migrations WHERE version LIKE 'm20261227_000015_%'").await;
         create_repository_service(self.db.clone()).await.unwrap();
+    }
+
+    /// Where the account's attachments are stored.
+    fn attachments(&self) -> PathBuf {
+        self.dir.path().join("attachments").join(self.account_id.to_string())
     }
 
     async fn assert_recorded(&self) {
@@ -709,20 +725,108 @@ async fn a_message_whose_folder_is_gone_fails_after_one_attempt() {
     assert_eq!(message_count(&mailbox.ctx.repos, mailbox.account_id).await, 0);
 }
 
+const ACCOUNT_GONE: &str = "Not found: the account is no longer in the database";
+
+#[tokio::test]
+async fn a_message_whose_account_is_gone_fails_after_one_attempt() {
+    for has_file in [true, false] {
+        let mailbox = Mailbox::new().await;
+        let file = mailbox.ingest(SIMPLE_ATTACHMENT).await;
+        if !has_file {
+            std::fs::remove_file(file).unwrap();
+        }
+        mailbox.execute("DELETE FROM accounts").await;
+
+        let job = mailbox.run_job().await;
+
+        assert_eq!((job.status.as_str(), job.attempt, job.error.as_str()), ("Failed", 1, ACCOUNT_GONE), "{job:?}");
+        assert!(!mailbox.attachments().exists());
+        if has_file {
+            let scan = mk_storage::open_filesystem_storage_scan(mailbox.dir.path()).await.unwrap();
+            let leftovers = create_leftover_service(mailbox.ctx.repos.clone(), scan).list().await.unwrap();
+            let deleted: Vec<_> = leftovers.deleted().iter().map(DeletedAccount::account_id).collect();
+            assert_eq!(deleted, [mailbox.account_id], "the failed job still shows that the account was deleted");
+        }
+    }
+}
+
+/// Deletes all accounts once an attachment is stored.
+struct DeletesAccounts {
+    db: DatabaseConnection,
+    storage: Arc<dyn AttachmentStorageService>,
+}
+
+#[async_trait::async_trait]
+impl AttachmentStorageService for DeletesAccounts {
+    async fn put_if_absent(&self, account_id: AccountId, plaintext: &[u8]) -> Result<ContentHash, Error> {
+        let hash = self.storage.put_if_absent(account_id, plaintext).await?;
+        self.db.execute_unprepared("DELETE FROM accounts").await.unwrap();
+        Ok(hash)
+    }
+
+    async fn get(&self, account_id: AccountId, key: &ContentHash) -> Result<Vec<u8>, Error> {
+        self.storage.get(account_id, key).await
+    }
+
+    async fn exists(&self, account_id: AccountId, key: &ContentHash) -> Result<bool, Error> {
+        self.storage.exists(account_id, key).await
+    }
+
+    async fn delete_account(&self, account_id: AccountId) -> Result<(), Error> {
+        self.storage.delete_account(account_id).await
+    }
+}
+
 /// Recording takes a gone account for a lost race, which is worth a retry.
 #[tokio::test]
-async fn a_message_whose_account_is_gone_is_a_conflict_while_its_file_is_there() {
-    let mailbox = Mailbox::new().await;
+async fn a_message_whose_account_is_deleted_meanwhile_fails_at_the_next_attempt() {
+    let parts = setup_parts_with(|db, storage| Arc::new(DeletesAccounts { db, storage })).await;
+    let mailbox = Mailbox::from_parts(parts).await;
     mailbox.ingest(SIMPLE_ATTACHMENT).await;
-    mailbox.execute("DELETE FROM accounts").await;
 
     let job = mailbox.run_job().await;
-
     assert_eq!(
         (job.status.as_str(), job.attempt, job.error.as_str()),
         ("Pending", 1, "Conflict Error"),
         "{job:?}"
     );
+    assert!(mailbox.attachments().exists(), "stored before the account was deleted");
+
+    // As the account's cleanup does.
+    let storage = &mailbox.ctx.services.attachment_storage_service;
+    storage.delete_account(mailbox.account_id).await.unwrap();
+    let job = mailbox.run_job().await;
+    assert_eq!((job.status.as_str(), job.attempt, job.error.as_str()), ("Failed", 2, ACCOUNT_GONE), "{job:?}");
+    assert!(!mailbox.attachments().exists(), "not stored again");
+}
+
+#[tokio::test]
+async fn a_message_of_a_disabled_account_is_still_processed() {
+    let mailbox = Mailbox::new().await;
+    mailbox.ingest(SIMPLE_ATTACHMENT).await;
+    mailbox.execute("UPDATE accounts SET enabled = FALSE, version = version + 1").await;
+
+    let job = mailbox.run_job().await;
+
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", 1), "{job:?}");
+    mailbox.assert_recorded().await;
+}
+
+#[tokio::test]
+async fn a_message_appears_once_its_account_can_be_looked_up_again() {
+    let mailbox = Mailbox::new().await;
+    mailbox.ingest(SIMPLE_ATTACHMENT).await;
+
+    mailbox.execute("ALTER TABLE accounts RENAME TO hidden").await;
+    let job = mailbox.run_job().await;
+    mailbox.execute("ALTER TABLE hidden RENAME TO accounts").await;
+    assert_eq!((job.status.as_str(), job.attempt), ("Pending", 1), "{job:?}");
+    assert!(job.error.contains("no such table: accounts"), "{job:?}");
+    assert!(!mailbox.attachments().exists());
+
+    let job = mailbox.run_job().await;
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", 2), "{job:?}");
+    mailbox.assert_recorded().await;
 }
 
 #[tokio::test]
