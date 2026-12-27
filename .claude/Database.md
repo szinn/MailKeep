@@ -40,7 +40,7 @@ produce a corrupt or out-of-date snapshot.
 
 ## SeaORM Adapter Patterns
 
-**No raw SQL.** All queries MUST use SeaORM's portable query builder API (`Entity::find()`, `Entity::insert()`, `Entity::update_many()`, `Condition`, `Query::select()`, etc.). Raw SQL via `Statement::from_string` / `Statement::from_sql_and_values` is forbidden because it is not portable across the supported backends (Postgres, MySQL, SQLite) and silently diverges in behavior. If portable SeaORM doesn't express what you need (e.g. `FOR UPDATE SKIP LOCKED`), solve it at a higher layer — application-level synchronization, optimistic concurrency, or rethinking the design — rather than reaching for backend-specific SQL.
+**No raw SQL.** All queries MUST use SeaORM's portable query builder API (`Entity::find()`, `Entity::insert()`, `Entity::update_many()`, `Condition`, `Query::select()`, etc.). Raw SQL via `Statement::from_string` / `Statement::from_sql_and_values` is forbidden because it is not portable across the supported backends (Postgres, MySQL, SQLite) and silently diverges in behavior. If portable SeaORM doesn't express what you need (e.g. `FOR UPDATE SKIP LOCKED`), solve it at a higher layer — application-level synchronization, optimistic concurrency, or rethinking the design — rather than reaching for backend-specific SQL. Tests may use raw SQL, for example to read SQLite PRAGMAs or to set up data for a migration test.
 
 **Migration file naming:** `m<yyyymmdd>_<serial>_<description>.rs` where:
 
