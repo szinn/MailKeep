@@ -195,7 +195,11 @@ impl IntoSubsystem<Error> for JobWorker {
                 }
                 Err(e) => {
                     let RetryDecision { retryable, terminal } = apply_retry_policy(&*self.job_service, &mut job, &e);
-                    tracing::error!(job_type, job_id, error = %e, terminal, "job handler failed");
+                    if terminal {
+                        tracing::error!(job_type, job_id, error = %e, terminal, "job handler failed");
+                    } else {
+                        tracing::warn!(job_type, job_id, error = %e, terminal, "job handler failed");
+                    }
                     let result = JobResult::Failed {
                         message: e.to_string(),
                         retryable,
@@ -278,6 +282,7 @@ mod tests {
 
     use tokio::sync::Notify;
     use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle, Toplevel};
+    use tracing::Level;
 
     use super::{JobWorker, RetryDecision, apply_retry_policy, run_handler};
     use crate::{
@@ -509,9 +514,27 @@ mod tests {
 
     // ─── Database errors ─────────────────────────────────────────────────────
 
-    /// The warnings of this module, each with its fields.
+    /// The warnings and errors of this module, each with its fields.
     #[derive(Clone, Default)]
-    struct Warnings(Arc<Mutex<Vec<String>>>);
+    struct Logs(Arc<Mutex<Vec<(Level, String)>>>);
+
+    impl Logs {
+        /// Takes the lines about failed attempts.
+        fn take_failures(&self) -> Vec<(Level, String)> {
+            self.0
+                .lock()
+                .unwrap()
+                .extract_if(.., |(_, line)| line.starts_with("job handler failed"))
+                .collect()
+        }
+
+        /// Takes all lines, which must be warnings.
+        fn take_warnings(&self) -> Vec<String> {
+            let lines = std::mem::take(&mut *self.0.lock().unwrap());
+            assert!(lines.iter().all(|(level, _)| *level == Level::WARN), "{lines:?}");
+            lines.into_iter().map(|(_, line)| line).collect()
+        }
+    }
 
     struct Line(String);
 
@@ -525,15 +548,15 @@ mod tests {
         }
     }
 
-    impl tracing::Subscriber for Warnings {
+    impl tracing::Subscriber for Logs {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            metadata.target().starts_with("mk_core::jobs::worker") && *metadata.level() == tracing::Level::WARN
+            metadata.target().starts_with("mk_core::jobs::worker") && *metadata.level() <= Level::WARN
         }
 
         fn event(&self, event: &tracing::Event<'_>) {
             let mut line = Line(String::new());
             event.record(&mut line);
-            self.0.lock().unwrap().push(line.0);
+            self.0.lock().unwrap().push((*event.metadata().level(), line.0));
         }
 
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -564,19 +587,19 @@ mod tests {
             .expect("the worker must not stop the server");
     }
 
-    /// Runs one job whose handler returns `result`, until the worker looks for
-    /// the next job. Saving returns each of `errors` in turn, then works.
-    /// Returns the save function called each time, and the warnings.
-    async fn save_with_errors(result: Result<(), Error>, errors: Vec<RepositoryError>) -> (Vec<&'static str>, Vec<String>) {
-        let warnings = Warnings::default();
-        let _guard = tracing::subscriber::set_default(warnings.clone());
+    /// Runs `job` until the worker looks for the next one. Saving returns each
+    /// of `errors` in turn, then works. Returns the save function called each
+    /// time with the job it got, and the log.
+    async fn run_job(service: Arc<dyn JobService>, job: Job, errors: Vec<RepositoryError>) -> (Vec<(&'static str, Job)>, Logs) {
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
 
         let calls = Arc::new(Mutex::new(vec![]));
         let errors = Arc::new(Mutex::new(VecDeque::from(errors)));
         let save = |name: &'static str| {
             let (calls, errors) = (calls.clone(), errors.clone());
             move |job: Job| {
-                calls.lock().unwrap().push(name);
+                calls.lock().unwrap().push((name, job.clone()));
                 let error = errors.lock().unwrap().pop_front();
                 Box::pin(std::future::ready(error.map_or(Ok(job), |e| Err(e.into()))))
             }
@@ -585,7 +608,7 @@ mod tests {
 
         let next_claim = Arc::new(Notify::new());
         let mut jobs = MockJobRepository::new();
-        let mut job = Some(claimed_job("test.default_policy", 1));
+        let mut job = Some(job);
         let claimed_again = next_claim.clone();
         jobs.expect_claim_next().returning(move |_| {
             let job = job.take();
@@ -598,17 +621,8 @@ mod tests {
         jobs.expect_fail().returning(move |_, job, _| fail(job));
         jobs.expect_fail_terminal().returning(move |_, job, _| fail_terminal(job));
 
-        let mut service = crate::jobs::service::MockJobService::new();
-        service
-            .expect_dispatch()
-            .times(1)
-            .returning(move |_, _| Box::pin(std::future::ready(result.clone())));
-        service.expect_handler_quiet().return_const(false);
-        service.expect_handler_max_attempts().return_const(None);
-        service.expect_handler_should_retry().returning(|_, error| error.is_transient());
-
         let worker = JobWorker::new(
-            Arc::new(service),
+            service,
             Arc::new(make_mock_repo()),
             Arc::new(jobs),
             Duration::from_secs(60),
@@ -618,8 +632,24 @@ mod tests {
         run_until(worker, next_claim).await;
 
         let calls = calls.lock().unwrap().clone();
-        let warnings = warnings.0.lock().unwrap().clone();
-        (calls, warnings)
+        (calls, logs)
+    }
+
+    /// Runs one job whose handler returns `result`. Returns the save function
+    /// called each time, and the warnings about saving.
+    async fn save_with_errors(result: Result<(), Error>, errors: Vec<RepositoryError>) -> (Vec<&'static str>, Vec<String>) {
+        let mut service = crate::jobs::service::MockJobService::new();
+        service
+            .expect_dispatch()
+            .times(1)
+            .returning(move |_, _| Box::pin(std::future::ready(result.clone())));
+        service.expect_handler_quiet().return_const(false);
+        service.expect_handler_max_attempts().return_const(None);
+        service.expect_handler_should_retry().returning(|_, error| error.is_transient());
+
+        let (calls, logs) = run_job(Arc::new(service), claimed_job("test.default_policy", 1), errors).await;
+        logs.take_failures();
+        (calls.into_iter().map(|(function, _)| function).collect(), logs.take_warnings())
     }
 
     /// Each way a job can end, with the function that saves it and the name
@@ -688,8 +718,8 @@ mod tests {
             .iter()
             .map(|e| format!("DB unavailable in worker (claim_next), pausing 1ms: {e}"))
             .collect();
-        let warnings = Warnings::default();
-        let _guard = tracing::subscriber::set_default(warnings.clone());
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
 
         let done = Arc::new(Notify::new());
         let claimed = done.clone();
@@ -712,6 +742,64 @@ mod tests {
         );
         run_until(worker, done).await;
 
-        assert_eq!(*warnings.0.lock().unwrap(), expected);
+        assert_eq!(logs.take_warnings(), expected);
+    }
+
+    // ─── The log line of a failed attempt ────────────────────────────────────
+
+    /// Fails as its payload says, and refuses to retry a validation error.
+    struct FailingHandler;
+
+    impl JobHandler for FailingHandler {
+        const JOB_TYPE: &'static str = "test.failing";
+        const DISPLAY_NAME: &'static str = "Failing";
+        // Not the stored limit, which is 3.
+        const MAX_ATTEMPTS: Option<i16> = Some(4);
+        type Payload = String;
+
+        fn should_retry(&self, error: &Error) -> bool {
+            !matches!(error, Error::Validation(_))
+        }
+
+        async fn handle(&self, payload: String) -> Result<(), Error> {
+            match &*payload {
+                "crash" => panic!("simulated"),
+                "refused" => Err(Error::Validation("simulated".into())),
+                _ => Err(permanent()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_attempt_is_a_warning_if_the_job_runs_again_and_an_error_if_not() {
+        for (failure, attempt, level) in [
+            ("error", 1, Level::WARN),
+            ("error", 2, Level::WARN),
+            ("error", 3, Level::WARN),
+            ("error", 4, Level::ERROR),
+            ("crash", 1, Level::WARN),
+            ("crash", 3, Level::WARN),
+            ("crash", 4, Level::ERROR),
+            ("refused", 1, Level::ERROR),
+        ] {
+            let service = job_service();
+            service.register(FailingHandler);
+            let mut job = claimed_job("test.failing", attempt);
+            job.payload = failure.into();
+
+            let (calls, logs) = run_job(service.clone(), job.clone(), vec![]).await;
+
+            let error = run_handler(&*service, &job).await.unwrap_err();
+            let terminal = level == Level::ERROR;
+            let line = format!("job handler failed job_type=\"test.failing\" job_id=1 error={error} terminal={terminal}");
+            assert_eq!(logs.take_failures(), [(level, line)], "{failure}, attempt {attempt}");
+
+            // What is saved, by the rule of `JobRepository::fail`.
+            let [(function, saved)] = &*calls else {
+                panic!("saved {} times", calls.len());
+            };
+            let runs_again = *function == "fail" && saved.attempt < saved.max_attempts;
+            assert_eq!(runs_again, !terminal, "{failure}, attempt {attempt}");
+        }
     }
 }
