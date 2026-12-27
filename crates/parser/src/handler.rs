@@ -258,6 +258,7 @@ mod tests {
             Error::BlobNotFound { account_id: 5, hash: text() },
             Error::DecryptionFailed,
             Error::Cancelled,
+            Error::JobCrashed("bug"),
             Error::OutcomeUnknown(Box::new(Error::Infrastructure(text()))),
             RepositoryError::Database(text()).into(),
             RepositoryError::Connection(text()).into(),

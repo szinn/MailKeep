@@ -26,6 +26,7 @@ use async_imap::Session;
 use futures::FutureExt;
 use mk_core::{
     Error,
+    crash::crash_text,
     imap::{FolderConfig, ImapCredentials, ImapServerConfig},
 };
 use rustls::ClientConfig;
@@ -105,10 +106,7 @@ async fn unless_crashed(context: &SyncContext, work: impl Future<Output = Result
         Ok(result) => return result,
         Err(panic) => panic,
     };
-    // A message that was put together while running is a `String`, and may
-    // contain mail or a password. This one was fixed when the code was built.
-    let message = panic.downcast_ref::<&'static str>().copied().unwrap_or("(left out, since it may be private)");
-    tracing::error!(account = %context.account_label, panic = message, "the sync crashed");
+    tracing::error!(account = %context.account_label, panic = crash_text(&*panic), "the sync crashed");
     if context.cancel.is_cancelled() {
         return Err(Error::Cancelled.into());
     }

@@ -1,5 +1,5 @@
 //! What the job worker does if the database fails while it claims a job or
-//! saves its result.
+//! saves its result, or if a job crashes.
 
 use std::{
     any::Any,
@@ -14,7 +14,7 @@ use std::{
 use mk_core::{
     CoreServices, Error, RepositoryError, create_core_subsystem, create_services,
     jobs::{JobHandler, JobServiceExt},
-    repository::{Repository, RepositoryService, RepositoryServiceBuilder, Transaction},
+    repository::{Repository, RepositoryService, RepositoryServiceBuilder, Transaction, transaction},
     test_support::default_external_services_builder,
 };
 use mk_database::{create_repository_service, open_database};
@@ -529,4 +529,74 @@ async fn a_database_error_at_startup_still_stops_the_server() {
     let stopped = timeout(Duration::from_secs(5), server.task).await.expect("must stop").unwrap();
     assert!(stopped.is_err());
     assert_eq!(fixture.jobs().await[0].status, "Running", "the reset must have failed");
+}
+
+/// Panics if its payload is `true`, during a transaction that has just queued
+/// another job.
+struct CrashingHandler {
+    runs: Arc<AtomicUsize>,
+    repos: Arc<RepositoryService>,
+}
+
+impl JobHandler for CrashingHandler {
+    const JOB_TYPE: &'static str = JOB_TYPE;
+    const DISPLAY_NAME: &'static str = "Crashing Handler (integration test)";
+    const MAX_ATTEMPTS: Option<i16> = Some(4);
+    type Payload = bool;
+
+    fn should_retry(&self, _error: &Error) -> bool {
+        true
+    }
+
+    async fn handle(&self, payload: bool) -> Result<(), Error> {
+        if !payload {
+            return Ok(());
+        }
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let jobs = self.repos.job_repository().clone();
+        transaction(&**self.repos.repository(), |tx| {
+            Box::pin(async move {
+                jobs.enqueue_raw(tx, JOB_TYPE, false.into(), 0).await?;
+                panic!("simulated")
+            })
+        })
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_job_that_crashes_fails_at_its_limit_and_other_jobs_run() {
+    const LIMIT: i16 = 4;
+    let fixture = Fixture::new().await;
+    fixture.services.job_service.register(CrashingHandler {
+        runs: fixture.runs.clone(),
+        repos: fixture.services.repository_service.clone(),
+    });
+    let enqueue = async |crash: bool| fixture.services.job_service.enqueue_raw(JOB_TYPE, crash.into(), 0).await.unwrap();
+    enqueue(true).await;
+
+    // The last start must not run the crashed job again.
+    for start in 1..=LIMIT + 1 {
+        // Each retry is due at once.
+        let due = "UPDATE jobs SET scheduled_at = created_at, version = version + 1 WHERE status = 'Pending'";
+        fixture.db.execute_unprepared(due).await.unwrap();
+        // Runs after the crash.
+        enqueue(false).await;
+
+        let server = fixture.start(SHORT);
+        let next = usize::try_from(start).unwrap();
+        fixture
+            .wait_for("the next job must run", |jobs| jobs[next..].iter().all(|job| job.status == "Completed"))
+            .await;
+        server.stop().await;
+
+        let jobs = fixture.jobs().await;
+        let attempts = start.min(LIMIT);
+        let status = if attempts == LIMIT { "Failed" } else { "Pending" };
+        assert_eq!((jobs[0].status.as_str(), jobs[0].attempt), (status, attempts));
+        assert_eq!(jobs[0].error.as_deref(), Some("the job crashed: simulated"));
+        assert_eq!(fixture.runs.load(Ordering::SeqCst), usize::try_from(attempts).unwrap());
+        // What the crashed job had written is gone.
+        assert_eq!(jobs.len(), next + 1);
+    }
 }

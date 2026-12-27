@@ -1,5 +1,6 @@
 pub mod account;
 pub mod auth;
+pub mod crash;
 pub mod crypto;
 pub mod error;
 pub mod event;

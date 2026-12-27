@@ -1,9 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
+use futures::FutureExt;
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle};
 
 use crate::{
     CoreServices, Error, RepositoryError,
+    crash::crash_text,
     jobs::{Job, JobRepository, JobService},
     repository::{Repository, transaction},
 };
@@ -31,6 +33,17 @@ fn apply_retry_policy(job_service: &dyn JobService, job: &mut Job, error: &Error
         retryable,
         terminal: !retryable || job.attempt >= job.max_attempts,
     }
+}
+
+/// Runs the job's handler, and turns a panic in it into an error. Otherwise it
+/// would stop the server, and again at every start, which resets the job.
+///
+/// Nothing of the job is used again after a panic. A transaction it had open is
+/// rolled back when dropped.
+async fn run_handler(job_service: &dyn JobService, job: &Job) -> Result<(), Error> {
+    let run = async { job_service.dispatch(&job.job_type, job.payload.clone()).await };
+    let result = AssertUnwindSafe(run).catch_unwind().await;
+    result.unwrap_or_else(|panic| Err(Error::JobCrashed(crash_text(&*panic))))
 }
 
 pub(crate) struct JobWorker {
@@ -168,7 +181,7 @@ impl IntoSubsystem<Error> for JobWorker {
             let job_id = job.id;
             let started = std::time::Instant::now();
 
-            match self.job_service.dispatch(&job_type, job.payload.clone()).await {
+            match run_handler(&*self.job_service, &job).await {
                 Ok(()) => {
                     // Without the time it takes to save, which can be hours.
                     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -266,7 +279,7 @@ mod tests {
     use tokio::sync::Notify;
     use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle, Toplevel};
 
-    use super::{JobWorker, RetryDecision, apply_retry_policy};
+    use super::{JobWorker, RetryDecision, apply_retry_policy, run_handler};
     use crate::{
         Error, RepositoryError,
         jobs::{Job, JobHandler, JobService, JobServiceExt, JobStatus, create_job_service, repository::MockJobRepository},
@@ -429,6 +442,69 @@ mod tests {
     fn infrastructure_error_is_not_transient() {
         let e = Error::Infrastructure("bad query".into());
         assert!(!e.is_transient(), "infrastructure error must not be transient");
+    }
+
+    // ─── Crashes ─────────────────────────────────────────────────────────────
+
+    /// Panics where its payload says.
+    struct CrashingHandler;
+
+    struct CrashingPayload(String);
+
+    impl<'de> serde::Deserialize<'de> for CrashingPayload {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let place = String::deserialize(deserializer)?;
+            assert!(place != "decoding", "simulated");
+            Ok(Self(place))
+        }
+    }
+
+    impl JobHandler for CrashingHandler {
+        const JOB_TYPE: &'static str = "test.crashing";
+        const DISPLAY_NAME: &'static str = "Crashing";
+        type Payload = CrashingPayload;
+
+        // Not an async fn, which can't panic before its future exists.
+        fn handle(&self, CrashingPayload(place): CrashingPayload) -> impl Future<Output = Result<(), Error>> + Send {
+            assert!(place != "before the future", "simulated");
+            async move {
+                assert!(place != "before the first await", "simulated");
+                tokio::task::yield_now().await;
+                assert!(place != "after an await", "simulated");
+                assert!(place != "with mail in the text", "can't parse {place}");
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_anywhere_in_a_job_is_an_error_without_private_text() {
+        const SIMULATED: &str = "the job crashed: simulated";
+        let service = job_service();
+        service.register(CrashingHandler);
+        for (place, expected) in [
+            ("decoding", SIMULATED),
+            ("before the future", SIMULATED),
+            ("before the first await", SIMULATED),
+            ("after an await", SIMULATED),
+            ("with mail in the text", "the job crashed: (left out, since it may be private)"),
+        ] {
+            let mut job = claimed_job("test.crashing", 1);
+            job.payload = place.into();
+
+            let error = run_handler(&*service, &job).await.unwrap_err();
+
+            assert!(matches!(error, Error::JobCrashed(_)), "{place}: {error:?}");
+            assert_eq!(error.to_string(), expected, "{place}");
+        }
+    }
+
+    #[test]
+    fn a_crash_is_retried_only_if_the_job_type_retries_permanent_errors() {
+        let crash = Error::JobCrashed("simulated");
+        assert_eq!(decide("test.default_policy", 1, &crash), (REJECTED, 3));
+        assert_eq!(decide("test.persistent", 9, &crash), (RETRY, 10));
+        assert_eq!(decide("test.persistent", 10, &crash), (EXHAUSTED, 10));
     }
 
     // ─── Database errors ─────────────────────────────────────────────────────

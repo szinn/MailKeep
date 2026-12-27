@@ -80,6 +80,12 @@ pub enum Error {
     #[error("Cancelled")]
     Cancelled,
 
+    /// A background job panicked. Holds only what
+    /// [`crash_text`](crate::crash::crash_text) lets through. Not transient,
+    /// because the same job probably panics again.
+    #[error("the job crashed: {0}")]
+    JobCrashed(&'static str),
+
     #[error("Frontend error: {0}")]
     FrontendError(String),
 
@@ -124,7 +130,8 @@ impl Error {
             | Self::DecryptionFailed
             | Self::CredentialsDeserialize(_)
             | Self::Unimplemented(_)
-            | Self::Cancelled => ErrorKind::Internal,
+            | Self::Cancelled
+            | Self::JobCrashed(_) => ErrorKind::Internal,
             Self::StorageUnavailable(_) => ErrorKind::ServiceUnavailable,
             Self::BlobNotFound { .. } | Self::FolderNotFound(_) | Self::FolderRowNotFound(_) | Self::AccountRowNotFound => ErrorKind::NotFound,
             Self::RepositoryError(e) => e.kind(),
@@ -250,6 +257,7 @@ mod tests {
     #[test]
     fn is_transient_returns_false_for_other_errors() {
         assert!(!Error::Infrastructure("bad".into()).is_transient());
+        assert!(!Error::JobCrashed("bug").is_transient());
         assert!(!Error::RepositoryError(RepositoryError::NotFound).is_transient());
         assert!(!Error::RepositoryError(RepositoryError::Constraint("dup".into())).is_transient());
         assert!(!Error::RepositoryError(RepositoryError::Database("boom".into())).is_transient());
