@@ -112,7 +112,7 @@ sqlite-integration-tests:
 
 [doc('Run IMAP adapter integration tests (requires greenmail in colima — see crates/integration-tests/src/greenmail.rs)')]
 imap-integration-tests:
-    cargo nextest run --package integration-tests --no-default-features --features greenmail --run-ignored all
+    cargo nextest run --package integration-tests --no-default-features --features greenmail --run-ignored all --test-threads 3
 
 [doc('Serve documentation locally with live reload')]
 docs-serve:
