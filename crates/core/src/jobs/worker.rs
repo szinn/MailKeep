@@ -141,11 +141,10 @@ impl IntoSubsystem<Error> for JobWorker {
                 let job_repo = self.job_repo.clone();
                 match transaction(&*self.repository, |tx| Box::pin(async move { job_repo.claim_next(tx).await })).await {
                     Ok(j) => j,
-                    Err(e) if e.is_transient() => {
+                    Err(e) => {
                         self.pause_after_error(subsys, "claim_next", &e).await;
                         continue;
                     }
-                    Err(e) => return Err(e),
                 }
             };
 
@@ -432,7 +431,7 @@ mod tests {
         assert!(!e.is_transient(), "infrastructure error must not be transient");
     }
 
-    // ─── Saving a result ─────────────────────────────────────────────────────
+    // ─── Database errors ─────────────────────────────────────────────────────
 
     /// The warnings of this module, each with its fields.
     #[derive(Clone, Default)]
@@ -472,6 +471,21 @@ mod tests {
         fn enter(&self, _: &tracing::span::Id) {}
 
         fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    async fn run_until(worker: JobWorker, done: Arc<Notify>) {
+        let server = Toplevel::new(async move |s: &mut SubsystemHandle| {
+            s.start(SubsystemBuilder::new("worker", worker.into_subsystem()));
+            tokio::select! {
+                () = done.notified() => s.request_shutdown(),
+                () = s.on_shutdown_requested() => {}
+            }
+        })
+        .handle_shutdown_requests(Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the worker must go on")
+            .expect("the worker must not stop the server");
     }
 
     /// Runs one job whose handler returns `result`, until the worker looks for
@@ -525,18 +539,7 @@ mod tests {
             Duration::from_millis(1),
             Arc::new(Notify::new()),
         );
-        let server = Toplevel::new(async move |s: &mut SubsystemHandle| {
-            s.start(SubsystemBuilder::new("worker", worker.into_subsystem()));
-            tokio::select! {
-                () = next_claim.notified() => s.request_shutdown(),
-                () = s.on_shutdown_requested() => {}
-            }
-        })
-        .handle_shutdown_requests(Duration::from_secs(1));
-        tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .expect("the worker must go on")
-            .expect("the worker must not stop the server");
+        run_until(worker, next_claim).await;
 
         let calls = calls.lock().unwrap().clone();
         let warnings = warnings.0.lock().unwrap().clone();
@@ -590,5 +593,49 @@ mod tests {
             let paused = format!("DB unavailable in worker ({logged}), pausing 1ms: Database error: no reply");
             assert_eq!((calls, warnings), (vec![function; 2], vec![paused, DROPPED.to_owned()]));
         }
+    }
+
+    #[tokio::test]
+    async fn claiming_is_tried_again_after_any_error() {
+        let errors: Vec<Error> = vec![
+            RepositoryError::Busy("locked".into()).into(),
+            RepositoryError::Connection("gone".into()).into(),
+            RepositoryError::Database("disk full".into()).into(),
+            RepositoryError::ReadOnly.into(),
+            RepositoryError::Constraint("broken".into()).into(),
+            RepositoryError::NotFound.into(),
+            RepositoryError::Conflict.into(),
+            RepositoryError::QueryCanceled.into(),
+            permanent(),
+        ];
+        let expected: Vec<_> = errors
+            .iter()
+            .map(|e| format!("DB unavailable in worker (claim_next), pausing 1ms: {e}"))
+            .collect();
+        let warnings = Warnings::default();
+        let _guard = tracing::subscriber::set_default(warnings.clone());
+
+        let done = Arc::new(Notify::new());
+        let claimed = done.clone();
+        let mut errors = VecDeque::from(errors);
+        let mut jobs = MockJobRepository::new();
+        jobs.expect_claim_next().returning(move |_| {
+            let result = errors.pop_front().map_or(Ok(None), Err);
+            if result.is_ok() {
+                claimed.notify_one();
+            }
+            Box::pin(std::future::ready(result))
+        });
+        let worker = JobWorker::new(
+            job_service(),
+            Arc::new(make_mock_repo()),
+            Arc::new(jobs),
+            Duration::from_secs(60),
+            Duration::from_millis(1),
+            Arc::new(Notify::new()),
+        );
+        run_until(worker, done).await;
+
+        assert_eq!(*warnings.0.lock().unwrap(), expected);
     }
 }

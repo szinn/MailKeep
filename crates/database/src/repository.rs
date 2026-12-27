@@ -130,7 +130,8 @@ mod tests {
         impatient.begin().await.unwrap();
     }
 
-    /// The job worker stops the server on an error that isn't transient.
+    /// By default, a job that fails with an error that isn't transient isn't
+    /// tried again.
     #[tokio::test]
     async fn a_write_based_on_an_outdated_read_is_transient() {
         let (_dir, first, second) = connections().await;

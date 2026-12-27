@@ -1,4 +1,5 @@
-//! What becomes of a job's result if the database doesn't take it at once.
+//! What the job worker does if the database fails while it claims a job or
+//! saves its result.
 
 use std::{
     any::Any,
@@ -18,7 +19,11 @@ use mk_core::{
 };
 use mk_database::{create_repository_service, open_database};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
-use tokio::{sync::Notify, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::{Barrier, Notify, Semaphore},
+    task::JoinHandle,
+    time::timeout,
+};
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle, Toplevel};
 
 const JOB_TYPE: &str = "integration.result";
@@ -72,19 +77,26 @@ struct Fixture {
     other_db: DatabaseConnection,
     runs: Arc<AtomicUsize>,
     commit_reply_is_lost: Arc<AtomicBool>,
+    failures: Arc<Semaphore>,
     _dir: tempfile::TempDir,
 }
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_workers(1).await
+    }
+
+    async fn with_workers(workers: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("test.sqlite").display());
         let db = open_database(&url).await.unwrap();
         db.execute_unprepared("PRAGMA busy_timeout = 0").await.unwrap();
         let commit_reply_is_lost = Arc::new(AtomicBool::new(false));
         let repos = create_repository_service(db.clone()).await.unwrap();
-        let repos = with_lost_replies(&repos, commit_reply_is_lost.clone());
-        let services = create_services(default_external_services_builder().repository_service(repos).build().unwrap()).unwrap();
+        let failures = Arc::new(Semaphore::new(0));
+        let repos = with_test_repository(&repos, commit_reply_is_lost.clone(), failures.clone());
+        let external = default_external_services_builder().repository_service(repos).job_concurrency(workers);
+        let services = create_services(external.build().unwrap()).unwrap();
         let other_db = open_database(&url).await.unwrap();
         Self {
             db,
@@ -93,6 +105,7 @@ impl Fixture {
             other_db,
             runs: Arc::default(),
             commit_reply_is_lost,
+            failures,
             _dir: dir,
         }
     }
@@ -163,16 +176,10 @@ impl Fixture {
         panic!("{what}: {jobs:?}");
     }
 
-    async fn wait_for_run(&self) {
-        for _ in 0..500 {
-            if self.runs.load(Ordering::SeqCst) > 0 {
-                // Lets the worker try to save the result.
-                tokio::time::sleep(SHORT * 10).await;
-                return;
-            }
-            tokio::time::sleep(SHORT).await;
-        }
-        panic!("the job must run");
+    /// Waits until one more of the server's transactions has failed.
+    async fn wait_for_failure(&self) {
+        let failure = timeout(Duration::from_secs(5), self.failures.acquire()).await;
+        failure.expect("a transaction must fail").unwrap().forget();
     }
 
     fn start(&self, retry_pause: Duration) -> Server {
@@ -208,23 +215,28 @@ impl Server {
     }
 }
 
-/// Once `lost` is set, the next commit works but reports an error.
-struct LossyRepository {
+/// Adds a permit to `failures` for each read-write transaction that fails. Once
+/// `lost` is set, the next commit works but reports an error.
+struct TestRepository {
     inner: Arc<dyn Repository>,
     lost: Arc<AtomicBool>,
+    failures: Arc<Semaphore>,
 }
 
-struct LossyTransaction {
+struct TestTransaction {
     inner: Box<dyn Transaction>,
     lost: Arc<AtomicBool>,
+    failures: Arc<Semaphore>,
 }
 
 #[async_trait::async_trait]
-impl Repository for LossyRepository {
+impl Repository for TestRepository {
     async fn begin(&self) -> Result<Box<dyn Transaction>, Error> {
-        Ok(Box::new(LossyTransaction {
-            inner: self.inner.begin().await?,
+        let inner = self.inner.begin().await.inspect_err(|_| self.failures.add_permits(1))?;
+        Ok(Box::new(TestTransaction {
+            inner,
             lost: self.lost.clone(),
+            failures: self.failures.clone(),
         }))
     }
 
@@ -242,13 +254,13 @@ impl Repository for LossyRepository {
 }
 
 #[async_trait::async_trait]
-impl Transaction for LossyTransaction {
+impl Transaction for TestTransaction {
     fn as_any(&self) -> &dyn Any {
         self.inner.as_any()
     }
 
     async fn commit(self: Box<Self>) -> Result<(), Error> {
-        self.inner.commit().await?;
+        self.inner.commit().await.inspect_err(|_| self.failures.add_permits(1))?;
         if self.lost.swap(false, Ordering::SeqCst) {
             return Err(RepositoryError::Database("no reply".into()).into());
         }
@@ -256,14 +268,17 @@ impl Transaction for LossyTransaction {
     }
 
     async fn rollback(self: Box<Self>) -> Result<(), Error> {
-        self.inner.rollback().await
+        let result = self.inner.rollback().await;
+        self.failures.add_permits(1);
+        result
     }
 }
 
-fn with_lost_replies(repos: &RepositoryService, lost: Arc<AtomicBool>) -> Arc<RepositoryService> {
-    let repository = LossyRepository {
+fn with_test_repository(repos: &RepositoryService, lost: Arc<AtomicBool>, failures: Arc<Semaphore>) -> Arc<RepositoryService> {
+    let repository = TestRepository {
         inner: repos.repository().clone(),
         lost,
+        failures,
     };
     let repos = RepositoryServiceBuilder::default()
         .repository(Arc::new(repository))
@@ -300,7 +315,7 @@ async fn a_result_is_saved_once_the_database_is_unlocked() {
         let lock = fixture.register_locking(result.clone());
         fixture.enqueue().await;
         let server = fixture.start(SHORT);
-        fixture.wait_for_run().await;
+        fixture.wait_for_failure().await;
         assert_eq!(fixture.jobs().await[0].status, "Running");
 
         let tx = lock.lock().unwrap().take().unwrap();
@@ -327,7 +342,7 @@ async fn a_result_is_saved_once_another_database_error_is_gone() {
             fixture.register_executing(result.clone(), obstacle);
             fixture.enqueue().await;
             let server = fixture.start(SHORT);
-            fixture.wait_for_run().await;
+            fixture.wait_for_failure().await;
             assert_eq!(fixture.jobs().await[0].status, "Running");
 
             // The server doesn't wait for this lock, but tries again.
@@ -390,7 +405,7 @@ async fn shutdown_ends_the_wait_and_the_next_start_runs_the_job_again() {
     let lock = fixture.register_locking(Ok(()));
     fixture.enqueue().await;
     let server = fixture.start(Duration::from_secs(3600));
-    fixture.wait_for_run().await;
+    fixture.wait_for_failure().await;
 
     server.stop().await;
     assert_eq!(fixture.jobs().await[0].status, "Running");
@@ -403,4 +418,115 @@ async fn shutdown_ends_the_wait_and_the_next_start_runs_the_job_again() {
         .await;
     server.stop().await;
     assert_eq!(fixture.runs.load(Ordering::SeqCst), 2);
+}
+
+/// Each makes the server fail to claim a job, with an error that isn't
+/// transient, until [`CLEAR`] is run. Run on the server's connection.
+const CLAIM_OBSTACLES: [(&str, &str); 5] = [
+    (
+        "the update fails",
+        "CREATE TRIGGER obstacle BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ABORT, 'broken'); END",
+    ),
+    (
+        "SQLite ends the transaction itself",
+        "CREATE TRIGGER obstacle BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ROLLBACK, 'broken'); END",
+    ),
+    (
+        "the disk is full",
+        "CREATE TABLE filler (content BLOB);
+         CREATE TRIGGER obstacle AFTER UPDATE ON jobs BEGIN INSERT INTO filler VALUES (zeroblob(1000000)); END;
+         PRAGMA max_page_count = 1",
+    ),
+    (
+        "the updated job can't be read",
+        "CREATE TRIGGER obstacle AFTER UPDATE ON jobs BEGIN UPDATE jobs SET created_at = 'broken' WHERE id = NEW.id; END",
+    ),
+    (
+        "the commit fails",
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+         CREATE TABLE children (parent INTEGER REFERENCES parents (id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER obstacle AFTER UPDATE ON jobs BEGIN INSERT INTO children VALUES (1); END",
+    ),
+];
+const CLEAR: &str = "PRAGMA max_page_count = 1000000; DROP TRIGGER obstacle";
+
+/// Ends once as many jobs run at the same time as there are workers.
+struct MeetingHandler(Barrier);
+
+impl JobHandler for MeetingHandler {
+    const JOB_TYPE: &'static str = JOB_TYPE;
+    const DISPLAY_NAME: &'static str = "Meeting Handler (integration test)";
+    type Payload = serde_json::Value;
+
+    async fn handle(&self, _payload: serde_json::Value) -> Result<(), Error> {
+        self.0.wait().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn every_worker_goes_on_once_a_database_error_while_claiming_is_gone() {
+    for (name, obstacle) in CLAIM_OBSTACLES {
+        for workers in [1, 3] {
+            let fixture = Fixture::with_workers(workers).await;
+            fixture.services.job_service.register(MeetingHandler(Barrier::new(workers)));
+            for _ in 0..workers {
+                fixture.enqueue().await;
+            }
+            fixture.db.execute_unprepared(obstacle).await.unwrap();
+            let server = fixture.start(SHORT);
+            for _ in 0..workers * 3 {
+                fixture.wait_for_failure().await;
+            }
+
+            fixture.db.execute_unprepared(CLEAR).await.unwrap();
+
+            let done: Vec<_> = (0..workers).map(|_| saved("Completed", &Ok(()))).collect();
+            fixture.wait_for(name, |jobs| jobs == done).await;
+            server.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_claim_changes_nothing_and_leaves_no_transaction_open() {
+    for (name, obstacle) in CLAIM_OBSTACLES {
+        let fixture = Fixture::new().await;
+        fixture.register(Ok(()), || Box::pin(std::future::ready(())));
+        fixture.enqueue().await;
+        fixture.db.execute_unprepared(obstacle).await.unwrap();
+        let server = fixture.start(Duration::from_secs(3600));
+        fixture.wait_for_failure().await;
+
+        let unclaimed = JobState {
+            status: "Pending".into(),
+            attempt: 0,
+            version: 0,
+            error: None,
+        };
+        assert_eq!(fixture.jobs().await, [unclaimed], "{name}");
+        // Fails if the server's only connection is still in a transaction.
+        fixture.db.execute_unprepared("BEGIN IMMEDIATE; ROLLBACK").await.expect(name);
+        // Shutdown ends the wait.
+        server.stop().await;
+
+        fixture.db.execute_unprepared(CLEAR).await.unwrap();
+        let server = fixture.start(SHORT);
+        fixture.wait_for(name, |jobs| jobs == [saved("Completed", &Ok(()))]).await;
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_database_error_at_startup_still_stops_the_server() {
+    let fixture = Fixture::new().await;
+    fixture.enqueue().await;
+    let obstacle = format!("UPDATE jobs SET status = 'Running'; {}", CLAIM_OBSTACLES[0].1);
+    fixture.db.execute_unprepared(&obstacle).await.unwrap();
+
+    let server = fixture.start(SHORT);
+
+    let stopped = timeout(Duration::from_secs(5), server.task).await.expect("must stop").unwrap();
+    assert!(stopped.is_err());
+    assert_eq!(fixture.jobs().await[0].status, "Running", "the reset must have failed");
 }
