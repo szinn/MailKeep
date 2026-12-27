@@ -87,9 +87,12 @@ fn cleanup_error(account_id: AccountId, failures: &[String]) -> Error {
 impl JobHandler for CleanupAccountHandler {
     const JOB_TYPE: &'static str = CleanupAccountJob::JOB_TYPE;
     const DISPLAY_NAME: &'static str = "Clean up deleted account";
-    const RETRY_ALL_ERRORS: bool = true;
     const MAX_ATTEMPTS: Option<i16> = Some(10);
     type Payload = CleanupAccountJob;
+
+    fn should_retry(&self, _error: &Error) -> bool {
+        true
+    }
 
     async fn handle(&self, payload: CleanupAccountJob) -> Result<(), Error> {
         let account_id = payload.account_id;
@@ -520,7 +523,14 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(core.job_service.handler_retry_all_errors(CleanupAccountJob::JOB_TYPE));
+        for error in [
+            broken("anything"),
+            Error::Validation("bad".into()),
+            Error::RepositoryError(RepositoryError::Constraint("gone".into())),
+            Error::StorageUnavailable("away".into()),
+        ] {
+            assert!(core.job_service.handler_should_retry(CleanupAccountJob::JOB_TYPE, &error), "{error}");
+        }
         assert_eq!(core.job_service.handler_max_attempts(CleanupAccountJob::JOB_TYPE), Some(10));
     }
 }

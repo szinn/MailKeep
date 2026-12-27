@@ -38,8 +38,7 @@ pub trait JobRepository: Send + Sync {
     async fn fail(&self, transaction: &dyn Transaction, job: Job, error: String) -> Result<Job, Error>;
 
     /// Mark a job as permanently failed without rescheduling, regardless of
-    /// remaining attempts. Used for deterministic (non-transient) handler
-    /// failures where a retry would fail identically.
+    /// remaining attempts. Used when the job type doesn't retry this error.
     async fn fail_terminal(&self, transaction: &dyn Transaction, job: Job, error: String) -> Result<Job, Error>;
 
     /// Reset any jobs left in `running` state back to `pending`. Called on

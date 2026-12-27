@@ -423,9 +423,11 @@ struct RetryAllHandler<const LIMIT: i16> {
 impl<const LIMIT: i16> JobHandler for RetryAllHandler<LIMIT> {
     const JOB_TYPE: &'static str = "integration.test";
     const DISPLAY_NAME: &'static str = "Retry-All Handler (integration test)";
-    const RETRY_ALL_ERRORS: bool = true;
     const MAX_ATTEMPTS: Option<i16> = Some(LIMIT);
     type Payload = TestPayload;
+    fn should_retry(&self, _error: &Error) -> bool {
+        true
+    }
     async fn handle(&self, _payload: TestPayload) -> Result<(), Error> {
         self.ran.store(true, Ordering::SeqCst);
         Err(Error::Validation("permanently bad message".into()))
@@ -460,7 +462,7 @@ async fn pending_after_first_failure<const LIMIT: i16>() -> u64 {
 }
 
 #[tokio::test]
-async fn test_retry_all_errors_reschedules_permanent_error() {
+async fn test_own_policy_reschedules_permanent_error() {
     assert_eq!(pending_after_first_failure::<10>().await, 1);
 }
 

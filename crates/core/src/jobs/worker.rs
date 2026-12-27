@@ -23,7 +23,7 @@ fn apply_retry_policy(job_service: &dyn JobService, job: &mut Job, error: &Error
     if let Some(max_attempts) = job_service.handler_max_attempts(&job.job_type) {
         job.max_attempts = max_attempts;
     }
-    let retryable = error.is_transient() || job_service.handler_retry_all_errors(&job.job_type);
+    let retryable = job_service.handler_should_retry(&job.job_type, error);
     RetryDecision {
         retryable,
         terminal: !retryable || job.attempt >= job.max_attempts,
@@ -274,9 +274,30 @@ mod tests {
     impl JobHandler for PersistentHandler {
         const JOB_TYPE: &'static str = "test.persistent";
         const DISPLAY_NAME: &'static str = "Persistent";
-        const RETRY_ALL_ERRORS: bool = true;
         const MAX_ATTEMPTS: Option<i16> = Some(10);
         type Payload = serde_json::Value;
+
+        fn should_retry(&self, _error: &Error) -> bool {
+            true
+        }
+
+        async fn handle(&self, _payload: serde_json::Value) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// Retries one permanent error and refuses everything else, transient
+    /// errors included.
+    struct SelectiveHandler;
+
+    impl JobHandler for SelectiveHandler {
+        const JOB_TYPE: &'static str = "test.selective";
+        const DISPLAY_NAME: &'static str = "Selective";
+        type Payload = serde_json::Value;
+
+        fn should_retry(&self, error: &Error) -> bool {
+            matches!(error, Error::Infrastructure(_))
+        }
 
         async fn handle(&self, _payload: serde_json::Value) -> Result<(), Error> {
             Ok(())
@@ -292,6 +313,7 @@ mod tests {
         let (service, _notify) = create_job_service(repository_service);
         service.register(DefaultPolicyHandler);
         service.register(PersistentHandler);
+        service.register(SelectiveHandler);
         service
     }
 
@@ -365,6 +387,14 @@ mod tests {
     #[test]
     fn own_limit_applies_to_transient_errors_too() {
         assert_eq!(decide("test.persistent", 3, &transient()), (RETRY, 10));
+    }
+
+    #[test]
+    fn own_policy_can_retry_one_error_and_refuse_another() {
+        assert_eq!(decide("test.selective", 1, &permanent()), (RETRY, 3));
+        assert_eq!(decide("test.selective", 3, &permanent()), (EXHAUSTED, 3));
+        assert_eq!(decide("test.selective", 1, &Error::Validation("bad".into())), (REJECTED, 3));
+        assert_eq!(decide("test.selective", 1, &transient()), (REJECTED, 3));
     }
 
     #[test]

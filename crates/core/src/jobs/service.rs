@@ -56,9 +56,10 @@ pub trait JobService: Send + Sync {
     /// Returns `false` if no handler is registered for the type.
     fn handler_quiet(&self, job_type: &str) -> bool;
 
-    /// Whether the handler registered for `job_type` wants permanent errors
-    /// retried. Returns `false` if no handler is registered for the type.
-    fn handler_retry_all_errors(&self, job_type: &str) -> bool;
+    /// Whether the handler registered for `job_type` wants a job that failed
+    /// with `error` tried again. If no handler is registered for the type, only
+    /// transient errors are.
+    fn handler_should_retry(&self, job_type: &str, error: &Error) -> bool;
 
     /// The attempt limit of the handler registered for `job_type`. Returns
     /// `None` if it has none, or no handler is registered for the type.
@@ -193,9 +194,9 @@ impl JobService for JobServiceImpl {
         handlers.get(job_type).is_some_and(|h| h.quiet())
     }
 
-    fn handler_retry_all_errors(&self, job_type: &str) -> bool {
+    fn handler_should_retry(&self, job_type: &str, error: &Error) -> bool {
         let handlers = self.handlers.read().expect("handler lock poisoned");
-        handlers.get(job_type).is_some_and(|h| h.retry_all_errors())
+        handlers.get(job_type).map_or_else(|| error.is_transient(), |h| h.should_retry(error))
     }
 
     fn handler_max_attempts(&self, job_type: &str) -> Option<i16> {
