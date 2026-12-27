@@ -12,7 +12,7 @@ use crate::{
     Error,
     account::AccountId,
     imap::ImapAccountService,
-    jobs::{Enqueueable, JobHandler, JobRepository, JobRepositoryExt, PRIORITY_USER},
+    jobs::{AttemptLimit, Enqueueable, JobHandler, JobRepository, JobRepositoryExt, PRIORITY_USER},
     repository::{RepositoryService, Transaction},
     search::SearchService,
     storage::{AttachmentStorageService, RawStorageService},
@@ -87,7 +87,7 @@ fn cleanup_error(account_id: AccountId, failures: &[String]) -> Error {
 impl JobHandler for CleanupAccountHandler {
     const JOB_TYPE: &'static str = CleanupAccountJob::JOB_TYPE;
     const DISPLAY_NAME: &'static str = "Clean up deleted account";
-    const MAX_ATTEMPTS: Option<i16> = Some(10);
+    const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Attempts(10));
     type Payload = CleanupAccountJob;
 
     fn should_retry(&self, _error: &Error) -> bool {
@@ -531,6 +531,9 @@ mod tests {
         ] {
             assert!(core.job_service.handler_should_retry(CleanupAccountJob::JOB_TYPE, &error), "{error}");
         }
-        assert_eq!(core.job_service.handler_max_attempts(CleanupAccountJob::JOB_TYPE), Some(10));
+        assert_eq!(
+            core.job_service.handler_max_attempts(CleanupAccountJob::JOB_TYPE),
+            Some(AttemptLimit::Attempts(10))
+        );
     }
 }

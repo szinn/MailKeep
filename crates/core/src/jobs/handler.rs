@@ -4,6 +4,15 @@ use serde::de::DeserializeOwned;
 
 use crate::Error;
 
+/// How often jobs of a type are attempted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptLimit {
+    /// A job fails for good at this attempt.
+    Attempts(i16),
+    /// A job is tried until it works or fails with an error that isn't retried.
+    Unlimited,
+}
+
 /// Implement this trait on your handler struct. `JOB_TYPE` must match the
 /// corresponding `Enqueueable::JOB_TYPE` on the payload.
 pub trait JobHandler: Send + Sync + 'static {
@@ -12,15 +21,15 @@ pub trait JobHandler: Send + Sync + 'static {
     /// High-volume per-record jobs set this `true` so their completion logs at
     /// DEBUG instead of INFO. Defaults to `false` (control jobs log at INFO).
     const QUIET: bool = false;
-    /// Attempts before a job of this type fails for good. `None` keeps the
-    /// limit stored with the job.
-    const MAX_ATTEMPTS: Option<i16> = None;
+    /// The attempt limit of this job type. `None` keeps the limit stored with
+    /// the job. For no limit at all, use [`AttemptLimit::Unlimited`].
+    const MAX_ATTEMPTS: Option<AttemptLimit> = None;
     type Payload: DeserializeOwned + Send;
 
     /// Whether a job that failed with `error` is tried again, up to its attempt
-    /// limit. By default only transient errors are, so a crash isn't. An
-    /// override replaces that rule, so it must return `true` for transient
-    /// errors too.
+    /// limit if it has one. By default only transient errors are, so a crash
+    /// isn't. An override replaces that rule, so it must return `true` for
+    /// transient errors too.
     fn should_retry(&self, error: &Error) -> bool {
         error.is_transient()
     }
@@ -42,7 +51,7 @@ pub trait ErasedJobHandler: Send + Sync {
     /// Whether a job that failed with `error` is tried again.
     fn should_retry(&self, error: &Error) -> bool;
     /// This handler's own attempt limit, if it has one.
-    fn max_attempts(&self) -> Option<i16>;
+    fn max_attempts(&self) -> Option<AttemptLimit>;
     fn handle<'a>(&'a self, payload: serde_json::Value) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 }
 
@@ -63,7 +72,7 @@ impl<H: JobHandler> ErasedJobHandler for H {
         JobHandler::should_retry(self, error)
     }
 
-    fn max_attempts(&self) -> Option<i16> {
+    fn max_attempts(&self) -> Option<AttemptLimit> {
         H::MAX_ATTEMPTS
     }
 
@@ -159,7 +168,7 @@ mod tests {
     impl JobHandler for PersistentHandler {
         const JOB_TYPE: &'static str = "test.persistent";
         const DISPLAY_NAME: &'static str = "Persistent Handler";
-        const MAX_ATTEMPTS: Option<i16> = Some(10);
+        const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Attempts(10));
         type Payload = TestPayload;
 
         fn should_retry(&self, _error: &Error) -> bool {
@@ -184,6 +193,6 @@ mod tests {
         assert!(default_erased.should_retry(&transient));
         assert_eq!(default_erased.max_attempts(), None);
         assert!(persistent_erased.should_retry(&permanent));
-        assert_eq!(persistent_erased.max_attempts(), Some(10));
+        assert_eq!(persistent_erased.max_attempts(), Some(AttemptLimit::Attempts(10)));
     }
 }

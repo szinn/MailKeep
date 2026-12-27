@@ -8,7 +8,7 @@ use std::{
 
 use mk_core::{
     Error, RepositoryError, create_core_subsystem,
-    jobs::{Enqueueable, JobHandler, JobServiceExt, PRIORITY_NORMAL},
+    jobs::{AttemptLimit, Enqueueable, JobHandler, JobServiceExt, PRIORITY_NORMAL},
     repository::transaction,
 };
 use serde::{Deserialize, Serialize};
@@ -423,7 +423,7 @@ struct RetryAllHandler<const LIMIT: i16> {
 impl<const LIMIT: i16> JobHandler for RetryAllHandler<LIMIT> {
     const JOB_TYPE: &'static str = "integration.test";
     const DISPLAY_NAME: &'static str = "Retry-All Handler (integration test)";
-    const MAX_ATTEMPTS: Option<i16> = Some(LIMIT);
+    const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Attempts(LIMIT));
     type Payload = TestPayload;
     fn should_retry(&self, _error: &Error) -> bool {
         true

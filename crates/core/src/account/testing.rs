@@ -39,7 +39,7 @@ pub(crate) fn recorded_job(job_type: &str, payload: serde_json::Value, priority:
         status: JobStatus::Pending,
         priority,
         attempt: 0,
-        max_attempts: 3,
+        max_attempts: Some(3),
         version: 1,
         scheduled_at: now,
         started_at: None,

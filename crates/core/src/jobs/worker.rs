@@ -1,17 +1,22 @@
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{cmp::Ordering, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use futures::FutureExt;
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle};
+use tracing::Level;
 
 use crate::{
     CoreServices, Error, RepositoryError,
     crash::crash_text,
-    jobs::{Job, JobRepository, JobService},
+    jobs::{AttemptLimit, Job, JobRepository, JobService},
     repository::{Repository, transaction},
 };
 
 /// How long a worker waits after a database error before it tries again.
 pub(crate) const RETRY_PAUSE: Duration = Duration::from_secs(10);
+
+/// The attempt of a job without a limit whose failure is logged as an error,
+/// although the job goes on. Later ones are logged at DEBUG.
+const REPORTED_ATTEMPT: i16 = 10;
 
 /// What becomes of a failed job.
 #[derive(Debug, PartialEq, Eq)]
@@ -25,13 +30,30 @@ struct RetryDecision {
 /// Applies the job type's retry policy to a failed job, putting the type's
 /// attempt limit (if it has one) on `job` for [`JobRepository::fail`] to use.
 fn apply_retry_policy(job_service: &dyn JobService, job: &mut Job, error: &Error) -> RetryDecision {
-    if let Some(max_attempts) = job_service.handler_max_attempts(&job.job_type) {
-        job.max_attempts = max_attempts;
+    match job_service.handler_max_attempts(&job.job_type) {
+        Some(AttemptLimit::Attempts(max_attempts)) => job.max_attempts = Some(max_attempts),
+        Some(AttemptLimit::Unlimited) => job.max_attempts = None,
+        None => {}
     }
     let retryable = job_service.handler_should_retry(&job.job_type, error);
     RetryDecision {
         retryable,
-        terminal: !retryable || job.attempt >= job.max_attempts,
+        terminal: !retryable || !job.has_attempts_left(),
+    }
+}
+
+/// The log level for a failed attempt, after [`apply_retry_policy`].
+fn failure_level(job: &Job, terminal: bool) -> Level {
+    if terminal {
+        return Level::ERROR;
+    }
+    if job.max_attempts.is_some() {
+        return Level::WARN;
+    }
+    match job.attempt.cmp(&REPORTED_ATTEMPT) {
+        Ordering::Less => Level::WARN,
+        Ordering::Equal => Level::ERROR,
+        Ordering::Greater => Level::DEBUG,
     }
 }
 
@@ -196,10 +218,10 @@ impl IntoSubsystem<Error> for JobWorker {
                 }
                 Err(e) => {
                     let RetryDecision { retryable, terminal } = apply_retry_policy(&*self.job_service, &mut job, &e);
-                    if terminal {
-                        tracing::error!(job_type, job_id, error = %e, terminal, "job handler failed");
-                    } else {
-                        tracing::warn!(job_type, job_id, error = %e, terminal, "job handler failed");
+                    match failure_level(&job, terminal) {
+                        Level::ERROR => tracing::error!(job_type, job_id, error = %e, terminal, "job handler failed"),
+                        Level::WARN => tracing::warn!(job_type, job_id, error = %e, terminal, "job handler failed"),
+                        _ => tracing::debug!(job_type, job_id, error = %e, terminal, "job handler failed"),
                     }
                     let result = JobResult::Failed {
                         message: e.to_string(),
@@ -288,7 +310,7 @@ mod tests {
     use super::{JobWorker, RetryDecision, apply_retry_policy, run_handler};
     use crate::{
         Error, RepositoryError,
-        jobs::{Job, JobHandler, JobService, JobServiceExt, JobStatus, create_job_service, repository::MockJobRepository},
+        jobs::{AttemptLimit, Job, JobHandler, JobService, JobServiceExt, JobStatus, create_job_service, repository::MockJobRepository},
         repository::testing::make_mock_repo,
     };
 
@@ -309,7 +331,7 @@ mod tests {
     impl JobHandler for PersistentHandler {
         const JOB_TYPE: &'static str = "test.persistent";
         const DISPLAY_NAME: &'static str = "Persistent";
-        const MAX_ATTEMPTS: Option<i16> = Some(10);
+        const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Attempts(10));
         type Payload = serde_json::Value;
 
         fn should_retry(&self, _error: &Error) -> bool {
@@ -318,6 +340,24 @@ mod tests {
 
         async fn handle(&self, _payload: serde_json::Value) -> Result<(), Error> {
             Ok(())
+        }
+    }
+
+    /// Refuses only a validation error.
+    struct UnlimitedHandler;
+
+    impl JobHandler for UnlimitedHandler {
+        const JOB_TYPE: &'static str = "test.unlimited";
+        const DISPLAY_NAME: &'static str = "Unlimited";
+        const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Unlimited);
+        type Payload = String;
+
+        fn should_retry(&self, error: &Error) -> bool {
+            !matches!(error, Error::Validation(_))
+        }
+
+        async fn handle(&self, payload: String) -> Result<(), Error> {
+            fail_as(&payload)
         }
     }
 
@@ -348,6 +388,7 @@ mod tests {
         let (service, _notify) = create_job_service(repository_service);
         service.register(DefaultPolicyHandler);
         service.register(PersistentHandler);
+        service.register(UnlimitedHandler);
         service.register(SelectiveHandler);
         service
     }
@@ -362,7 +403,7 @@ mod tests {
             status: JobStatus::Running,
             priority: 0,
             attempt,
-            max_attempts: 3,
+            max_attempts: Some(3),
             version: 1,
             scheduled_at: now,
             started_at: Some(now),
@@ -382,7 +423,7 @@ mod tests {
     }
 
     /// Returns the decision and the attempt limit left on the job.
-    fn decide(job_type: &str, attempt: i16, error: &Error) -> (RetryDecision, i16) {
+    fn decide(job_type: &str, attempt: i16, error: &Error) -> (RetryDecision, Option<i16>) {
         let mut job = claimed_job(job_type, attempt);
         let decision = apply_retry_policy(&*job_service(), &mut job, error);
         (decision, job.max_attempts)
@@ -403,39 +444,48 @@ mod tests {
 
     #[test]
     fn default_policy_rejects_permanent_error_on_first_attempt() {
-        assert_eq!(decide("test.default_policy", 1, &permanent()), (REJECTED, 3));
+        assert_eq!(decide("test.default_policy", 1, &permanent()), (REJECTED, Some(3)));
     }
 
     #[test]
     fn default_policy_gives_transient_error_three_attempts() {
-        assert_eq!(decide("test.default_policy", 2, &transient()), (RETRY, 3));
-        assert_eq!(decide("test.default_policy", 3, &transient()), (EXHAUSTED, 3));
+        assert_eq!(decide("test.default_policy", 2, &transient()), (RETRY, Some(3)));
+        assert_eq!(decide("test.default_policy", 3, &transient()), (EXHAUSTED, Some(3)));
     }
 
     #[test]
     fn own_policy_retries_permanent_error_up_to_own_limit() {
-        assert_eq!(decide("test.persistent", 1, &permanent()), (RETRY, 10));
-        assert_eq!(decide("test.persistent", 9, &permanent()), (RETRY, 10));
-        assert_eq!(decide("test.persistent", 10, &permanent()), (EXHAUSTED, 10));
+        assert_eq!(decide("test.persistent", 1, &permanent()), (RETRY, Some(10)));
+        assert_eq!(decide("test.persistent", 9, &permanent()), (RETRY, Some(10)));
+        assert_eq!(decide("test.persistent", 10, &permanent()), (EXHAUSTED, Some(10)));
+    }
+
+    #[test]
+    fn a_job_type_without_a_limit_ends_only_with_an_error_it_refuses() {
+        for attempt in [1, 3, 10, 11, i16::MAX] {
+            assert_eq!(decide("test.unlimited", attempt, &permanent()), (RETRY, None));
+            assert_eq!(decide("test.unlimited", attempt, &transient()), (RETRY, None));
+            assert_eq!(decide("test.unlimited", attempt, &Error::Validation("bad".into())), (REJECTED, None));
+        }
     }
 
     #[test]
     fn own_limit_applies_to_transient_errors_too() {
-        assert_eq!(decide("test.persistent", 3, &transient()), (RETRY, 10));
+        assert_eq!(decide("test.persistent", 3, &transient()), (RETRY, Some(10)));
     }
 
     #[test]
     fn own_policy_can_retry_one_error_and_refuse_another() {
-        assert_eq!(decide("test.selective", 1, &permanent()), (RETRY, 3));
-        assert_eq!(decide("test.selective", 3, &permanent()), (EXHAUSTED, 3));
-        assert_eq!(decide("test.selective", 1, &Error::Validation("bad".into())), (REJECTED, 3));
-        assert_eq!(decide("test.selective", 1, &transient()), (REJECTED, 3));
+        assert_eq!(decide("test.selective", 1, &permanent()), (RETRY, Some(3)));
+        assert_eq!(decide("test.selective", 3, &permanent()), (EXHAUSTED, Some(3)));
+        assert_eq!(decide("test.selective", 1, &Error::Validation("bad".into())), (REJECTED, Some(3)));
+        assert_eq!(decide("test.selective", 1, &transient()), (REJECTED, Some(3)));
     }
 
     #[test]
     fn unregistered_type_keeps_default_policy() {
-        assert_eq!(decide("test.unknown", 1, &permanent()), (REJECTED, 3));
-        assert_eq!(decide("test.unknown", 1, &transient()), (RETRY, 3));
+        assert_eq!(decide("test.unknown", 1, &permanent()), (REJECTED, Some(3)));
+        assert_eq!(decide("test.unknown", 1, &transient()), (RETRY, Some(3)));
     }
 
     #[test]
@@ -508,14 +558,14 @@ mod tests {
     #[test]
     fn a_crash_is_retried_only_if_the_job_type_retries_permanent_errors() {
         let crash = Error::JobCrashed("simulated");
-        assert_eq!(decide("test.default_policy", 1, &crash), (REJECTED, 3));
-        assert_eq!(decide("test.persistent", 9, &crash), (RETRY, 10));
-        assert_eq!(decide("test.persistent", 10, &crash), (EXHAUSTED, 10));
+        assert_eq!(decide("test.default_policy", 1, &crash), (REJECTED, Some(3)));
+        assert_eq!(decide("test.persistent", 9, &crash), (RETRY, Some(10)));
+        assert_eq!(decide("test.persistent", 10, &crash), (EXHAUSTED, Some(10)));
     }
 
     // ─── Database errors ─────────────────────────────────────────────────────
 
-    /// The warnings and errors of this module, each with its fields.
+    /// The log lines of this module, each with its fields.
     #[derive(Clone, Default)]
     struct Logs(Arc<Mutex<Vec<(Level, String)>>>);
 
@@ -529,9 +579,9 @@ mod tests {
                 .collect()
         }
 
-        /// Takes all lines, which must be warnings.
+        /// Takes the lines above INFO, which must be warnings.
         fn take_warnings(&self) -> Vec<String> {
-            let lines = std::mem::take(&mut *self.0.lock().unwrap());
+            let lines: Vec<_> = self.0.lock().unwrap().extract_if(.., |(level, _)| *level <= Level::WARN).collect();
             assert!(lines.iter().all(|(level, _)| *level == Level::WARN), "{lines:?}");
             lines.into_iter().map(|(_, line)| line).collect()
         }
@@ -551,7 +601,7 @@ mod tests {
 
     impl tracing::Subscriber for Logs {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            metadata.target().starts_with("mk_core::jobs::worker") && *metadata.level() <= Level::WARN
+            metadata.target().starts_with("mk_core::jobs::worker") && *metadata.level() <= Level::DEBUG
         }
 
         fn event(&self, event: &tracing::Event<'_>) {
@@ -748,6 +798,14 @@ mod tests {
 
     // ─── The log line of a failed attempt ────────────────────────────────────
 
+    fn fail_as(payload: &str) -> Result<(), Error> {
+        match payload {
+            "crash" => panic!("simulated"),
+            "refused" => Err(Error::Validation("simulated".into())),
+            _ => Err(permanent()),
+        }
+    }
+
     /// Fails as its payload says, and refuses to retry a validation error.
     struct FailingHandler;
 
@@ -755,7 +813,7 @@ mod tests {
         const JOB_TYPE: &'static str = "test.failing";
         const DISPLAY_NAME: &'static str = "Failing";
         // Not the stored limit, which is 3.
-        const MAX_ATTEMPTS: Option<i16> = Some(4);
+        const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Attempts(4));
         type Payload = String;
 
         fn should_retry(&self, error: &Error) -> bool {
@@ -763,17 +821,30 @@ mod tests {
         }
 
         async fn handle(&self, payload: String) -> Result<(), Error> {
-            match &*payload {
-                "crash" => panic!("simulated"),
-                "refused" => Err(Error::Validation("simulated".into())),
-                _ => Err(permanent()),
-            }
+            fail_as(&payload)
+        }
+    }
+
+    struct PatientHandler;
+
+    impl JobHandler for PatientHandler {
+        const JOB_TYPE: &'static str = "test.patient";
+        const DISPLAY_NAME: &'static str = "Patient";
+        const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Attempts(12));
+        type Payload = String;
+
+        fn should_retry(&self, _error: &Error) -> bool {
+            true
+        }
+
+        async fn handle(&self, payload: String) -> Result<(), Error> {
+            fail_as(&payload)
         }
     }
 
     #[tokio::test]
     async fn a_failed_attempt_is_a_warning_if_the_job_runs_again_and_an_error_if_not() {
-        for (failure, attempt, level) in [
+        let cases = [
             ("error", 1, Level::WARN),
             ("error", 2, Level::WARN),
             ("error", 3, Level::WARN),
@@ -782,25 +853,58 @@ mod tests {
             ("crash", 3, Level::WARN),
             ("crash", 4, Level::ERROR),
             ("refused", 1, Level::ERROR),
-        ] {
-            let service = job_service();
-            service.register(FailingHandler);
-            let mut job = claimed_job("test.failing", attempt);
-            job.payload = failure.into();
-
-            let (calls, logs) = run_job(service.clone(), job.clone(), vec![]).await;
-
-            let error = run_handler(&*service, &job).await.unwrap_err();
-            let terminal = level == Level::ERROR;
-            let line = format!("job handler failed job_type=\"test.failing\" job_id=1 error={error} terminal={terminal}");
-            assert_eq!(logs.take_failures(), [(level, line)], "{failure}, attempt {attempt}");
-
-            // What is saved, by the rule of `JobRepository::fail`.
-            let [(function, saved)] = &*calls else {
-                panic!("saved {} times", calls.len());
-            };
-            let runs_again = *function == "fail" && saved.attempt < saved.max_attempts;
-            assert_eq!(runs_again, !terminal, "{failure}, attempt {attempt}");
+        ];
+        for (failure, attempt, level) in cases {
+            check_failure("test.failing", failure, attempt, level, level == Level::ERROR).await;
         }
+    }
+
+    /// The tenth is an error so that alerts notice, but the job goes on.
+    #[tokio::test]
+    async fn a_job_without_a_limit_logs_its_tenth_failure_as_an_error_and_later_ones_quietly() {
+        for failure in ["error", "crash"] {
+            for (attempt, level) in [
+                (1, Level::WARN),
+                (9, Level::WARN),
+                (10, Level::ERROR),
+                (11, Level::DEBUG),
+                (i16::MAX, Level::DEBUG),
+            ] {
+                check_failure("test.unlimited", failure, attempt, level, false).await;
+            }
+        }
+        for attempt in [1, 10, 11] {
+            check_failure("test.unlimited", "refused", attempt, Level::ERROR, true).await;
+        }
+    }
+
+    /// A job with a limit above ten still warns until that is used up.
+    #[tokio::test]
+    async fn a_job_with_a_higher_limit_warns_until_its_last_attempt() {
+        for (attempt, level) in [(10, Level::WARN), (11, Level::WARN), (12, Level::ERROR)] {
+            check_failure("test.patient", "error", attempt, level, level == Level::ERROR).await;
+        }
+    }
+
+    /// Runs a job that fails, and checks its log line and what is saved.
+    async fn check_failure(job_type: &str, failure: &str, attempt: i16, level: Level, terminal: bool) {
+        let service = job_service();
+        service.register(FailingHandler);
+        service.register(PatientHandler);
+        let mut job = claimed_job(job_type, attempt);
+        job.payload = failure.into();
+
+        let (calls, logs) = run_job(service.clone(), job.clone(), vec![]).await;
+
+        let error = run_handler(&*service, &job).await.unwrap_err();
+        let line = format!("job handler failed job_type=\"{job_type}\" job_id=1 error={error} terminal={terminal}");
+        assert_eq!(logs.take_failures(), [(level, line)], "{failure}, attempt {attempt}");
+
+        // What is saved, by the rule of `JobRepository::fail`.
+        let [(function, saved)] = &*calls else {
+            panic!("saved {} times", calls.len());
+        };
+        let runs_again = *function == "fail" && saved.has_attempts_left();
+        assert_eq!(runs_again, !terminal, "{failure}, attempt {attempt}");
     }
 }

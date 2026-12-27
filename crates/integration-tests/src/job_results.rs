@@ -13,7 +13,7 @@ use std::{
 
 use mk_core::{
     CoreServices, Error, RepositoryError, create_core_subsystem, create_services,
-    jobs::{JobHandler, JobServiceExt},
+    jobs::{AttemptLimit, JobHandler, JobServiceExt},
     repository::{Repository, RepositoryService, RepositoryServiceBuilder, Transaction, transaction},
     test_support::default_external_services_builder,
 };
@@ -541,7 +541,7 @@ struct CrashingHandler {
 impl JobHandler for CrashingHandler {
     const JOB_TYPE: &'static str = JOB_TYPE;
     const DISPLAY_NAME: &'static str = "Crashing Handler (integration test)";
-    const MAX_ATTEMPTS: Option<i16> = Some(4);
+    const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Attempts(4));
     type Payload = bool;
 
     fn should_retry(&self, _error: &Error) -> bool {

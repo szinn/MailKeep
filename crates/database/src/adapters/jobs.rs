@@ -50,6 +50,16 @@ impl FromQueryResult for JobRow {
     }
 }
 
+/// The longest pause before a failed job runs again.
+const MAX_RETRY_PAUSE_SECS: i64 = 24 * 60 * 60;
+
+/// How long a job waits after this failed attempt.
+fn retry_pause(attempt: i16) -> chrono::Duration {
+    // From 12 doublings on, the maximum applies. More could overflow.
+    let doublings = attempt.clamp(0, 12);
+    chrono::Duration::seconds(std::cmp::min(30_i64 << doublings, MAX_RETRY_PAUSE_SECS))
+}
+
 pub(crate) struct JobRepositoryAdapter;
 
 impl JobRepositoryAdapter {
@@ -121,10 +131,15 @@ impl JobRepository for JobRepositoryAdapter {
             let candidate_id = candidate.id;
             let candidate_version = candidate.version;
 
+            // Stays at the maximum, since a larger number couldn't be read back
+            // and would block the queue. Not outdated: the UPDATE checks the
+            // version.
+            let attempt = candidate.attempt.saturating_add(1);
+
             // Attempt to claim it with an optimistic-locking UPDATE.
             let result = prelude::Jobs::update_many()
                 .col_expr(jobs::Column::Status, Expr::value(jobs::job_status_to_str(&JobStatus::Running)))
-                .col_expr(jobs::Column::Attempt, Expr::col(jobs::Column::Attempt).add(1))
+                .col_expr(jobs::Column::Attempt, Expr::value(attempt))
                 .col_expr(jobs::Column::StartedAt, Expr::value(now.fixed_offset()))
                 .col_expr(jobs::Column::Version, Expr::col(jobs::Column::Version).add(1))
                 .col_expr(jobs::Column::UpdatedAt, Expr::value(now.fixed_offset()))
@@ -182,11 +197,8 @@ impl JobRepository for JobRepositoryAdapter {
         let db_tx = TransactionImpl::get_db_transaction(transaction)?;
         let now = Utc::now();
 
-        if job.attempt < job.max_attempts {
-            // Reschedule with exponential backoff: 30s * 2^attempt (shift
-            // capped at 20).
-            let backoff_secs = 30_i64 * (1_i64 << i64::from(std::cmp::Ord::min(job.attempt, 20)));
-            let scheduled_at = now + chrono::Duration::seconds(backoff_secs);
+        if job.has_attempts_left() {
+            let scheduled_at = now + retry_pause(job.attempt);
 
             let result = prelude::Jobs::update_many()
                 .col_expr(jobs::Column::Status, Expr::value(jobs::job_status_to_str(&JobStatus::Pending)))
@@ -360,7 +372,11 @@ impl JobRepository for JobRepositoryAdapter {
 mod tests {
     use std::sync::Arc;
 
-    use mk_core::{Error, RepositoryError, jobs::JobStatus, repository::RepositoryService};
+    use mk_core::{
+        Error, RepositoryError,
+        jobs::{Job, JobStatus},
+        repository::RepositoryService,
+    };
     use sea_orm::{ColumnTrait, Database, EntityTrait, QueryFilter, sea_query::Expr};
 
     use crate::{create_repository_service, entities::jobs, transaction::TransactionImpl};
@@ -387,7 +403,7 @@ mod tests {
         assert_eq!(job.status, JobStatus::Pending);
         assert_eq!(job.priority, 1);
         assert_eq!(job.attempt, 0);
-        assert_eq!(job.max_attempts, 3);
+        assert_eq!(job.max_attempts, Some(3));
     }
 
     // ─── enqueue_delayed ─────────────────────────────────────────────────────
@@ -538,6 +554,83 @@ mod tests {
         );
     }
 
+    /// Claims the only job as its `attempt`th, and has it fail with this limit.
+    async fn fail_at(svc: &RepositoryService, attempt: i16, max_attempts: Option<i16>) -> Job {
+        let tx = svc.repository().begin().await.unwrap();
+        jobs::Entity::update_many()
+            .col_expr(jobs::Column::Attempt, Expr::value(attempt - 1))
+            .col_expr(jobs::Column::ScheduledAt, Expr::col(jobs::Column::CreatedAt))
+            .exec(TransactionImpl::get_db_transaction(&*tx).unwrap())
+            .await
+            .unwrap();
+        let mut job = svc.job_repository().claim_next(&*tx).await.unwrap().unwrap();
+        assert_eq!(job.attempt, attempt);
+        job.max_attempts = max_attempts;
+        let failed = svc.job_repository().fail(&*tx, job, "boom".into()).await.unwrap();
+        tx.commit().await.unwrap();
+        failed
+    }
+
+    async fn setup_with_job() -> Arc<RepositoryService> {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        svc.job_repository().enqueue_raw(&*tx, "test_job", serde_json::json!({}), 0).await.unwrap();
+        tx.commit().await.unwrap();
+        svc
+    }
+
+    #[tokio::test]
+    async fn the_pause_doubles_and_stays_at_a_day() {
+        const DAY: i64 = 24 * 60 * 60;
+        let svc = setup_with_job().await;
+        let pauses = [
+            (1, 60),
+            (2, 120),
+            (9, 15_360),
+            (10, 30_720),
+            (11, 61_440),
+            (12, DAY),
+            (13, DAY),
+            (63, DAY),
+            (64, DAY),
+            (i16::MAX - 1, DAY),
+            (i16::MAX, DAY),
+        ];
+        for (attempt, seconds) in pauses {
+            let job = fail_at(&svc, attempt, None).await;
+            assert_eq!(job.status, JobStatus::Pending, "attempt {attempt}");
+            assert_eq!((job.scheduled_at - job.updated_at).num_seconds(), seconds, "attempt {attempt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_type_with_ten_attempts_keeps_its_pauses_and_limit() {
+        let svc = setup_with_job().await;
+        for attempt in 1..10 {
+            let job = fail_at(&svc, attempt, Some(10)).await;
+            assert_eq!(job.status, JobStatus::Pending, "attempt {attempt}");
+            assert_eq!((job.scheduled_at - job.updated_at).num_seconds(), 30 << attempt, "attempt {attempt}");
+        }
+        assert_eq!(fail_at(&svc, 10, Some(10)).await.status, JobStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn the_attempt_counter_stops_at_its_maximum() {
+        let svc = setup_with_job().await;
+        let failed = fail_at(&svc, i16::MAX, None).await;
+
+        let tx = svc.repository().begin().await.unwrap();
+        jobs::Entity::update_many()
+            .col_expr(jobs::Column::ScheduledAt, Expr::col(jobs::Column::CreatedAt))
+            .exec(TransactionImpl::get_db_transaction(&*tx).unwrap())
+            .await
+            .unwrap();
+        let claimed = svc.job_repository().claim_next(&*tx).await.unwrap().unwrap();
+
+        assert_eq!((claimed.status, claimed.attempt), (JobStatus::Running, i16::MAX));
+        assert_eq!(claimed.version, failed.version + 1);
+    }
+
     #[tokio::test]
     async fn fail_terminal_marks_failed_even_with_attempts_remaining() {
         let svc = setup().await;
@@ -548,7 +641,7 @@ mod tests {
 
         // attempt=1, max_attempts=3 — retries remain, but fail_terminal marks
         // Failed anyway
-        assert!(claimed.attempt < claimed.max_attempts, "precondition: retries should remain");
+        assert!(claimed.has_attempts_left(), "precondition: retries should remain");
 
         let failed = svc
             .job_repository()
@@ -570,7 +663,7 @@ mod tests {
         let mut claimed = svc.job_repository().claim_next(&*tx).await.unwrap().unwrap();
 
         // Simulate attempt == max_attempts.
-        claimed.attempt = claimed.max_attempts;
+        claimed.attempt = claimed.max_attempts.unwrap();
 
         let failed = svc.job_repository().fail(&*tx, claimed, "fatal error".to_owned()).await.unwrap();
         assert_eq!(failed.status, JobStatus::Failed);
@@ -585,7 +678,7 @@ mod tests {
         repo.enqueue_raw(&*tx, "test_job", serde_json::json!({}), 0).await.unwrap();
         let outdated = repo.claim_next(&*tx).await.unwrap().unwrap();
         let mut exhausted = outdated.clone();
-        exhausted.attempt = exhausted.max_attempts;
+        exhausted.attempt = exhausted.max_attempts.unwrap();
         repo.reset_running_to_pending(&*tx).await.unwrap();
         let changed = repo.claim_next(&*tx).await.unwrap().unwrap();
 
@@ -888,7 +981,7 @@ mod tests {
         // Enqueue, claim, then exhaust retries to make it Failed.
         svc.job_repository().enqueue_raw(&*tx, "failed_job", serde_json::json!({}), 0).await.unwrap();
         let mut claimed = svc.job_repository().claim_next(&*tx).await.unwrap().unwrap();
-        claimed.attempt = claimed.max_attempts; // simulate exhausted retries
+        claimed.attempt = claimed.max_attempts.unwrap(); // simulate exhausted retries
         svc.job_repository().fail(&*tx, claimed, "fatal".to_owned()).await.unwrap();
 
         let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);

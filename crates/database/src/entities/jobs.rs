@@ -69,7 +69,7 @@ impl From<Model> for Job {
             status: str_to_job_status(&m.status).unwrap_or_else(|| panic!("unknown job status '{}' in database — schema invariant violated", m.status)),
             priority: m.priority,
             attempt: m.attempt,
-            max_attempts: m.max_attempts,
+            max_attempts: Some(m.max_attempts),
             version: m.version,
             scheduled_at: m.scheduled_at.with_timezone(&Utc),
             started_at: m.started_at.map(|t| t.with_timezone(&Utc)),

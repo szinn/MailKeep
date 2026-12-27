@@ -4,7 +4,7 @@ pub mod repository;
 pub mod service;
 pub(crate) mod worker;
 
-pub use handler::{ErasedJobHandler, JobHandler};
+pub use handler::{AttemptLimit, ErasedJobHandler, JobHandler};
 pub use model::{Job, JobId, JobRecord, JobStatus};
 pub use priority::{PRIORITY_HEALTH, PRIORITY_INGEST, PRIORITY_NORMAL, PRIORITY_USER};
 pub use repository::{Enqueueable, JobRepository, JobRepositoryExt};

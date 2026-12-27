@@ -3,7 +3,7 @@ use std::sync::Arc;
 use mk_core::{
     Error, RepositoryError,
     ingest::ParseMessageJob,
-    jobs::{JobHandler, JobServiceExt},
+    jobs::{AttemptLimit, JobHandler, JobServiceExt},
     message::{MessageService, ParsedAttachment, ParsedMessage},
     repository::RepositoryService,
     storage::{AttachmentStorageService, RawStorageService},
@@ -40,7 +40,7 @@ impl JobHandler for ParseMessageHandler {
     const JOB_TYPE: &'static str = "parse_message";
     const DISPLAY_NAME: &'static str = "Parse message";
     const QUIET: bool = true;
-    const MAX_ATTEMPTS: Option<i16> = Some(10);
+    const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Unlimited);
     type Payload = ParseMessageJob;
 
     /// Retries all but three errors, because a disk or database error doesn't
@@ -292,6 +292,11 @@ mod tests {
             assert_eq!(handler.should_retry(&error), retried, "{error:?}");
             assert!(captured.lock().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn there_is_no_attempt_limit() {
+        assert_eq!(ParseMessageHandler::MAX_ATTEMPTS, Some(AttemptLimit::Unlimited));
     }
 
     #[test]

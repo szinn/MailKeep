@@ -27,7 +27,7 @@ pub trait JobRepository: Send + Sync {
 
     /// Claim the next pending job. The version-based optimistic locking loop
     /// lives in the adapter; this returns a claimed job or `None` if the queue
-    /// is empty.
+    /// is empty. Raises `attempt` by one, up to the largest `i16`.
     async fn claim_next(&self, transaction: &dyn Transaction) -> Result<Option<Job>, Error>;
 
     /// Mark a job as completed.
@@ -38,9 +38,10 @@ pub trait JobRepository: Send + Sync {
     /// is worth another try.
     async fn complete(&self, transaction: &dyn Transaction, job: Job) -> Result<Job, Error>;
 
-    /// Mark a job as failed. If `attempt < max_attempts`, reschedules with
-    /// exponential backoff (`30s * 2^attempt`) and resets status to pending.
-    /// Otherwise sets status to failed and preserves the error message.
+    /// Mark a job as failed. If [`Job::has_attempts_left`], reschedules with
+    /// exponential backoff (`30s * 2^attempt`, at most 24 hours) and resets
+    /// status to pending. Otherwise sets status to failed. Keeps the error
+    /// message either way.
     async fn fail(&self, transaction: &dyn Transaction, job: Job, error: String) -> Result<Job, Error>;
 
     /// Mark a job as permanently failed without rescheduling, regardless of

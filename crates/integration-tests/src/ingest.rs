@@ -527,6 +527,7 @@ struct Mailbox {
 struct FinishedRun {
     status: String,
     attempt: i16,
+    version: i32,
     error: String,
     /// Seconds from the failure to the next attempt.
     delay: i64,
@@ -571,13 +572,14 @@ impl Mailbox {
     }
 
     async fn job(&self) -> FinishedRun {
-        let sql = "SELECT status, attempt, COALESCE(error_message, '') AS error, CAST(strftime('%s', scheduled_at) AS INTEGER) - CAST(strftime('%s', \
+        let sql = "SELECT status, attempt, version, COALESCE(error_message, '') AS error, CAST(strftime('%s', scheduled_at) AS INTEGER) - CAST(strftime('%s', \
                    updated_at) AS INTEGER) AS delay FROM jobs";
         let rows = self.db.query_all_raw(Statement::from_string(DbBackend::Sqlite, sql)).await.unwrap();
         let [row] = &*rows else { panic!("{} jobs", rows.len()) };
         FinishedRun {
             status: row.try_get("", "status").unwrap(),
             attempt: row.try_get("", "attempt").unwrap(),
+            version: row.try_get("", "version").unwrap(),
             error: row.try_get("", "error").unwrap(),
             delay: row.try_get("", "delay").unwrap(),
         }
@@ -593,12 +595,13 @@ impl Mailbox {
 
     /// Starts the job worker until it has run the job, which must be due.
     async fn run_due_job(&self) -> FinishedRun {
-        let attempt = self.job().await.attempt + 1;
+        // Claiming the job and saving its result each raise the version.
+        let version = self.job().await.version + 2;
         let worker = run_core(&self.ctx);
         let finished = async {
             loop {
                 let job = self.job().await;
-                if job.attempt == attempt && job.status != "Running" {
+                if job.version == version && job.status != "Running" {
                     return job;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -622,6 +625,15 @@ impl Mailbox {
         .await;
         self.execute("DELETE FROM seaql_migrations WHERE version LIKE 'm20261227_000015_%'").await;
         create_repository_service(self.db.clone()).await.unwrap();
+    }
+
+    async fn fail_twelve_times(&self) {
+        for attempt in 1..=12 {
+            let job = self.run_job().await;
+            let delay = if attempt == 12 { 86_400 } else { 30 << attempt };
+            assert_eq!((job.status.as_str(), job.attempt, job.delay), ("Pending", attempt, delay), "{job:?}");
+            assert_eq!(message_count(&self.ctx.repos, self.account_id).await, 0);
+        }
     }
 
     /// Where the account's attachments are stored.
@@ -675,18 +687,52 @@ async fn a_message_appears_once_its_attachments_can_be_written() {
     mailbox.assert_recorded().await;
 }
 
-/// Queued before the limit was 10, so the job itself still says 3.
+/// The job itself says 3, as every job does.
 #[tokio::test]
-async fn a_message_whose_file_stays_away_fails_after_ten_attempts() {
+async fn a_message_appears_after_a_long_outage() {
     let mailbox = Mailbox::new().await;
-    std::fs::remove_file(mailbox.ingest(SIMPLE_ATTACHMENT).await).unwrap();
+    let file = mailbox.ingest(SIMPLE_ATTACHMENT).await;
+    let away = file.with_extension("away");
+    std::fs::rename(&file, &away).unwrap();
+    mailbox.fail_twelve_times().await;
 
-    for attempt in 1..10 {
-        let job = mailbox.run_job().await;
-        assert_eq!((job.status.as_str(), job.attempt), ("Pending", attempt), "{job:?}");
-    }
+    std::fs::rename(&away, &file).unwrap();
     let job = mailbox.run_job().await;
-    assert_eq!((job.status.as_str(), job.attempt), ("Failed", 10), "{job:?}");
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", 13), "{job:?}");
+    mailbox.assert_recorded().await;
+}
+
+#[tokio::test]
+async fn a_message_appears_after_its_attachments_could_not_be_written_for_long() {
+    let mailbox = Mailbox::new().await;
+    mailbox.ingest(SIMPLE_ATTACHMENT).await;
+    let attachments = mailbox.dir.path().join("attachments");
+
+    set_mode(&attachments, 0o500);
+    mailbox.fail_twelve_times().await;
+    set_mode(&attachments, 0o700);
+
+    let job = mailbox.run_job().await;
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", 13), "{job:?}");
+    mailbox.assert_recorded().await;
+}
+
+#[tokio::test]
+async fn a_message_appears_even_if_its_attempts_can_no_longer_be_counted() {
+    let mailbox = Mailbox::new().await;
+    let file = mailbox.ingest(SIMPLE_ATTACHMENT).await;
+    mailbox.execute("UPDATE jobs SET attempt = 32766, version = version + 1").await;
+
+    set_mode(&file, 0o000);
+    for _ in 0..2 {
+        let job = mailbox.run_job().await;
+        assert_eq!((job.status.as_str(), job.attempt, job.delay), ("Pending", i16::MAX, 86_400), "{job:?}");
+    }
+
+    set_mode(&file, 0o600);
+    let job = mailbox.run_job().await;
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", i16::MAX), "{job:?}");
+    mailbox.assert_recorded().await;
 }
 
 #[tokio::test]
@@ -896,15 +942,16 @@ async fn a_message_whose_file_was_cut_off_appears_once_it_is_stored_again() {
 
 /// The job itself still says 3.
 #[tokio::test]
-async fn an_old_job_gets_ten_attempts_after_the_upgrade() {
+async fn an_old_job_has_no_attempt_limit_after_the_upgrade() {
     let mailbox = Mailbox::new().await;
-    std::fs::remove_file(mailbox.ingest(SIMPLE_ATTACHMENT).await).unwrap();
+    let file = mailbox.ingest(SIMPLE_ATTACHMENT).await;
     mailbox.upgrade_with_failed_job().await;
 
-    for attempt in 1..10 {
-        let job = mailbox.run_job().await;
-        assert_eq!((job.status.as_str(), job.attempt), ("Pending", attempt), "{job:?}");
-    }
+    set_mode(&file, 0o000);
+    mailbox.fail_twelve_times().await;
+
+    set_mode(&file, 0o600);
     let job = mailbox.run_job().await;
-    assert_eq!((job.status.as_str(), job.attempt), ("Failed", 10), "{job:?}");
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", 13), "{job:?}");
+    mailbox.assert_recorded().await;
 }

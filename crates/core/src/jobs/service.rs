@@ -7,7 +7,10 @@ use serde::Serialize;
 
 use crate::{
     Error,
-    jobs::{Enqueueable, JobId, handler::ErasedJobHandler},
+    jobs::{
+        Enqueueable, JobId,
+        handler::{AttemptLimit, ErasedJobHandler},
+    },
     repository::{RepositoryService, read_only_transaction, transaction},
 };
 
@@ -62,8 +65,9 @@ pub trait JobService: Send + Sync {
     fn handler_should_retry(&self, job_type: &str, error: &Error) -> bool;
 
     /// The attempt limit of the handler registered for `job_type`. Returns
-    /// `None` if it has none, or no handler is registered for the type.
-    fn handler_max_attempts(&self, job_type: &str) -> Option<i16>;
+    /// `None` if it sets none, or no handler is registered for the type. The
+    /// limit stored with the job then applies.
+    fn handler_max_attempts(&self, job_type: &str) -> Option<AttemptLimit>;
 }
 
 /// Extension methods on [`JobService`] for typed enqueueing and registration.
@@ -199,7 +203,7 @@ impl JobService for JobServiceImpl {
         handlers.get(job_type).map_or_else(|| error.is_transient(), |h| h.should_retry(error))
     }
 
-    fn handler_max_attempts(&self, job_type: &str) -> Option<i16> {
+    fn handler_max_attempts(&self, job_type: &str) -> Option<AttemptLimit> {
         let handlers = self.handlers.read().expect("handler lock poisoned");
         handlers.get(job_type).and_then(|h| h.max_attempts())
     }
@@ -311,7 +315,7 @@ mod tests {
                 status: crate::jobs::JobStatus::Pending,
                 priority,
                 attempt: 0,
-                max_attempts: 3,
+                max_attempts: Some(3),
                 version: 0,
                 scheduled_at: chrono::Utc::now(),
                 started_at: None,
@@ -345,7 +349,7 @@ mod tests {
                 status: crate::jobs::JobStatus::Pending,
                 priority,
                 attempt: 0,
-                max_attempts: 3,
+                max_attempts: Some(3),
                 version: 0,
                 scheduled_at: chrono::Utc::now() + delay,
                 started_at: None,
@@ -379,7 +383,7 @@ mod tests {
                 status: crate::jobs::JobStatus::Pending,
                 priority,
                 attempt: 0,
-                max_attempts: 3,
+                max_attempts: Some(3),
                 version: 0,
                 scheduled_at: chrono::Utc::now(),
                 started_at: None,
@@ -424,7 +428,7 @@ mod tests {
                 status: crate::jobs::JobStatus::Pending,
                 priority,
                 attempt: 0,
-                max_attempts: 3,
+                max_attempts: Some(3),
                 version: 0,
                 scheduled_at: chrono::Utc::now() + ChronoDuration::minutes(5),
                 started_at: None,

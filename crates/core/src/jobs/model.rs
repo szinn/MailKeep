@@ -18,7 +18,8 @@ pub struct Job {
     pub status: JobStatus,
     pub priority: i16,
     pub attempt: i16,
-    pub max_attempts: i16,
+    /// `None` if there is no limit.
+    pub max_attempts: Option<i16>,
     pub version: i32,
     pub scheduled_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -26,6 +27,14 @@ pub struct Job {
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Job {
+    /// Whether the job may run again after the current attempt.
+    #[must_use]
+    pub fn has_attempts_left(&self) -> bool {
+        self.max_attempts.is_none_or(|max_attempts| self.attempt < max_attempts)
+    }
 }
 
 /// What a job was asked to do and how it went, without what only the worker
