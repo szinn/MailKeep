@@ -11,7 +11,7 @@ use mk_core::{
 use tokio::fs;
 
 use crate::{
-    atomic::atomic_write_all,
+    blob::put_if_absent,
     path::{blob_path, remove_account_root},
 };
 
@@ -29,14 +29,7 @@ impl FilesystemRawStorage {
 #[async_trait]
 impl RawStorageService for FilesystemRawStorage {
     async fn put_if_absent(&self, account_id: AccountId, plaintext: &[u8]) -> Result<ContentHash, Error> {
-        let hash = ContentHash::compute(plaintext);
-        let path = blob_path(&self.root, account_id, &hash);
-        if fs::try_exists(&path).await.map_err(|e| Error::Infrastructure(e.to_string()))? {
-            return Ok(hash);
-        }
-        let ct = self.cipher.encrypt(account_id, plaintext);
-        atomic_write_all(path, ct).await?;
-        Ok(hash)
+        put_if_absent(&self.root, &*self.cipher, account_id, plaintext).await
     }
 
     async fn get(&self, account_id: AccountId, key: &ContentHash) -> Result<Vec<u8>, Error> {

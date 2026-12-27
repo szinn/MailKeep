@@ -102,6 +102,16 @@ mod tests {
     }
 
     #[test]
+    fn encryption_adds_exactly_the_overhead() {
+        for len in [0, 1, 15, 16, 17, 64, 100_000] {
+            let ct = service().encrypt(ACCOUNT_A, &vec![7; len]);
+            assert_eq!(ct.as_bytes().len(), len + Ciphertext::OVERHEAD);
+        }
+        // The format of every stored file.
+        assert_eq!(Ciphertext::OVERHEAD, 28);
+    }
+
+    #[test]
     fn fresh_nonce_per_encrypt_produces_different_ciphertext() {
         let svc = service();
         let plaintext = b"identical input";

@@ -1,3 +1,8 @@
+use chacha20poly1305::{Nonce, Tag};
+
+const NONCE_LEN: usize = size_of::<Nonce>();
+const TAG_LEN: usize = size_of::<Tag>();
+
 /// AEAD ciphertext: layout is `nonce(12) || ct(N) || tag(16)`.
 ///
 /// Storage adapters write `as_bytes()` verbatim. `account_id` is bound at
@@ -7,6 +12,9 @@
 pub struct Ciphertext(Vec<u8>);
 
 impl Ciphertext {
+    /// How many bytes longer than the plaintext the ciphertext is.
+    pub const OVERHEAD: usize = NONCE_LEN + TAG_LEN;
+
     /// Returns the on-disk byte representation.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
@@ -24,21 +32,21 @@ impl Ciphertext {
     }
 
     /// Internal constructor used by `CipherService::encrypt`.
-    pub(crate) fn from_parts(nonce: [u8; 12], mut ct_and_tag: Vec<u8>) -> Self {
-        let mut out = Vec::with_capacity(12 + ct_and_tag.len());
+    pub(crate) fn from_parts(nonce: [u8; NONCE_LEN], mut ct_and_tag: Vec<u8>) -> Self {
+        let mut out = Vec::with_capacity(NONCE_LEN + ct_and_tag.len());
         out.extend_from_slice(&nonce);
         out.append(&mut ct_and_tag);
         Self(out)
     }
 
-    pub(crate) fn nonce(&self) -> Option<&[u8; 12]> {
-        if self.0.len() < 12 {
+    pub(crate) fn nonce(&self) -> Option<&[u8; NONCE_LEN]> {
+        if self.0.len() < NONCE_LEN {
             return None;
         }
-        <&[u8; 12]>::try_from(&self.0[..12]).ok()
+        <&[u8; NONCE_LEN]>::try_from(&self.0[..NONCE_LEN]).ok()
     }
 
     pub(crate) fn ciphertext_and_tag(&self) -> &[u8] {
-        if self.0.len() < 12 { &[] } else { &self.0[12..] }
+        if self.0.len() < NONCE_LEN { &[] } else { &self.0[NONCE_LEN..] }
     }
 }

@@ -757,6 +757,39 @@ async fn an_old_job_for_a_message_recorded_since_adds_no_second_message() {
     assert_eq!((messages[0].id, messages[0].version), (recorded[0].id, recorded[0].version));
 }
 
+/// Empty, or cut off later, as an older version left it on a full disk.
+#[tokio::test]
+async fn a_message_whose_file_was_cut_off_appears_once_it_is_stored_again() {
+    for size in [0, 100] {
+        let mailbox = Mailbox::new().await;
+        let file = mailbox.ingest(SIMPLE_ATTACHMENT).await;
+        std::fs::File::options().write(true).open(&file).unwrap().set_len(size).unwrap();
+        let job = mailbox.run_job().await;
+        assert_eq!((job.attempt, job.error.as_str()), (1, "Decryption failed"), "{job:?}");
+        mailbox
+            .execute("UPDATE jobs SET status = 'Failed', completed_at = updated_at, version = version + 1")
+            .await;
+        assert_eq!(message_count(&mailbox.ctx.repos, mailbox.account_id).await, 0);
+
+        // As when its folder is checked again.
+        mailbox.ingest(SIMPLE_ATTACHMENT).await;
+        let worker = run_core(&mailbox.ctx);
+        wait_for_jobs_drained(&mailbox.ctx.repos).await;
+        worker.abort();
+        let _ = worker.await;
+        mailbox.assert_recorded().await;
+
+        // The old job can read the file now too, and adds no second message.
+        mailbox.execute("DELETE FROM jobs WHERE status = 'Completed'").await;
+        mailbox
+            .execute("UPDATE jobs SET status = 'Pending', completed_at = NULL, version = version + 1")
+            .await;
+        let job = mailbox.run_job().await;
+        assert_eq!((job.status.as_str(), job.attempt), ("Completed", 2), "{job:?}");
+        mailbox.assert_recorded().await;
+    }
+}
+
 /// The job itself still says 3.
 #[tokio::test]
 async fn an_old_job_gets_ten_attempts_after_the_upgrade() {

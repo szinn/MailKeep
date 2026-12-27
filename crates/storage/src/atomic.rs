@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_step_is_reported_and_leaves_nothing() {
+    async fn failed_step_is_reported_and_changes_nothing() {
         for (step, message) in [
             (FailAt::Write(0), "write failed"),
             (FailAt::Write(CONTENT.len() / 2), "write failed"),
@@ -179,6 +179,14 @@ mod tests {
 
             assert!(matches!(&result, Err(Error::Infrastructure(e)) if e == message), "{step:?}: {result:?}");
             assert!(names(&dir).is_empty(), "{step:?}: {:?}", names(&dir));
+
+            let path = dir.path().join("a.bin");
+            fs::write(&path, "cut off").unwrap();
+
+            write_in_background(step, path.clone(), content()).await.unwrap_err();
+
+            assert_eq!(names(&dir), ["a.bin"], "{step:?}");
+            assert_eq!(fs::read(path).unwrap(), b"cut off", "{step:?}");
         }
     }
 
@@ -297,9 +305,10 @@ mod tests {
     fn call_dropped_halfway_still_finishes_the_file() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("a.bin");
+        // Dropped after `release`, or a failure here would wait forever.
+        let runtime = Runtime::new().unwrap();
         let (reached, halfway) = mpsc::channel();
         let (release, released) = mpsc::channel();
-        let runtime = Runtime::new().unwrap();
 
         let call = runtime.spawn(write_in_background(Halfway { reached, released }, path.clone(), content()));
         halfway.recv().unwrap();

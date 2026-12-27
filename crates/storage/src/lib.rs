@@ -7,6 +7,7 @@
 
 mod atomic;
 mod attachment;
+mod blob;
 mod error;
 mod path;
 mod raw;

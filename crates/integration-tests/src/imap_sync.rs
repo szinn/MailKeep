@@ -29,7 +29,12 @@
 //! Compiled only under the `greenmail` feature and `#[ignore]`d, so the default
 //! `sqlite` run never touches them. Run with `just imap-integration-tests`.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use chrono::Utc;
 use mk_core::{
@@ -44,7 +49,7 @@ use mk_core::{
 };
 use mk_database::create_repository_service;
 use mk_imap::ImapAdapter;
-use sea_orm::Database;
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
 use secrecy::SecretString;
 use tempfile::TempDir;
 
@@ -61,12 +66,18 @@ use crate::{
 /// Build the real core pipeline (sqlite::memory: DB + encrypted tempdir storage
 /// + parser handlers) behind a `TestContext`. Mirrors `ingest.rs::setup_fs`.
 async fn setup_pipeline() -> TestContext {
+    let (ctx, _db, dir) = setup_parts().await;
+    TestContext::new(ctx.services, ctx.repos, dir)
+}
+
+/// The same, for a test that also needs the database and the storage folder.
+async fn setup_parts() -> (TestContext, DatabaseConnection, TempDir) {
     let dir = TempDir::new().unwrap();
     let cipher = test_cipher_service();
     let storage = mk_storage::create_filesystem_storage(dir.path(), cipher.clone()).await.unwrap();
 
     let db = Database::connect("sqlite::memory:").await.unwrap();
-    let repository_service = create_repository_service(db).await.unwrap();
+    let repository_service = create_repository_service(db.clone()).await.unwrap();
 
     let core = mk_core::create_services(
         default_external_services_builder()
@@ -81,7 +92,7 @@ async fn setup_pipeline() -> TestContext {
 
     mk_parser::register_handlers(&core);
 
-    TestContext::new(core, repository_service, dir)
+    (TestContext::new(core, repository_service, ()), db, dir)
 }
 
 /// Build the system-under-test adapter from the real pipeline services with the
@@ -215,6 +226,19 @@ async fn folder_row(repos: &Arc<RepositoryService>, account_id: AccountId, folde
     .await
     .unwrap()
     .expect("folder row exists")
+}
+
+/// Poll the folder's row until `pred` holds, or panic.
+async fn wait_for_folder(ctx: &TestContext, account_id: AccountId, folder_id: FolderId, label: &str, pred: impl Fn(&Folder) -> bool) -> Folder {
+    let deadline = tokio::time::Instant::now() + ACCOUNT_TIMEOUT;
+    loop {
+        let row = folder_row(&ctx.repos, account_id, folder_id).await;
+        if pred(&row) {
+            return row;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "waited too long for {label}; last = {row:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Poll the live `SyncStatus` until `pred` holds, or panic after `timeout`.
@@ -588,16 +612,71 @@ async fn mail_skipped_by_earlier_versions_is_fetched() {
     for msg in &msgs {
         assert!(location_exists(&ctx.repos, msg.id, inbox.id).await, "message {} located in INBOX", msg.id);
     }
-    let deadline = tokio::time::Instant::now() + ACCOUNT_TIMEOUT;
-    let row = loop {
-        let row = folder_row(&ctx.repos, account_id, inbox.id).await;
-        if !row.needs_check {
-            break row;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "the check never finished");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let row = wait_for_folder(&ctx, account_id, inbox.id, "the check to finish", |row| !row.needs_check).await;
     assert_eq!((row.uidvalidity, row.last_uid), (Some(uidvalidity), 3), "the position doesn't move");
+
+    adapter.stop_account(account_id).await.unwrap();
+    core.abort();
+    let _ = core.await;
+}
+
+/// All files in `dir` and the folders below it.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let paths = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
+    paths.flat_map(|path| if path.is_dir() { files(&path) } else { vec![path] }).collect()
+}
+
+/// An older version stored one message empty and one cut off, on a full disk.
+/// Their jobs failed, but the position is past them.
+#[tokio::test]
+#[ignore = "needs a docker/colima daemon — run via `just imap-integration-tests`"]
+async fn messages_whose_files_were_cut_off_appear_after_the_folder_check() {
+    let gm = Greenmail::start().await;
+    let mut control = Control::connect(&gm).await.unwrap();
+    for i in 0..3 {
+        control.append("INBOX", &format!("stored message {i}")).await.unwrap();
+    }
+    let _ = control.logout().await;
+
+    let (ctx, db, dir) = setup_parts().await;
+    let user = make_user(&ctx).await;
+    let account_id = make_account(&ctx, user.id, gm.server()).await;
+    let inbox = make_inbox(&ctx, account_id, false).await;
+    let adapter = make_adapter(&ctx, Duration::from_secs(1));
+
+    // Without the worker, the files can be cut off before any job runs.
+    adapter.start_account(account_id, params_for(gm.server(), &[&inbox])).await.unwrap();
+    wait_for_folder(&ctx, account_id, inbox.id, "the first sync", |row| row.last_uid == 3).await;
+    adapter.stop_account(account_id).await.unwrap();
+    let files = files(&dir.path().join("raw"));
+    assert_eq!(files.len(), 3);
+    for (file, size) in files.iter().zip([0, 40]) {
+        File::options().write(true).open(file).unwrap().set_len(size).unwrap();
+    }
+
+    let core = run_core(&ctx);
+    let failed = "SELECT id FROM jobs WHERE status = 'Pending' AND attempt = 1 AND error_message = 'Decryption failed'";
+    let deadline = tokio::time::Instant::now() + ACCOUNT_TIMEOUT;
+    while db.query_all_raw(Statement::from_string(DbBackend::Sqlite, failed)).await.unwrap().len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "the jobs never failed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    wait_for_messages(&ctx.repos, account_id, 1, ACCOUNT_TIMEOUT).await;
+    db.execute_unprepared("UPDATE jobs SET status = 'Failed', completed_at = updated_at, version = version + 1 WHERE status = 'Pending'")
+        .await
+        .unwrap();
+    assert_eq!(message_count(&ctx.repos, account_id).await, 1);
+
+    ctx.services.folder_service.set_needs_check(inbox.id, true).await.unwrap();
+    adapter.start_account(account_id, params_for(gm.server(), &[&inbox])).await.unwrap();
+
+    let msgs = wait_for_messages(&ctx.repos, account_id, 3, ACCOUNT_TIMEOUT).await;
+    assert_eq!(msgs.len(), 3);
+    for msg in &msgs {
+        assert_ciphertext_on_disk(&ctx, account_id, msg).await;
+        assert!(location_exists(&ctx.repos, msg.id, inbox.id).await, "message {} located in INBOX", msg.id);
+    }
+    wait_for_folder(&ctx, account_id, inbox.id, "the check to finish", |row| !row.needs_check).await;
 
     adapter.stop_account(account_id).await.unwrap();
     core.abort();
