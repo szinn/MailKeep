@@ -166,10 +166,7 @@ impl JobRepository for JobRepositoryAdapter {
             .map_err(handle_dberr)?;
 
         if result.rows_affected != 1 {
-            return Err(Error::Infrastructure(format!(
-                "complete({}) affected {} rows — version conflict or row missing",
-                job.id, result.rows_affected
-            )));
+            return Err(Error::RepositoryError(RepositoryError::Conflict));
         }
 
         let updated = prelude::Jobs::find_by_id(job.id)
@@ -204,10 +201,7 @@ impl JobRepository for JobRepositoryAdapter {
                 .map_err(handle_dberr)?;
 
             if result.rows_affected != 1 {
-                return Err(Error::Infrastructure(format!(
-                    "fail({}) affected {} rows — version conflict or row missing",
-                    job.id, result.rows_affected
-                )));
+                return Err(Error::RepositoryError(RepositoryError::Conflict));
             }
         } else {
             let result = prelude::Jobs::update_many()
@@ -223,10 +217,7 @@ impl JobRepository for JobRepositoryAdapter {
                 .map_err(handle_dberr)?;
 
             if result.rows_affected != 1 {
-                return Err(Error::Infrastructure(format!(
-                    "fail({}) affected {} rows — version conflict or row missing",
-                    job.id, result.rows_affected
-                )));
+                return Err(Error::RepositoryError(RepositoryError::Conflict));
             }
         }
 
@@ -256,10 +247,7 @@ impl JobRepository for JobRepositoryAdapter {
             .map_err(handle_dberr)?;
 
         if result.rows_affected != 1 {
-            return Err(Error::Infrastructure(format!(
-                "fail_terminal({}) affected {} rows — version conflict or row missing",
-                job.id, result.rows_affected
-            )));
+            return Err(Error::RepositoryError(RepositoryError::Conflict));
         }
 
         let updated = prelude::Jobs::find_by_id(job.id)
@@ -372,7 +360,7 @@ impl JobRepository for JobRepositoryAdapter {
 mod tests {
     use std::sync::Arc;
 
-    use mk_core::{Error, jobs::JobStatus, repository::RepositoryService};
+    use mk_core::{Error, RepositoryError, jobs::JobStatus, repository::RepositoryService};
     use sea_orm::{ColumnTrait, Database, EntityTrait, QueryFilter, sea_query::Expr};
 
     use crate::{create_repository_service, entities::jobs, transaction::TransactionImpl};
@@ -587,6 +575,43 @@ mod tests {
         let failed = svc.job_repository().fail(&*tx, claimed, "fatal error".to_owned()).await.unwrap();
         assert_eq!(failed.status, JobStatus::Failed);
         assert_eq!(failed.error_message.as_deref(), Some("fatal error"));
+    }
+
+    #[tokio::test]
+    async fn saving_the_result_of_a_changed_or_missing_job_is_a_conflict() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.job_repository();
+        repo.enqueue_raw(&*tx, "test_job", serde_json::json!({}), 0).await.unwrap();
+        let outdated = repo.claim_next(&*tx).await.unwrap().unwrap();
+        let mut exhausted = outdated.clone();
+        exhausted.attempt = exhausted.max_attempts;
+        repo.reset_running_to_pending(&*tx).await.unwrap();
+        let changed = repo.claim_next(&*tx).await.unwrap().unwrap();
+
+        for missing in [false, true] {
+            if missing {
+                let db_tx = TransactionImpl::get_db_transaction(&*tx).unwrap();
+                jobs::Entity::delete_by_id(changed.id).exec(db_tx).await.unwrap();
+            }
+            let results = [
+                repo.complete(&*tx, outdated.clone()).await,
+                repo.fail(&*tx, outdated.clone(), "boom".into()).await,
+                repo.fail(&*tx, exhausted.clone(), "boom".into()).await,
+                repo.fail_terminal(&*tx, outdated.clone(), "boom".into()).await,
+            ];
+            for result in results {
+                assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Conflict))), "{result:?}");
+            }
+            if !missing {
+                let job = jobs::Entity::find_by_id(changed.id)
+                    .one(TransactionImpl::get_db_transaction(&*tx).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((job.version, job.error_message), (changed.version, None));
+            }
+        }
     }
 
     // ─── reset_running_to_pending

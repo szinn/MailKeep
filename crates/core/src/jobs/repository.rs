@@ -30,6 +30,12 @@ pub trait JobRepository: Send + Sync {
     /// is empty.
     async fn claim_next(&self, transaction: &dyn Transaction) -> Result<Option<Job>, Error>;
 
+    /// Mark a job as completed.
+    ///
+    /// This, [`Self::fail`] and [`Self::fail_terminal`] return
+    /// `Error::RepositoryError(RepositoryError::Conflict)` if the job was
+    /// changed or deleted since `job` was read, and only then. Any other error
+    /// is worth another try.
     async fn complete(&self, transaction: &dyn Transaction, job: Job) -> Result<Job, Error>;
 
     /// Mark a job as failed. If `attempt < max_attempts`, reschedules with

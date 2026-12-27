@@ -17,7 +17,7 @@ pub mod types;
 pub mod unreadable;
 pub mod user;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use derive_builder::Builder;
 pub use error::{Error, ErrorKind, LeftoverRefusal, RepositoryError};
@@ -159,13 +159,24 @@ pub fn register_handlers(core: &Arc<CoreServices>) {
 
 pub struct CoreSubsystem {
     core: Arc<CoreServices>,
+    job_retry_pause: Duration,
+}
+
+#[cfg(feature = "test-support")]
+impl CoreSubsystem {
+    /// Changes how long the job workers wait after a database error.
+    #[must_use]
+    pub fn with_job_retry_pause(mut self, pause: Duration) -> Self {
+        self.job_retry_pause = pause;
+        self
+    }
 }
 
 impl IntoSubsystem<Error> for CoreSubsystem {
     async fn run(self, subsys: &mut SubsystemHandle) -> Result<(), Error> {
         tracing::info!("CoreSubsystem starting...");
 
-        let jobs = create_job_worker_subsystem(&self.core);
+        let jobs = create_job_worker_subsystem(&self.core, self.job_retry_pause);
 
         subsys.start(SubsystemBuilder::new("Jobs", jobs.into_subsystem()));
 
@@ -178,5 +189,8 @@ impl IntoSubsystem<Error> for CoreSubsystem {
 
 #[must_use]
 pub fn create_core_subsystem(core: &Arc<CoreServices>) -> CoreSubsystem {
-    CoreSubsystem { core: core.clone() }
+    CoreSubsystem {
+        core: core.clone(),
+        job_retry_pause: jobs::RETRY_PAUSE,
+    }
 }

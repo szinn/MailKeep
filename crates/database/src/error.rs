@@ -131,7 +131,9 @@ pub fn handle_dberr(error: DbErr) -> RepositoryError {
             pg_error_codes::READ_ONLY_SQL_TRANSACTION => RepositoryError::ReadOnly,
             pg_error_codes::UNIQUE_VIOLATION => RepositoryError::Constraint(db_err.message().to_string()),
             pg_error_codes::FOREIGN_KEY_VIOLATION => RepositoryError::Constraint(format!("Foreign key violation: {}", db_err.message())),
-            pg_error_codes::SERIALIZATION_FAILURE => RepositoryError::Conflict,
+            // Worth a retry, unlike a `Conflict`, which means an outdated
+            // version.
+            pg_error_codes::SERIALIZATION_FAILURE => RepositoryError::Busy(db_err.message().to_string()),
             pg_error_codes::QUERY_CANCELED => {
                 tracing::warn!(error = %error, "Query canceled");
                 RepositoryError::QueryCanceled
@@ -169,12 +171,51 @@ pub fn handle_dberr(error: DbErr) -> RepositoryError {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::Permissions, os::unix::fs::PermissionsExt, time::Duration};
+    use std::{borrow::Cow, error::Error as StdError, fs::Permissions, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
     use sea_orm::{ConnectOptions, ConnectionTrait, Database};
     use sqlx::sqlite::SqliteSynchronous;
 
     use super::*;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("could not serialize access")]
+    struct SerializationFailure;
+
+    impl sqlx::error::DatabaseError for SerializationFailure {
+        fn message(&self) -> &'static str {
+            "could not serialize access"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(pg_error_codes::SERIALIZATION_FAILURE.into())
+        }
+
+        fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn StdError + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    /// The job worker drops a job's result on a conflict, but this is worth a
+    /// retry.
+    #[test]
+    fn a_serialization_failure_is_busy_and_not_a_conflict() {
+        let cause = sqlx::Error::Database(Box::new(SerializationFailure));
+        let error = handle_dberr(DbErr::Query(RuntimeErr::SqlxError(Arc::new(cause))));
+        assert!(matches!(error, RepositoryError::Busy(_)), "{error:?}");
+    }
 
     #[tokio::test]
     async fn a_database_that_is_locked_while_it_is_opened_is_busy() {

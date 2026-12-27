@@ -3,10 +3,13 @@ use std::{sync::Arc, time::Duration};
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle};
 
 use crate::{
-    CoreServices, Error,
+    CoreServices, Error, RepositoryError,
     jobs::{Job, JobRepository, JobService},
     repository::{Repository, transaction},
 };
+
+/// How long a worker waits after a database error before it tries again.
+pub(crate) const RETRY_PAUSE: Duration = Duration::from_secs(10);
 
 /// What becomes of a failed job.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +38,7 @@ pub(crate) struct JobWorker {
     repository: Arc<dyn Repository>,
     job_repo: Arc<dyn JobRepository>,
     poll_interval: Duration,
+    retry_pause: Duration,
     notify: Arc<tokio::sync::Notify>,
 }
 
@@ -44,6 +48,7 @@ impl JobWorker {
         repository: Arc<dyn Repository>,
         job_repo: Arc<dyn JobRepository>,
         poll_interval: Duration,
+        retry_pause: Duration,
         notify: Arc<tokio::sync::Notify>,
     ) -> Self {
         Self {
@@ -51,22 +56,73 @@ impl JobWorker {
             repository,
             job_repo,
             poll_interval,
+            retry_pause,
             notify,
+        }
+    }
+}
+
+/// How a job ended, as it is saved.
+#[derive(Clone)]
+enum JobResult {
+    Completed,
+    Failed { message: String, retryable: bool },
+}
+
+impl JobWorker {
+    /// Saves a job's result. Tries at least once, and after any error waits and
+    /// tries again until shutdown is requested. Returns whether it was saved.
+    async fn save_result(&self, subsys: &SubsystemHandle, job: &Job, result: &JobResult) -> bool {
+        let action = match result {
+            JobResult::Completed => "complete",
+            JobResult::Failed { .. } => "fail",
+        };
+        loop {
+            match self.try_save_result(job.clone(), result.clone()).await {
+                Ok(_) => return true,
+                // Or an earlier try worked although it reported an error.
+                Err(Error::RepositoryError(RepositoryError::Conflict)) => {
+                    tracing::warn!(job_type = job.job_type, job_id = job.id, "job was changed elsewhere; its result was dropped");
+                    return false;
+                }
+                Err(e) => self.pause_after_error(subsys, action, &e).await,
+            }
+            if subsys.is_shutdown_requested() {
+                return false;
+            }
+        }
+    }
+
+    async fn try_save_result(&self, job: Job, result: JobResult) -> Result<Job, Error> {
+        let job_repo = self.job_repo.clone();
+        transaction(&*self.repository, |tx| {
+            Box::pin(async move {
+                match result {
+                    JobResult::Completed => job_repo.complete(tx, job).await,
+                    JobResult::Failed { message, retryable: true } => job_repo.fail(tx, job, message).await,
+                    JobResult::Failed { message, retryable: false } => job_repo.fail_terminal(tx, job, message).await,
+                }
+            })
+        })
+        .await
+    }
+
+    /// Waits before a database action is tried again. Ends at once when
+    /// shutdown is requested.
+    async fn pause_after_error(&self, subsys: &SubsystemHandle, action: &str, error: &Error) {
+        tracing::warn!("DB unavailable in worker ({action}), pausing {:?}: {error}", self.retry_pause);
+        tokio::select! {
+            () = subsys.on_shutdown_requested() => {}
+            () = tokio::time::sleep(self.retry_pause) => {}
         }
     }
 }
 
 impl IntoSubsystem<Error> for JobWorker {
     async fn run(self, subsys: &mut SubsystemHandle) -> Result<(), Error> {
-        let job_repo = self.job_repo;
-        let repository = self.repository;
-        let job_service = self.job_service;
-        let poll_interval = self.poll_interval;
-        let notify = self.notify;
-
         loop {
             // Top-of-loop shutdown check — covers shutdown firing while
-            // no work is happening between claim attempts.
+            // no work is happening between claim attempts, or during a pause.
             if subsys.is_shutdown_requested() {
                 tracing::info!("JobWorker shutting down...");
                 break;
@@ -76,31 +132,24 @@ impl IntoSubsystem<Error> for JobWorker {
             // Any notify_waiters() fired between enable() and the await
             // in the None-branch below is delivered to this pinned future,
             // closing the edge-trigger race window of notify_waiters().
-            let notified = notify.notified();
+            let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
             // Try to claim a job.
             let claimed = {
-                let job_repo = job_repo.clone();
-                match transaction(&*repository, |tx| Box::pin(async move { job_repo.claim_next(tx).await })).await {
+                let job_repo = self.job_repo.clone();
+                match transaction(&*self.repository, |tx| Box::pin(async move { job_repo.claim_next(tx).await })).await {
                     Ok(j) => j,
                     Err(e) if e.is_transient() => {
-                        tracing::warn!("DB unavailable in worker (claim_next), pausing 10s: {e}");
-                        tokio::select! {
-                            () = subsys.on_shutdown_requested() => {
-                                tracing::info!("JobWorker shutting down...");
-                                break;
-                            }
-                            () = tokio::time::sleep(Duration::from_secs(10)) => {}
-                        }
+                        self.pause_after_error(subsys, "claim_next", &e).await;
                         continue;
                     }
                     Err(e) => return Err(e),
                 }
             };
 
-            let Some(job) = claimed else {
+            let Some(mut job) = claimed else {
                 // No work right now — wait for shutdown, OR an enqueue wake
                 // (possibly already delivered to `notified` above), OR the
                 // fallback poll heartbeat.
@@ -110,79 +159,36 @@ impl IntoSubsystem<Error> for JobWorker {
                         break;
                     }
                     () = notified => {}
-                    () = tokio::time::sleep(poll_interval) => {}
+                    () = tokio::time::sleep(self.poll_interval) => {}
                 }
                 continue;
             };
 
-            // Dispatch the job's handler, then commit success/failure.
+            // Dispatch the job's handler, then save success/failure.
             let job_type = job.job_type.clone();
-            let payload = job.payload.clone();
             let job_id = job.id;
             let started = std::time::Instant::now();
 
-            match job_service.dispatch(&job_type, payload).await {
+            match self.job_service.dispatch(&job_type, job.payload.clone()).await {
                 Ok(()) => {
-                    let job_repo = job_repo.clone();
-                    match transaction(&*repository, |tx| {
-                        let job = job.clone();
-                        Box::pin(async move { job_repo.complete(tx, job).await })
-                    })
-                    .await
-                    {
-                        Ok(_) => {
-                            let elapsed_ms = started.elapsed().as_millis() as u64;
-                            if job_service.handler_quiet(&job_type) {
-                                tracing::debug!(job_type, job_id, elapsed_ms, "job completed");
-                            } else {
-                                tracing::info!(job_type, job_id, elapsed_ms, "job completed");
-                            }
+                    // Without the time it takes to save, which can be hours.
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    if self.save_result(subsys, &job, &JobResult::Completed).await {
+                        if self.job_service.handler_quiet(&job_type) {
+                            tracing::debug!(job_type, job_id, elapsed_ms, "job completed");
+                        } else {
+                            tracing::info!(job_type, job_id, elapsed_ms, "job completed");
                         }
-                        Err(e) if e.is_transient() => {
-                            tracing::warn!("DB unavailable in worker (complete), pausing 10s: {e}");
-                            tokio::select! {
-                                () = subsys.on_shutdown_requested() => {
-                                    tracing::info!("JobWorker shutting down...");
-                                    break;
-                                }
-                                () = tokio::time::sleep(Duration::from_secs(10)) => {}
-                            }
-                        }
-                        Err(e) => return Err(e),
                     }
                 }
                 Err(e) => {
-                    let mut job = job;
-                    let RetryDecision { retryable, terminal } = apply_retry_policy(&*job_service, &mut job, &e);
+                    let RetryDecision { retryable, terminal } = apply_retry_policy(&*self.job_service, &mut job, &e);
                     tracing::error!(job_type, job_id, error = %e, terminal, "job handler failed");
-                    let msg = e.to_string();
-                    let job_repo = job_repo.clone();
-                    match transaction(&*repository, |tx| {
-                        let job = job.clone();
-                        let msg = msg.clone();
-                        Box::pin(async move {
-                            if retryable {
-                                job_repo.fail(tx, job, msg).await
-                            } else {
-                                job_repo.fail_terminal(tx, job, msg).await
-                            }
-                        })
-                    })
-                    .await
-                    {
-                        Ok(_) => {}
-                        Err(e) if e.is_transient() => {
-                            tracing::warn!("DB unavailable in worker (fail), pausing 10s: {e}");
-                            tokio::select! {
-                                () = subsys.on_shutdown_requested() => {
-                                    tracing::info!("JobWorker shutting down...");
-                                    break;
-                                }
-                                () = tokio::time::sleep(Duration::from_secs(10)) => {}
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
+                    let result = JobResult::Failed {
+                        message: e.to_string(),
+                        retryable,
+                    };
+                    self.save_result(subsys, &job, &result).await;
                 }
             }
             // Loop back immediately — no inter-job sleep.
@@ -197,6 +203,7 @@ pub(crate) struct JobWorkerSubsystem {
     job_service: Arc<dyn JobService>,
     job_repo: Arc<dyn JobRepository>,
     repository: Arc<dyn Repository>,
+    retry_pause: Duration,
     notify: Arc<tokio::sync::Notify>,
 }
 
@@ -224,6 +231,7 @@ impl IntoSubsystem<Error> for JobWorkerSubsystem {
                 self.repository.clone(),
                 self.job_repo.clone(),
                 Duration::from_secs(5),
+                self.retry_pause,
                 self.notify.clone(),
             );
             subsys.start(SubsystemBuilder::new(format!("job-worker-{i}"), worker.into_subsystem()));
@@ -236,25 +244,34 @@ impl IntoSubsystem<Error> for JobWorkerSubsystem {
     }
 }
 
-pub(crate) fn create_job_worker_subsystem(core: &Arc<CoreServices>) -> JobWorkerSubsystem {
+pub(crate) fn create_job_worker_subsystem(core: &Arc<CoreServices>, retry_pause: Duration) -> JobWorkerSubsystem {
     let concurrency = core.job_concurrency.max(1);
     JobWorkerSubsystem {
         concurrency,
         job_service: core.job_service.clone(),
         job_repo: core.repository_service.job_repository().clone(),
         repository: core.repository_service.repository().clone(),
+        retry_pause,
         notify: core.wake_notify.clone(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
-    use super::{RetryDecision, apply_retry_policy};
+    use tokio::sync::Notify;
+    use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle, Toplevel};
+
+    use super::{JobWorker, RetryDecision, apply_retry_policy};
     use crate::{
         Error, RepositoryError,
-        jobs::{Job, JobHandler, JobService, JobServiceExt, JobStatus, create_job_service},
+        jobs::{Job, JobHandler, JobService, JobServiceExt, JobStatus, create_job_service, repository::MockJobRepository},
+        repository::testing::make_mock_repo,
     };
 
     struct DefaultPolicyHandler;
@@ -413,5 +430,165 @@ mod tests {
     fn infrastructure_error_is_not_transient() {
         let e = Error::Infrastructure("bad query".into());
         assert!(!e.is_transient(), "infrastructure error must not be transient");
+    }
+
+    // ─── Saving a result ─────────────────────────────────────────────────────
+
+    /// The warnings of this module, each with its fields.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    struct Line(String);
+
+    impl tracing::field::Visit for Line {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.insert_str(0, &format!("{value:?}"));
+            } else {
+                self.0 = format!("{} {field}={value:?}", self.0);
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target().starts_with("mk_core::jobs::worker") && *metadata.level() == tracing::Level::WARN
+        }
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Runs one job whose handler returns `result`, until the worker looks for
+    /// the next job. Saving returns each of `errors` in turn, then works.
+    /// Returns the save function called each time, and the warnings.
+    async fn save_with_errors(result: Result<(), Error>, errors: Vec<RepositoryError>) -> (Vec<&'static str>, Vec<String>) {
+        let warnings = Warnings::default();
+        let _guard = tracing::subscriber::set_default(warnings.clone());
+
+        let calls = Arc::new(Mutex::new(vec![]));
+        let errors = Arc::new(Mutex::new(VecDeque::from(errors)));
+        let save = |name: &'static str| {
+            let (calls, errors) = (calls.clone(), errors.clone());
+            move |job: Job| {
+                calls.lock().unwrap().push(name);
+                let error = errors.lock().unwrap().pop_front();
+                Box::pin(std::future::ready(error.map_or(Ok(job), |e| Err(e.into()))))
+            }
+        };
+        let (complete, fail, fail_terminal) = (save("complete"), save("fail"), save("fail_terminal"));
+
+        let next_claim = Arc::new(Notify::new());
+        let mut jobs = MockJobRepository::new();
+        let mut job = Some(claimed_job("test.default_policy", 1));
+        let claimed_again = next_claim.clone();
+        jobs.expect_claim_next().returning(move |_| {
+            let job = job.take();
+            if job.is_none() {
+                claimed_again.notify_one();
+            }
+            Box::pin(std::future::ready(Ok(job)))
+        });
+        jobs.expect_complete().returning(move |_, job| complete(job));
+        jobs.expect_fail().returning(move |_, job, _| fail(job));
+        jobs.expect_fail_terminal().returning(move |_, job, _| fail_terminal(job));
+
+        let mut service = crate::jobs::service::MockJobService::new();
+        service
+            .expect_dispatch()
+            .times(1)
+            .returning(move |_, _| Box::pin(std::future::ready(result.clone())));
+        service.expect_handler_quiet().return_const(false);
+        service.expect_handler_max_attempts().return_const(None);
+        service.expect_handler_should_retry().returning(|_, error| error.is_transient());
+
+        let worker = JobWorker::new(
+            Arc::new(service),
+            Arc::new(make_mock_repo()),
+            Arc::new(jobs),
+            Duration::from_secs(60),
+            Duration::from_millis(1),
+            Arc::new(Notify::new()),
+        );
+        let server = Toplevel::new(async move |s: &mut SubsystemHandle| {
+            s.start(SubsystemBuilder::new("worker", worker.into_subsystem()));
+            tokio::select! {
+                () = next_claim.notified() => s.request_shutdown(),
+                () = s.on_shutdown_requested() => {}
+            }
+        })
+        .handle_shutdown_requests(Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the worker must go on")
+            .expect("the worker must not stop the server");
+
+        let calls = calls.lock().unwrap().clone();
+        let warnings = warnings.0.lock().unwrap().clone();
+        (calls, warnings)
+    }
+
+    /// Each way a job can end, with the function that saves it and the name
+    /// that function has in the log.
+    fn results() -> [(Result<(), Error>, &'static str, &'static str); 3] {
+        [
+            (Ok(()), "complete", "complete"),
+            (Err(transient()), "fail", "fail"),
+            (Err(permanent()), "fail_terminal", "fail"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_result_is_saved_again_after_any_error() {
+        let errors = vec![
+            RepositoryError::Busy("locked".into()),
+            RepositoryError::Connection("gone".into()),
+            RepositoryError::Database("disk full".into()),
+            RepositoryError::ReadOnly,
+            RepositoryError::Constraint("broken".into()),
+            RepositoryError::NotFound,
+            RepositoryError::QueryCanceled,
+        ];
+        for (result, function, logged) in results() {
+            let expected: Vec<_> = errors
+                .iter()
+                .map(|e| format!("DB unavailable in worker ({logged}), pausing 1ms: {e}"))
+                .collect();
+
+            let (calls, warnings) = save_with_errors(result, errors.clone()).await;
+
+            assert_eq!(calls, vec![function; errors.len() + 1]);
+            assert_eq!(warnings, expected);
+        }
+    }
+
+    /// Also when the first try worked although it reported an error.
+    #[tokio::test]
+    async fn the_result_of_a_job_changed_elsewhere_is_dropped() {
+        const DROPPED: &str = "job was changed elsewhere; its result was dropped job_type=\"test.default_policy\" job_id=1";
+        for (result, function, logged) in results() {
+            let (calls, warnings) = save_with_errors(result.clone(), vec![RepositoryError::Conflict]).await;
+            assert_eq!((calls, warnings), (vec![function], vec![DROPPED.to_owned()]));
+
+            let errors = vec![RepositoryError::Database("no reply".into()), RepositoryError::Conflict];
+            let (calls, warnings) = save_with_errors(result, errors).await;
+            let paused = format!("DB unavailable in worker ({logged}), pausing 1ms: Database error: no reply");
+            assert_eq!((calls, warnings), (vec![function; 2], vec![paused, DROPPED.to_owned()]));
+        }
     }
 }

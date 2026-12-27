@@ -9,7 +9,7 @@ pub use model::{Job, JobId, JobRecord, JobStatus};
 pub use priority::{PRIORITY_HEALTH, PRIORITY_INGEST, PRIORITY_NORMAL, PRIORITY_USER};
 pub use repository::{Enqueueable, JobRepository, JobRepositoryExt};
 pub use service::{JobService, JobServiceExt, create_job_service};
-pub(crate) use worker::create_job_worker_subsystem;
+pub(crate) use worker::{RETRY_PAUSE, create_job_worker_subsystem};
 
 pub mod priority {
     /// Periodic health checks.

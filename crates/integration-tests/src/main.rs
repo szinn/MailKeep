@@ -5,6 +5,9 @@ mod context;
 mod sqlite;
 
 #[cfg(feature = "sqlite")]
+mod job_results;
+
+#[cfg(feature = "sqlite")]
 mod jobs;
 
 #[cfg(feature = "sqlite")]
