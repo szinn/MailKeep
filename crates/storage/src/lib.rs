@@ -86,8 +86,10 @@ async fn probe_writable(dir: &Path) -> Result<(), StorageInitError> {
 mod tests {
     use mk_core::{Error, crypto::create_cipher_service, types::ContentHash};
     use tempfile::TempDir;
+    use tokio::sync::Barrier;
 
     use super::*;
+    use crate::path::blob_path;
 
     const ACCOUNT_A: u64 = 100;
     const ACCOUNT_B: u64 = 200;
@@ -167,6 +169,81 @@ mod tests {
         let h1 = storage.raw_storage_service.put_if_absent(ACCOUNT_A, plaintext).await.unwrap();
         let h2 = storage.raw_storage_service.put_if_absent(ACCOUNT_A, plaintext).await.unwrap();
         assert_eq!(h1, h2);
+    }
+
+    /// Forces what the INBOX task and the task for the other folders can do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_writers_of_one_content_all_succeed() {
+        let dir = TempDir::new().unwrap();
+        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+
+        for round in 0..10 {
+            let plaintext: Arc<[u8]> = vec![round; 3_000_000].into();
+            let start = Arc::new(Barrier::new(4));
+            let writers: Vec<_> = (0..4)
+                .map(|_| {
+                    let (service, plaintext, start) = (storage.raw_storage_service.clone(), plaintext.clone(), start.clone());
+                    tokio::spawn(async move {
+                        start.wait().await;
+                        let hash = service.put_if_absent(ACCOUNT_A, &plaintext).await.unwrap();
+                        assert!(service.get(ACCOUNT_A, &hash).await.unwrap() == *plaintext, "readable at once");
+                        hash
+                    })
+                })
+                .collect();
+            for writer in writers {
+                assert_eq!(writer.await.unwrap(), ContentHash::compute(&plaintext));
+            }
+
+            let blob = blob_path(&dir.path().join("raw"), ACCOUNT_A, &ContentHash::compute(&plaintext));
+            let names: Vec<_> = std::fs::read_dir(blob.parent().unwrap()).unwrap().map(|entry| entry.unwrap().path()).collect();
+            assert_eq!(names, [blob]);
+        }
+    }
+
+    /// Puts something that isn't a folder where the innermost folder for
+    /// `plaintext` belongs.
+    #[cfg(unix)]
+    async fn block_folder(root: &Path, plaintext: &[u8], with_link: bool) {
+        let path = blob_path(root, ACCOUNT_A, &ContentHash::compute(plaintext));
+        let folder = path.parent().unwrap();
+        fs::create_dir_all(folder.parent().unwrap()).await.unwrap();
+        if with_link {
+            fs::symlink("missing", folder).await.unwrap();
+        } else {
+            fs::write(folder, "a file").await.unwrap();
+        }
+    }
+
+    // A plain file already fails the check whether the content exists. A link
+    // that leads nowhere passes it, so only the write can fail.
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_put_is_reported_for_messages() {
+        for with_link in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+            block_folder(&dir.path().join("raw"), b"hello", with_link).await;
+
+            let result = storage.raw_storage_service.put_if_absent(ACCOUNT_A, b"hello").await;
+
+            assert!(matches!(result, Err(Error::Infrastructure(_))), "link: {with_link}, {result:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_put_is_reported_for_attachments() {
+        for with_link in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+            block_folder(&dir.path().join("attachments"), b"hello", with_link).await;
+
+            let result = storage.attachment_storage_service.put_if_absent(ACCOUNT_A, b"hello").await;
+
+            assert!(matches!(result, Err(Error::Infrastructure(_))), "link: {with_link}, {result:?}");
+        }
     }
 
     #[tokio::test]

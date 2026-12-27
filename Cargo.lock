@@ -4780,6 +4780,7 @@ version = "0.1.15"
 dependencies = [
  "async-trait",
  "mk-core",
+ "rand 0.10.5",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

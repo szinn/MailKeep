@@ -9,7 +9,7 @@ use tokio::task;
 
 /// Atomic durable write protocol:
 ///
-/// 1. open `.<name>.tmp` next to `path`, write all bytes
+/// 1. create `.<name>.<random hex>.tmp` next to `path`, write all bytes
 /// 2. `sync_all()` the tmp file (contents durable)
 /// 3. atomic `rename(tmp, path)`
 /// 4. `sync_all()` the parent dir (dirent durable)
@@ -17,11 +17,23 @@ use tokio::task;
 /// If a step up to the rename fails, the tmp file is deleted. If only the last
 /// one does, the complete file stays at `path`, but this still fails.
 ///
-/// A write that has started runs to its end, also if the caller is dropped.
+/// Several writers of one `path`, also in other processes, each rename their
+/// own complete file into place. The last one stays.
+///
+/// The write also runs to its end if the caller is dropped. Only one that still
+/// waits for a thread when the runtime stops never starts.
 ///
 /// Returns `Error::Infrastructure(_)` on any io failure.
 pub(crate) async fn atomic_write_all(path: PathBuf, content: Ciphertext) -> Result<(), Error> {
     write_in_background(DiskSteps, path, content).await
+}
+
+/// How many hex digits [`tmp_name`] adds.
+pub(crate) const TMP_RANDOM_LEN: usize = 32;
+
+/// `scan::is_partly_written` must accept this.
+fn tmp_name(file_name: &str) -> String {
+    format!(".{file_name}.{:0TMP_RANDOM_LEN$x}.tmp", rand::random::<u128>())
 }
 
 /// The steps of a write that tests can make fail.
@@ -62,14 +74,15 @@ fn write(steps: &impl Steps, path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let file_name = path
         .file_name()
         .ok_or_else(|| Error::Infrastructure(format!("path has no file name: {}", path.display())))?;
-    let tmp = parent.join(format!(".{}.tmp", file_name.to_string_lossy()));
+    let tmp = parent.join(tmp_name(&file_name.to_string_lossy()));
 
     write_via(steps, &tmp, path, parent, bytes).map_err(|e| Error::Infrastructure(e.to_string()))
 }
 
 fn write_via(steps: &impl Steps, tmp: &Path, path: &Path, parent: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::create_dir_all(parent)?;
-    let mut file = File::create(tmp)?;
+    // If this fails because `tmp` exists, it belongs to another writer.
+    let mut file = File::create_new(tmp)?;
     let written = steps.write(&mut file, bytes).and_then(|()| steps.sync(&file));
     drop(file);
     if let Err(e) = written.and_then(|()| steps.rename(tmp, path)) {
@@ -82,12 +95,14 @@ fn write_via(steps: &impl Steps, tmp: &Path, path: &Path, parent: &Path, bytes: 
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
+    use std::{io::Read, sync::mpsc, time::Duration};
 
+    use mk_core::types::ContentHash;
     use tempfile::TempDir;
     use tokio::runtime::Runtime;
 
     use super::*;
+    use crate::scan::is_partly_written;
 
     const CONTENT: &[u8] = b"an encrypted message";
 
@@ -212,6 +227,70 @@ mod tests {
             self.released.recv().unwrap();
             file.write_all(rest)
         }
+    }
+
+    #[test]
+    fn two_writers_of_one_file_both_succeed_and_it_is_always_complete() {
+        let dir = TempDir::new().unwrap();
+        let name = format!("{}.bin", ContentHash::compute(b"hello").as_hex());
+        let path = dir.path().join(&name);
+        // Dropped after `release`, or a failure here would wait forever.
+        let runtime = Runtime::new().unwrap();
+        let (reached, halfway) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        // As with encryption: the same content, but other bytes.
+        let other = vec![b'x'; CONTENT.len()];
+
+        let slow = runtime.spawn(write_in_background(Halfway { reached, released }, path.clone(), content()));
+        halfway.recv().unwrap();
+        let tmp = names(&dir);
+        assert!(tmp.len() == 1 && is_partly_written("2c", "f2", &tmp[0]), "{tmp:?}");
+
+        runtime.block_on(atomic_write_all(path.clone(), Ciphertext::from_raw(other.clone()))).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), other);
+        let mut open = File::open(&path).unwrap();
+
+        release.send(()).unwrap();
+        runtime.block_on(slow).unwrap().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), CONTENT);
+        assert_eq!(names(&dir), [name]);
+
+        // A reader that opened the first file still gets all of it.
+        let mut read = Vec::new();
+        open.read_to_end(&mut read).unwrap();
+        assert_eq!(read, other);
+    }
+
+    #[test]
+    fn tmp_file_of_another_writer_is_neither_used_nor_deleted() {
+        let dir = TempDir::new().unwrap();
+        let (tmp, path) = (dir.path().join(".a.bin.tmp"), dir.path().join("a.bin"));
+        fs::write(&tmp, "another writer's").unwrap();
+
+        let err = write_via(&DiskSteps, &tmp, &path, dir.path(), CONTENT).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(names(&dir), [".a.bin.tmp"]);
+        assert_eq!(fs::read(&tmp).unwrap(), b"another writer's");
+    }
+
+    #[test]
+    fn real_write_reports_an_error() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, "").unwrap();
+        let mut read_only = File::open(&path).unwrap();
+
+        DiskSteps.write(&mut read_only, CONTENT).unwrap_err();
+    }
+
+    /// `/dev/null` accepts every write but can't be synced, on Linux and macOS.
+    #[test]
+    fn real_sync_reports_an_error() {
+        let mut null = File::options().write(true).open("/dev/null").unwrap();
+
+        DiskSteps.write(&mut null, CONTENT).unwrap();
+        DiskSteps.sync(&null).unwrap_err();
     }
 
     #[test]

@@ -13,6 +13,7 @@ repository = { workspace = true }
 mk-core.workspace = true
 
 async-trait.workspace = true
+rand.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true }
 

@@ -15,6 +15,7 @@ use tokio::{fs, task};
 
 use crate::{
     ATTACHMENTS_DIR, RAW_DIR, StorageOpenError, WRITE_TEST_FILE,
+    atomic::TMP_RANDOM_LEN,
     path::{is_blob_name, is_shard_name, parse_account_dir},
 };
 
@@ -174,10 +175,21 @@ fn count_other_item(folder: &Folder, entry: &DirEntry, file_type: FileType, file
 
 /// Whether this is the temporary file of an `atomic_write_all` that is running
 /// or was cut off by a crash.
-fn is_partly_written(ab: &str, cd: &str, name: &str) -> bool {
-    name.strip_prefix('.')
-        .and_then(|name| name.strip_suffix(".tmp"))
-        .is_some_and(|name| is_blob_name(ab, cd, name))
+///
+/// Older versions named it `.<hash>.bin.tmp`, without the random part. Nothing
+/// overwrites those files any more, so they can still be there.
+pub(crate) fn is_partly_written(ab: &str, cd: &str, name: &str) -> bool {
+    name.strip_prefix('.').and_then(|name| name.strip_suffix(".tmp")).is_some_and(|name| {
+        let blob_name = match name.rsplit_once('.') {
+            Some((blob_name, random)) if is_tmp_random(random) => blob_name,
+            _ => name,
+        };
+        is_blob_name(ab, cd, blob_name)
+    })
+}
+
+fn is_tmp_random(text: &str) -> bool {
+    text.len() == TMP_RANDOM_LEN && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A folder to read: `raw/` or `attachments/`, or one at any depth below.
@@ -435,6 +447,55 @@ mod tests {
             [(1, others(1, 1)), (2, others(0, 14)), (3, others(0, 0))]
         );
         assert_eq!(scan.unexpected, []);
+    }
+
+    #[tokio::test]
+    async fn only_the_exact_names_of_temporary_files_are_accepted() {
+        let blob = ContentHash::compute(b"hello").as_hex() + ".bin";
+        let hash = blob.trim_end_matches(".bin");
+        let hex = "0123456789abcdef0123456789abcdef";
+        let old = format!(".{blob}.tmp");
+        let new = format!(".{blob}.{hex}.tmp");
+        let other_items = async |folder: &str, name: &str| {
+            let dir = storage();
+            let folder = dir.path().join("raw/7").join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(name), "12345").unwrap();
+            let files = scan(dir.path()).await.accounts.remove(&7).unwrap();
+            assert_eq!((files.messages, files.bytes), (0, 5), "{name}");
+            files.other_items
+        };
+
+        for name in [&old, &new] {
+            assert_eq!(other_items("2c/f2", name).await, 0, "{name}");
+            for folder in ["2c/f3", "2d/f2", "2c", "2c/f2/2c"] {
+                assert_eq!(other_items(folder, name).await, 1, "{folder}/{name}");
+            }
+        }
+        for name in [
+            format!(".{blob}.{}.tmp", &hex[1..]),
+            format!(".{blob}.{hex}0.tmp"),
+            format!(".{blob}.1a2b3c.tmp"),
+            format!(".{blob}.{}.tmp", hex.to_uppercase()),
+            format!(".{blob}.{}.tmp", hex.replace('f', "g")),
+            // 32 bytes, but not 32 digits.
+            format!(".{blob}.{}é.tmp", &hex[2..]),
+            format!(".{blob}.+{}.tmp", &hex[1..]),
+            format!(".{blob}..tmp"),
+            format!(".{blob}..{hex}.tmp"),
+            format!(".{blob}.{hex}..tmp"),
+            format!(".{blob}.{hex}.{hex}.tmp"),
+            format!("..{blob}.{hex}.tmp"),
+            format!("{blob}.{hex}.tmp"),
+            format!(".{blob}.{hex}"),
+            format!(".{blob}.{hex}.TMP"),
+            format!(".{blob}.{hex}.tmp.tmp"),
+            format!(".{hash}.{hex}.tmp"),
+            format!(".{}.bin.{hex}.tmp", hash.to_uppercase()),
+            format!(".{}.bin.{hex}.tmp", &hash[..63]),
+        ] {
+            assert_eq!(other_items("2c/f2", &name).await, 1, "{name}");
+        }
     }
 
     #[tokio::test]
