@@ -15,6 +15,13 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
 }
 
+impl Session {
+    /// Returns whether the session no longer counts at `now`.
+    pub(crate) fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at <= now
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NewSession {
     pub id: String,

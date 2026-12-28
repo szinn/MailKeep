@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
+use chrono::Utc;
+
 use crate::{
     Error, RepositoryError,
     auth::{NewSession, OidcLoginOutcome, Session},
@@ -15,6 +17,7 @@ use crate::{
 pub trait AuthService: Send + Sync {
     async fn count(&self) -> Result<i64, Error>;
     async fn store(&self, session: NewSession) -> Result<Session, Error>;
+    /// Returns the session, or `None` if there is none or it has expired.
     async fn load(&self, id: &str) -> Result<Option<Session>, Error>;
     async fn delete_by_id(&self, id: &str) -> Result<(), Error>;
     async fn exists(&self, id: &str) -> Result<bool, Error>;
@@ -56,7 +59,9 @@ impl AuthService for AuthServiceImpl {
 
     async fn load(&self, id: &str) -> Result<Option<Session>, Error> {
         let id = id.to_owned();
-        with_read_only_transaction!(self, session_repository, |tx| session_repository.load(tx, &id).await)
+        let session = with_read_only_transaction!(self, session_repository, |tx| session_repository.load(tx, &id).await)?;
+        // An expired session stays in the database until the next cleanup.
+        Ok(session.filter(|session| !session.is_expired_at(Utc::now())))
     }
 
     async fn delete_by_id(&self, id: &str) -> Result<(), Error> {
@@ -273,6 +278,34 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_load_refuses_expired_session() {
+        let session = Session {
+            expires_at: Utc::now() - chrono::Duration::seconds(1),
+            ..fake_session("sess-1")
+        };
+        let mut session_repo = MockSessionRepository::new();
+        session_repo.expect_load().times(1).returning(move |_, _| {
+            let session = session.clone();
+            Box::pin(async move { Ok(Some(session)) })
+        });
+        let svc = create_service(session_repo);
+
+        let result = svc.load("sess-1").await;
+
+        assert!(result.unwrap().is_none());
+    }
+
+    #[test]
+    fn test_session_expires_at_its_exact_time() {
+        let session = fake_session("sess-1");
+        let instant = chrono::Duration::nanoseconds(1);
+
+        assert!(!session.is_expired_at(session.expires_at - instant));
+        assert!(session.is_expired_at(session.expires_at));
+        assert!(session.is_expired_at(session.expires_at + instant));
     }
 
     // ─── delete_by_id ────────────────────────────────────────────────────────

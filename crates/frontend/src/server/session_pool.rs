@@ -14,6 +14,10 @@ use time::Duration;
 use crate::server::AuthUser;
 
 /// How long a session lasts without being used.
+///
+/// This must stay longer than the library keeps an unused session in memory (60
+/// minutes, `with_memory_lifetime`). Otherwise it accepts and renews an expired
+/// session that is still in memory, without loading it from the database.
 const SESSION_LIFETIME: Duration = Duration::days(7);
 
 /// Session data key holding the signed-in user's id. `auth_config` sets it,
@@ -448,6 +452,13 @@ mod tests {
             };
             self.changed_users.lock().unwrap().insert(user.id, user.clone());
             Ok(user)
+        }
+
+        /// Makes all sessions expire yesterday.
+        fn expire_sessions(&self) {
+            for row in self.rows.lock().unwrap().values_mut() {
+                row.expires_at = chrono::Utc::now() - chrono::Duration::days(1);
+            }
         }
 
         /// Fails if session writes are set to fail.
@@ -1492,6 +1503,51 @@ mod tests {
         assert_eq!(pool.load(MADE_UP_ID, "sessions").await.unwrap(), None);
 
         assert_eq!(*logs.0.lock().unwrap(), Vec::<String>::new());
+    }
+
+    // ─── expired sessions ────────────────────────────────────────────────────
+
+    /// Signs Bob in and starts a second server, so that his session isn't in
+    /// memory, and then makes it expire. Returns the server and his cookie.
+    async fn app_with_expired_bob(db: &Arc<FakeDb>) -> (TestApp, String) {
+        let bob = TestApp::start(db).await.sign_in(BOB).await;
+        let app = TestApp::start(db).await;
+        db.expire_sessions();
+        (app, bob)
+    }
+
+    #[tokio::test]
+    async fn expired_session_is_anonymous_and_not_renewed() {
+        let db = Arc::new(FakeDb::default());
+        let (app, bob) = app_with_expired_bob(&db).await;
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+
+        assert_eq!(app.whoami(&bob).await, "anonymous");
+        app.save(&bob).await;
+
+        assert_eq!(db.session_ids(BOB), Vec::<String>::new());
+        assert_eq!(app.whoami(&bob).await, "anonymous");
+        assert_eq!(TestApp::start(&db).await.whoami(&bob).await, "anonymous");
+        assert_eq!(*logs.0.lock().unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn signing_in_with_an_expired_cookie_gives_a_new_session() {
+        let db = Arc::new(FakeDb::default());
+        let (app, old) = app_with_expired_bob(&db).await;
+
+        let (new, _) = app.send(&format!("/login/{BOB}"), Some(&old)).await;
+
+        assert_session_renewed(&db, &app, BOB, &old, &new).await;
+    }
+
+    #[tokio::test]
+    async fn valid_session_continues_after_a_restart() {
+        let db = Arc::new(FakeDb::default());
+        let bob = TestApp::start(&db).await.sign_in(BOB).await;
+
+        assert_eq!(TestApp::start(&db).await.whoami(&bob).await, "bob");
     }
 
     // ─── who may act on whom ─────────────────────────────────────────────────
