@@ -46,7 +46,7 @@ bytes = "1.12.2"
 mail-parser = "1.1.2"
 
 # HTML email rendering
-ammonia = "4.2.6"
+ammonia = "4.2.7"
 base64 = "0.23.1"
 html5ever = "0.40.1" # must be the version that ammonia uses
 
