@@ -224,6 +224,8 @@ impl DatabasePool for BackendSessionPool {
             .load(id)
             .await
             .map(|opt| opt.map(|s| s.session))
+            // The library drops this error and starts an empty session instead.
+            .inspect_err(|e| tracing::error!(error = %e, "Couldn't load a session, so the user may be signed out"))
             .map_err(|e| DatabaseError::GenericSelectError(e.to_string()))
     }
 
@@ -286,6 +288,7 @@ impl HasPermission<BackendSessionPool> for AuthUser {
 mod tests {
     use std::{
         collections::{HashMap, HashSet},
+        fmt::Write,
         sync::{LazyLock, Mutex},
     };
 
@@ -312,6 +315,11 @@ mod tests {
     };
     use tokio::{sync::Notify, task::JoinHandle};
     use tower::{ServiceBuilder, ServiceExt};
+    use tracing::{
+        Event, Metadata, Subscriber,
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+    };
 
     use super::*;
     use crate::FrontendConfig;
@@ -383,6 +391,8 @@ mod tests {
         /// Makes saving and deleting a session fail, as when another program
         /// keeps the database locked.
         fail_session_writes: Mutex<bool>,
+        /// Makes loading a session fail in the same way.
+        fail_session_loads: Mutex<bool>,
     }
 
     impl FakeDb {
@@ -458,13 +468,16 @@ mod tests {
             to_session(session)
         }
 
-        async fn load(&self, id: String) -> Option<Session> {
+        async fn load(&self, id: String) -> Result<Option<Session>, Error> {
+            if *self.fail_session_loads.lock().unwrap() {
+                return Err(Error::RepositoryError(RepositoryError::Busy("database is locked".into())));
+            }
             let row = self.rows.lock().unwrap().get(&id).cloned();
             let hook = self.after_load.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook.await;
             }
-            row.map(to_session)
+            Ok(row.map(to_session))
         }
 
         /// Deletes a user's sessions, apart from `keep_id`.
@@ -517,7 +530,7 @@ mod tests {
         let fake = db.clone();
         repo.expect_load().returning(move |_, id| {
             let (fake, id) = (fake.clone(), id.to_owned());
-            Box::pin(async move { Ok(fake.load(id).await) })
+            Box::pin(async move { fake.load(id).await })
         });
         let fake = db.clone();
         repo.expect_delete_by_id().returning(move |_, id| {
@@ -578,6 +591,21 @@ mod tests {
         repo
     }
 
+    /// The session pool of a server over `db`.
+    fn session_pool(db: &Arc<FakeDb>) -> BackendSessionPool {
+        let repository_service = default_repository_service_builder()
+            .session_repository(Arc::new(session_repository(db)))
+            .user_repository(Arc::new(user_repository(db)))
+            .account_repository(Arc::new(account_repository()))
+            .build()
+            .unwrap();
+        let external = default_external_services_builder()
+            .repository_service(Arc::new(repository_service))
+            .build()
+            .unwrap();
+        BackendSessionPool::new(create_services(external).unwrap())
+    }
+
     /// No user has any accounts.
     fn account_repository() -> MockAccountRepository {
         let mut repo = MockAccountRepository::new();
@@ -606,17 +634,7 @@ mod tests {
 
         /// Like `start`, with a chosen `base_url`.
         async fn start_at(db: &Arc<FakeDb>, base_url: &str) -> Self {
-            let repository_service = default_repository_service_builder()
-                .session_repository(Arc::new(session_repository(db)))
-                .user_repository(Arc::new(user_repository(db)))
-                .account_repository(Arc::new(account_repository()))
-                .build()
-                .unwrap();
-            let external = default_external_services_builder()
-                .repository_service(Arc::new(repository_service))
-                .build()
-                .unwrap();
-            let pool = BackendSessionPool::new(create_services(external).unwrap());
+            let pool = session_pool(db);
             let store = SessionStore::new(Some(pool.clone()), session_config(base_url)).await.unwrap();
             let hold = Arc::new(Hold::default());
 
@@ -1400,6 +1418,80 @@ mod tests {
         let (new, user) = app.send("/whoami", Some(&old)).await;
         assert_eq!(user, "bob");
         assert_session_renewed(&db, &app, BOB, &old, &new).await;
+    }
+
+    // ─── failed loads ────────────────────────────────────────────────────────
+
+    const MADE_UP_ID: &str = "made-up-session-id";
+
+    /// The log lines of MailKeep's own crates, with their level and fields.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<String>>>);
+
+    struct Line(String);
+
+    impl Visit for Line {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            write!(self.0, " {field}={value:?}").unwrap();
+        }
+    }
+
+    impl Subscriber for Logs {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target().starts_with("mk_")
+        }
+
+        fn event(&self, event: &Event<'_>) {
+            let mut line = Line(event.metadata().level().to_string());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+
+        // Spans aren't captured.
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[tokio::test]
+    async fn failing_to_load_a_session_is_logged_without_its_id() {
+        let db = Arc::new(FakeDb::default());
+        *db.fail_session_loads.lock().unwrap() = true;
+        let pool = session_pool(&db);
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+
+        let result = pool.load(MADE_UP_ID, "sessions").await;
+
+        assert!(
+            matches!(&result, Err(DatabaseError::GenericSelectError(cause)) if cause == "Database busy: database is locked"),
+            "{result:?}"
+        );
+        let logs = logs.0.lock().unwrap();
+        assert_eq!(
+            *logs,
+            ["ERROR message=Couldn't load a session, so the user may be signed out error=Database busy: database is locked"]
+        );
+        assert!(!logs[0].contains(MADE_UP_ID));
+    }
+
+    #[tokio::test]
+    async fn loading_a_missing_session_logs_nothing() {
+        let pool = session_pool(&Arc::new(FakeDb::default()));
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+
+        assert_eq!(pool.load(MADE_UP_ID, "sessions").await.unwrap(), None);
+
+        assert_eq!(*logs.0.lock().unwrap(), Vec::<String>::new());
     }
 
     // ─── who may act on whom ─────────────────────────────────────────────────
