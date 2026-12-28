@@ -4,9 +4,14 @@ use serde::{Deserialize, Serialize};
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
     crate::server::AuthSession,
-    mk_core::{CoreServices, Error, message::MessageToken},
-    mk_parser::render_message_for_display,
-    std::sync::Arc,
+    mk_core::{
+        CoreServices, Error,
+        message::{Message, MessageToken},
+        storage::RawStorageService,
+    },
+    mk_parser::{RenderedBody, render_message_for_display},
+    std::sync::{Arc, LazyLock},
+    tokio::sync::{Semaphore, SemaphorePermit},
 };
 
 /// One attachment row for the viewer (metadata only; download is MK-24).
@@ -44,6 +49,8 @@ pub(crate) struct MessageViewDto {
     /// Plain-text body when there is no HTML.
     pub body_text: Option<String>,
     pub has_remote_content: bool,
+    pub images_left_out: bool,
+    pub only_text_shown: bool,
     pub attachments: Vec<AttachmentDto>,
 }
 
@@ -66,14 +73,59 @@ pub(crate) async fn view_message(token: String, load_remote: bool) -> Result<Mes
         return Err(ServerFnError::new("message not found"));
     };
 
-    // Decrypt-on-demand. A missing blob yields a headers-only view rather than
-    // an error, so the user still sees metadata + attachments.
-    let rendered = match core_services.raw_storage_service.get(message.account_id, &message.content_hash).await {
-        Ok(raw) => Some(render_message_for_display(&raw, load_remote).map_err(to_server_err)?),
-        Err(Error::BlobNotFound { .. }) => None,
+    let rendered = load_body(&*core_services.raw_storage_service, &message, load_remote).await?;
+    Ok(build_dto(&message, &attachments, rendered))
+}
+
+/// Decrypt and render the body on demand. `None` if the blob is missing, so
+/// that the user still sees metadata and attachments.
+#[cfg(feature = "server")]
+async fn load_body(storage: &dyn RawStorageService, message: &Message, load_remote: bool) -> Result<Option<RenderedBody>, ServerFnError> {
+    // Before loading, so that waiting requests hold no mail in memory.
+    let permit = RENDERS.acquire().await.expect("never closed");
+    let raw = match storage.get(message.account_id, &message.content_hash).await {
+        Ok(raw) => raw,
+        Err(Error::BlobNotFound { .. }) => return Ok(None),
         Err(e) => return Err(to_server_err(e)),
     };
-    Ok(build_dto(&message, &attachments, rendered))
+    let rendered = in_background(permit, move || render_message_for_display(&raw, load_remote))
+        .await?
+        .map_err(to_server_err)?;
+    // The viewer always opens a message without remote content first, so this
+    // logs each opening once.
+    if !load_remote {
+        log_incomplete(message.token, &rendered);
+    }
+    Ok(Some(rendered))
+}
+
+/// Limits how many messages are loaded and rendered at once, because each may
+/// need a lot of memory.
+#[cfg(feature = "server")]
+static RENDERS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(1, Into::into)));
+
+/// Run `render`, which may take seconds, without holding up other requests. A
+/// panic in it becomes an error.
+#[cfg(feature = "server")]
+async fn in_background<T: Send + 'static>(permit: SemaphorePermit<'static>, render: impl FnOnce() -> T + Send + 'static) -> Result<T, ServerFnError> {
+    let task = tokio::task::spawn_blocking(move || {
+        // Kept until the end, even if the request is cancelled.
+        let _permit = permit;
+        render()
+    });
+    // The panic message may contain parts of the mail.
+    task.await.map_err(|_| ServerFnError::new("Internal Server Error"))
+}
+
+/// Note in the log what the page of a message doesn't show.
+#[cfg(feature = "server")]
+fn log_incomplete(message_token: MessageToken, rendered: &RenderedBody) {
+    if rendered.images_left_out {
+        tracing::warn!(%message_token, "left out inline images because the message page would be too large");
+    }
+    if rendered.only_text_shown {
+        tracing::warn!(%message_token, "showing only the text of a message because its HTML is too complex");
+    }
 }
 
 /// Percent-encode every UTF-8 byte outside `A-Za-z0-9 - . _ ~ @ + ! $ ' * =`
@@ -113,11 +165,7 @@ fn to_address_dto(address: &str, name: Option<&str>) -> AddressDto {
 /// Pure DTO assembly, unit-tested without axum plumbing. `rendered` is `None`
 /// on the blob-missing path (headers + attachments, no body).
 #[cfg(feature = "server")]
-fn build_dto(
-    message: &mk_core::message::Message,
-    attachments: &[mk_core::message::MessageAttachment],
-    rendered: Option<mk_parser::RenderedBody>,
-) -> MessageViewDto {
+fn build_dto(message: &Message, attachments: &[mk_core::message::MessageAttachment], rendered: Option<RenderedBody>) -> MessageViewDto {
     use chrono::Utc;
 
     use crate::routes::account_add_page::dtos::relative_time;
@@ -125,10 +173,7 @@ fn build_dto(
     let map_addrs =
         |addrs: &[mk_core::message::NamedAddress]| -> Vec<AddressDto> { addrs.iter().map(|a| to_address_dto(a.address.as_str(), a.name.as_deref())).collect() };
     let from = to_address_dto(message.from_address.as_str(), message.from_name.as_deref());
-    let (body_html, body_text, has_remote_content) = match rendered {
-        Some(r) => (r.html, r.text, r.has_remote_content),
-        None => (None, None, false),
-    };
+    let rendered = rendered.unwrap_or_default();
 
     MessageViewDto {
         token: message.token.to_string(),
@@ -139,9 +184,11 @@ fn build_dto(
         bcc: map_addrs(&message.bcc_addresses),
         reply_to: map_addrs(&message.reply_to_addresses),
         date_display: message.sent_date.map(|t| relative_time(t, Utc::now())),
-        body_html,
-        body_text,
-        has_remote_content,
+        body_html: rendered.html,
+        body_text: rendered.text,
+        has_remote_content: rendered.has_remote_content,
+        images_left_out: rendered.images_left_out,
+        only_text_shown: rendered.only_text_shown,
         attachments: attachments
             .iter()
             .map(|a| AttachmentDto {
@@ -208,6 +255,20 @@ fn AddressList(label: &'static str, addrs: Vec<AddressDto>) -> Element {
                     ", "
                 }
             }
+        }
+    }
+}
+
+/// Says above the message what is missing from it.
+#[component]
+fn IncompleteNotes(images_left_out: bool, only_text_shown: bool) -> Element {
+    let class = "bg-amber-50 px-4 py-2 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-200";
+    rsx! {
+        if images_left_out {
+            div { class, "Some images aren't shown because this message is too large." }
+        }
+        if only_text_shown {
+            div { class, "This message is too complex to show with its formatting, so only its text is shown." }
         }
     }
 }
@@ -295,6 +356,7 @@ pub(crate) fn MessageViewer(token: String) -> Element {
                                 div { class: "text-xs text-gray-400 dark:text-slate-500", "{when}" }
                             }
                         }
+                        IncompleteNotes { images_left_out: msg.images_left_out, only_text_shown: msg.only_text_shown }
                         // Remote-content opt-in bar.
                         if msg.has_remote_content && !load_remote() {
                             div { class: "flex items-center justify-between gap-2 bg-amber-50 px-4 py-2 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-200",
@@ -375,15 +437,26 @@ pub(crate) fn MessageViewer(token: String) -> Element {
 
 #[cfg(all(test, feature = "server"))]
 mod tests {
+    use std::{
+        fmt::Write as _,
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
+
     use mk_core::{
         message::{MessageAttachment, MessageAttachmentToken, MessageBuilder, NamedAddress},
+        storage::MockRawStorageService,
         types::{ContentHash, EmailAddress},
     };
-    use mk_parser::RenderedBody;
+    use tracing::{
+        Event, Metadata, Subscriber,
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+    };
 
     use super::*;
 
-    fn sample_message() -> mk_core::message::Message {
+    fn sample_message() -> Message {
         MessageBuilder::default()
             .id(7u64)
             .version(1u64)
@@ -550,5 +623,182 @@ mod tests {
         assert!(dto.body_text.is_none());
         assert!(!dto.has_remote_content);
         assert_eq!(dto.attachments.len(), 1, "attachments still listed without a body");
+    }
+
+    #[test]
+    fn build_dto_says_what_is_missing() {
+        for (images_left_out, only_text_shown) in [(false, false), (true, false), (false, true)] {
+            let rendered = RenderedBody {
+                images_left_out,
+                only_text_shown,
+                ..RenderedBody::default()
+            };
+            let dto = build_dto(&sample_message(), &[], Some(rendered));
+            assert_eq!((dto.images_left_out, dto.only_text_shown), (images_left_out, only_text_shown));
+        }
+    }
+
+    #[test]
+    fn notes_say_what_is_missing() {
+        let notes = |images_left_out, only_text_shown| {
+            dioxus::ssr::render_element(rsx! {
+                IncompleteNotes { images_left_out, only_text_shown }
+            })
+            .replace("&#39;", "'")
+        };
+        let bar = |text: &str| format!("<div class=\"bg-amber-50 px-4 py-2 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-200\">{text}</div>");
+
+        assert_eq!(notes(false, false), "");
+        assert_eq!(notes(true, false), bar("Some images aren't shown because this message is too large."));
+        assert_eq!(
+            notes(false, true),
+            bar("This message is too complex to show with its formatting, so only its text is shown.")
+        );
+    }
+
+    async fn permit() -> SemaphorePermit<'static> {
+        RENDERS.acquire().await.unwrap()
+    }
+
+    /// Storage that has `raw` as every message.
+    fn storage(raw: &str) -> MockRawStorageService {
+        let raw = raw.as_bytes().to_vec();
+        let mut storage = MockRawStorageService::new();
+        storage.expect_get().returning(move |_, _| {
+            let raw = raw.clone();
+            Box::pin(async move { Ok(raw) })
+        });
+        storage
+    }
+
+    #[tokio::test]
+    async fn no_mail_is_loaded_before_there_is_a_permit() {
+        let message = sample_message();
+        let all = RENDERS.acquire_many(u32::try_from(RENDERS.available_permits()).unwrap()).await.unwrap();
+        // Panics if anything is loaded.
+        let empty = MockRawStorageService::new();
+        let waiting = load_body(&empty, &message, false);
+        tokio::time::timeout(Duration::from_millis(50), waiting).await.unwrap_err();
+
+        drop(all);
+        let body = load_body(&storage("From: a@x.com\n\nhello"), &message, false).await.unwrap();
+        assert_eq!(body.unwrap().text.as_deref(), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn a_request_given_up_keeps_its_permit_until_the_page_is_finished() {
+        let free = RENDERS.available_permits();
+        let (finish, finished) = mpsc::channel::<()>();
+        let render = in_background(permit().await, move || finished.recv_timeout(Duration::from_secs(5)));
+        tokio::time::timeout(Duration::from_millis(50), render).await.unwrap_err();
+        assert_eq!(RENDERS.available_permits(), free - 1);
+
+        finish.send(()).unwrap();
+        // Waits for the last permit.
+        let _all = RENDERS.acquire_many(u32::try_from(free).unwrap()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rendering_does_not_hold_up_other_requests() {
+        let (send, receive) = mpsc::channel();
+        let render = in_background(permit().await, move || receive.recv_timeout(Duration::from_secs(5)));
+        let other_request = async { send.send("done").unwrap() };
+
+        let (rendered, ()) = tokio::join!(render, other_request);
+
+        assert_eq!(rendered.unwrap(), Ok("done"));
+    }
+
+    #[tokio::test]
+    async fn a_panic_while_rendering_is_an_error_without_details() {
+        // More often than pages can be built at once.
+        for _ in 0..=RENDERS.available_permits() {
+            let error = in_background(permit().await, || panic!("text of the message"))
+                .await
+                .map(|()| "no error")
+                .unwrap_err();
+            assert!(
+                matches!(&error, ServerFnError::ServerError { message, .. } if message == "Internal Server Error"),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_says_what_is_missing_without_content() {
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+        let token = MessageToken::new(7);
+        for (images_left_out, only_text_shown) in [(false, false), (true, false), (false, true)] {
+            let rendered = RenderedBody {
+                html: Some("content".into()),
+                text: Some("content".into()),
+                has_remote_content: true,
+                images_left_out,
+                only_text_shown,
+            };
+            log_incomplete(token, &rendered);
+        }
+        assert_eq!(
+            *logs.0.lock().unwrap(),
+            [
+                format!("WARN left out inline images because the message page would be too large message_token={token}"),
+                format!("WARN showing only the text of a message because its HTML is too complex message_token={token}"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn loading_remote_content_does_not_log_again() {
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+        let raw = format!("From: a@x.com\nContent-Type: text/html\n\n{}hello", "<div>".repeat(1100));
+        let storage = storage(&raw);
+        for load_remote in [false, true] {
+            let rendered = load_body(&storage, &sample_message(), load_remote).await.unwrap().unwrap();
+            assert!(rendered.only_text_shown);
+            assert_eq!(logs.0.lock().unwrap().len(), 1);
+        }
+    }
+
+    /// The log lines of this crate, such as `WARN stopped account_id=1`.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<String>>>);
+
+    struct Line(String);
+
+    impl Visit for Line {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                write!(self.0, " {value:?}").unwrap();
+            } else {
+                write!(self.0, " {}={value:?}", field.name()).unwrap();
+            }
+        }
+    }
+
+    impl Subscriber for Logs {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target().starts_with("mk_frontend")
+        }
+
+        fn event(&self, event: &Event<'_>) {
+            let mut line = Line(event.metadata().level().to_string());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+
+        // Spans aren't captured.
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
     }
 }
