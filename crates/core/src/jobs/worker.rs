@@ -258,7 +258,7 @@ impl JobWorkerSubsystem {
         let job_repo = self.job_repo.clone();
         let count = transaction(&*self.repository, |tx| Box::pin(async move { job_repo.make_failed_due(tx, &job_types).await })).await?;
         if count > 0 {
-            tracing::info!(count, "trying again to process stored messages");
+            tracing::info!(count, "trying waiting jobs again");
         }
         Ok(())
     }
@@ -899,7 +899,7 @@ mod tests {
 
     fn trying_again(logs: &[(Level, String)]) -> Vec<(Level, &str)> {
         let lines = logs.iter().map(|(level, line)| (*level, line.as_str()));
-        lines.filter(|(_, line)| line.contains("trying again")).collect()
+        lines.filter(|(_, line)| line.contains("trying")).collect()
     }
 
     #[tokio::test]
@@ -908,7 +908,7 @@ mod tests {
 
         assert_eq!(calls[..3], ["reset", "make due", "claim"]);
         assert_eq!(calls.iter().filter(|call| **call == "make due").count(), 1);
-        assert_eq!(trying_again(&logs), [(Level::INFO, "trying again to process stored messages count=3")]);
+        assert_eq!(trying_again(&logs), [(Level::INFO, "trying waiting jobs again count=3")]);
     }
 
     #[tokio::test]
@@ -943,7 +943,7 @@ mod tests {
         );
         let warnings: Vec<_> = logs.iter().filter(|(_, line)| line.starts_with("DB unavailable")).cloned().collect();
         assert_eq!(warnings, [(Level::WARN, paused.clone()), (Level::WARN, paused)]);
-        assert_eq!(trying_again(&logs), [(Level::INFO, "trying again to process stored messages count=3")]);
+        assert_eq!(trying_again(&logs), [(Level::INFO, "trying waiting jobs again count=3")]);
     }
 
     // ─── The log line of a failed attempt ────────────────────────────────────

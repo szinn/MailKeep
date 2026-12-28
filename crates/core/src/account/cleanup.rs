@@ -87,7 +87,7 @@ fn cleanup_error(account_id: AccountId, failures: &[String]) -> Error {
 impl JobHandler for CleanupAccountHandler {
     const JOB_TYPE: &'static str = CleanupAccountJob::JOB_TYPE;
     const DISPLAY_NAME: &'static str = "Clean up deleted account";
-    const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Attempts(10));
+    const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Unlimited);
     type Payload = CleanupAccountJob;
 
     fn should_retry(&self, _error: &Error) -> bool {
@@ -487,7 +487,7 @@ mod tests {
 
     /// Runs a recorded payload through the job service the way the worker does.
     #[tokio::test]
-    async fn registered_handler_runs_the_job_and_retries_any_error_ten_times() {
+    async fn registered_handler_runs_the_job_and_retries_any_error_without_a_limit() {
         let mut accounts = MockAccountRepository::new();
         accounts.expect_exists().times(1).returning(|_, _| Box::pin(async { Ok(false) }));
         let mut raw = MockRawStorageService::new();
@@ -533,7 +533,7 @@ mod tests {
         }
         assert_eq!(
             core.job_service.handler_max_attempts(CleanupAccountJob::JOB_TYPE),
-            Some(AttemptLimit::Attempts(10))
+            Some(AttemptLimit::Unlimited)
         );
     }
 }

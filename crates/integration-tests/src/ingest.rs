@@ -817,10 +817,12 @@ async fn a_waiting_message_is_tried_again_at_every_start() {
 }
 
 #[tokio::test]
-async fn only_stored_messages_have_no_attempt_limit() {
+async fn only_stored_messages_and_account_cleanups_have_no_attempt_limit() {
     let ctx = setup_fs().await;
     mk_core::register_handlers(&ctx.services);
-    assert_eq!(ctx.services.job_service.unlimited_job_types(), ["parse_message"]);
+    let mut types = ctx.services.job_service.unlimited_job_types();
+    types.sort();
+    assert_eq!(types, ["cleanup_account", "parse_message"]);
 }
 
 #[tokio::test]

@@ -37,7 +37,7 @@ use mk_core::{
 use mk_database::{create_repository_service, open_database};
 use mk_search::{SearchIndex, SearchSubsystem, create_search_service, create_search_subsystem, open_search_index, to_document};
 use mk_storage::create_filesystem_storage;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, QueryResult, Statement};
 use secrecy::SecretString;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -296,9 +296,33 @@ impl Stack {
         row.try_get("", "n").unwrap()
     }
 
-    /// Starts the job worker as the server does, and stops it once only `left`
-    /// cleanup jobs are pending or running.
-    async fn run_cleanups_until(&self, left: u64) {
+    async fn queue_cleanup(&self, account_id: AccountId) {
+        transaction(&**self.repos.repository(), |tx| {
+            let jobs = self.repos.job_repository().clone();
+            Box::pin(async move { jobs.enqueue(tx, &CleanupAccountJob { account_id }).await })
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The cleanup jobs in the order they were queued.
+    async fn cleanup_jobs(&self) -> Vec<CleanupRow> {
+        let sql = "SELECT status, attempt, version, CAST(scheduled_at AS TEXT) AS scheduled_at, CAST(strftime('%s', scheduled_at) AS INTEGER) - \
+                   CAST(strftime('%s', updated_at) AS INTEGER) AS delay FROM jobs WHERE job_type = 'cleanup_account' ORDER BY id";
+        let rows = self.db.query_all_raw(Statement::from_string(DbBackend::Sqlite, sql)).await.unwrap();
+        let read = |row: &QueryResult| CleanupRow {
+            status: row.try_get("", "status").unwrap(),
+            attempt: row.try_get("", "attempt").unwrap(),
+            version: row.try_get("", "version").unwrap(),
+            scheduled_at: row.try_get("", "scheduled_at").unwrap(),
+            delay: row.try_get("", "delay").unwrap(),
+        };
+        rows.iter().map(read).collect()
+    }
+
+    /// Starts the job worker as the server does, and stops it once `count` jobs
+    /// match `condition`.
+    async fn run_worker_until(&self, condition: &str, count: i64) {
         let core = self.services.clone();
         let worker = tokio::spawn(async move {
             Toplevel::new(async move |s: &mut SubsystemHandle| {
@@ -309,23 +333,22 @@ impl Stack {
         });
 
         let wait = async {
-            loop {
-                let unfinished = transaction(&**self.repos.repository(), |tx| {
-                    let r = self.repos.job_repository().clone();
-                    Box::pin(async move { r.count_pending_by_type(tx, CleanupAccountJob::JOB_TYPE).await })
-                })
-                .await
-                .unwrap();
-                if unfinished == left {
-                    break;
-                }
+            while self.count_jobs(condition).await != count {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), wait).await.expect("cleanup jobs must finish");
+        let reached = tokio::time::timeout(Duration::from_secs(10), wait).await;
 
         worker.abort();
         let _ = worker.await;
+        assert!(reached.is_ok(), "never {count} jobs with {condition}: {:#?}", self.cleanup_jobs().await);
+    }
+
+    /// Starts the job worker, and stops it once only `left` cleanup jobs are
+    /// pending or running.
+    async fn run_cleanups_until(&self, left: i64) {
+        self.run_worker_until("job_type = 'cleanup_account' AND status IN ('Pending', 'Running')", left)
+            .await;
         assert_eq!(self.count_jobs("status = 'Failed' OR error_message IS NOT NULL").await, 0);
     }
 
@@ -333,6 +356,24 @@ impl Stack {
     async fn make_second_pass_due(&self) {
         self.execute("UPDATE jobs SET scheduled_at = created_at, version = version + 1 WHERE status = 'Pending'")
             .await;
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct CleanupRow {
+    status: String,
+    attempt: i16,
+    version: i32,
+    scheduled_at: String,
+    /// Seconds from the last change to the next attempt.
+    delay: i64,
+}
+
+impl CleanupRow {
+    /// Checks that the job waits after its failed attempt number `attempt`.
+    fn assert_waits_after(&self, attempt: i16) {
+        let delay = if attempt < 12 { 30 << attempt } else { 86_400 };
+        assert_eq!((self.status.as_str(), self.attempt, self.delay), ("Pending", attempt, delay), "{self:?}");
     }
 }
 
@@ -461,6 +502,118 @@ async fn cleanup_interrupted_by_a_restart_finishes_afterwards() {
 
     assert_eq!(stack.has_files(gone), (false, false));
     assert_eq!(stack.indexed(), 0);
+}
+
+/// Every start makes the next attempt, long before it is due.
+#[tokio::test]
+async fn files_are_removed_after_a_long_storage_outage() {
+    let stack = setup().await;
+    let alice = stack.add_user("alice").await;
+    let gone = stack.add_account(alice, "walrus").await;
+    let kept = stack.add_account(alice, "ostrich").await;
+    stack.services.account_service.delete_account(alice, gone).await.unwrap();
+    let second_pass = stack.cleanup_jobs().await.remove(1);
+    // The two times are read one after the other.
+    assert!(second_pass.attempt == 0 && [599, 600].contains(&second_pass.delay), "{second_pass:?}");
+    let move_storage = |from: &str, to: &str| {
+        for kind in ["raw", "attachments"] {
+            std::fs::rename(stack.dir.path().join(format!("{kind}{from}")), stack.dir.path().join(format!("{kind}{to}"))).unwrap();
+        }
+    };
+
+    move_storage("", ".away");
+    for attempt in 1..=12 {
+        stack.run_worker_until(&format!("attempt = {attempt} AND status = 'Pending'"), 1).await;
+        let jobs = stack.cleanup_jobs().await;
+        jobs[0].assert_waits_after(attempt);
+        assert_eq!(jobs[1], second_pass, "it hasn't run yet, so a start leaves it alone");
+    }
+
+    // The second pass gets no fewer attempts than the first.
+    stack.make_second_pass_due().await;
+    for attempt in 1..=12 {
+        let both = format!("attempt IN ({attempt}, {}) AND status = 'Pending'", attempt + 12);
+        stack.run_worker_until(&both, 2).await;
+        let jobs = stack.cleanup_jobs().await;
+        jobs[0].assert_waits_after(attempt + 12);
+        jobs[1].assert_waits_after(attempt);
+    }
+
+    move_storage(".away", "");
+    assert_eq!(stack.has_files(gone), (true, true));
+    stack.run_worker_until("status = 'Completed'", 2).await;
+
+    assert_eq!(stack.has_files(gone), (false, false));
+    assert_eq!(stack.indexed(), 1);
+    stack.assert_mail_intact(alice, kept, "ostrich").await;
+}
+
+/// Without the accounts table, the check that the account is gone fails.
+#[tokio::test]
+async fn no_attempt_removes_anything_unless_the_account_is_known_to_be_gone() {
+    let stack = setup().await;
+    let alice = stack.add_user("alice").await;
+    let gone = stack.add_account(alice, "walrus").await;
+    let kept = stack.add_account(alice, "ostrich").await;
+    stack.services.account_service.delete_account(alice, gone).await.unwrap();
+    stack.execute("DELETE FROM jobs WHERE id = (SELECT MAX(id) FROM jobs)").await;
+    stack.queue_cleanup(kept).await;
+
+    stack.execute("ALTER TABLE accounts RENAME TO accounts_away").await;
+    for attempt in 1..=12 {
+        stack.run_worker_until(&format!("attempt = {attempt} AND status = 'Pending'"), 2).await;
+        assert_eq!((stack.has_files(gone), stack.has_files(kept)), ((true, true), (true, true)));
+        assert_eq!(stack.indexed(), 2);
+    }
+    assert_eq!(stack.count_jobs("error_message LIKE '%check that the account is gone%'").await, 2);
+    assert!(stack.stopped.lock().unwrap().is_empty());
+
+    stack.execute("ALTER TABLE accounts_away RENAME TO accounts").await;
+    stack.run_worker_until("status = 'Completed'", 2).await;
+    assert_eq!(stack.has_files(gone), (false, false));
+    stack.assert_mail_intact(alice, kept, "ostrich").await;
+
+    for attempt in [2, 11, 1000, i16::MAX] {
+        stack
+            .execute(&format!(
+                "UPDATE jobs SET status = 'Pending', completed_at = NULL, attempt = {attempt} - 1, version = version + 1 WHERE json_extract(payload, \
+                 '$.account_id') = {kept}"
+            ))
+            .await;
+        stack.run_worker_until(&format!("attempt = {attempt} AND status = 'Completed'"), 1).await;
+        stack.assert_mail_intact(alice, kept, "ostrich").await;
+    }
+    assert_eq!(*stack.stopped.lock().unwrap(), [gone]);
+}
+
+/// Unreleased builds gave up after ten attempts.
+#[tokio::test]
+async fn a_cleanup_that_was_given_up_stays_failed_until_it_is_queued_by_hand() {
+    let stack = setup().await;
+    let alice = stack.add_user("alice").await;
+    stack.add_account(alice, "badger").await;
+    let gone = stack.add_leftover(alice, "walrus").await;
+    stack.queue_cleanup(gone).await;
+    stack
+        .execute(
+            "UPDATE jobs SET status = 'Failed', attempt = 10, completed_at = created_at, error_message = 'disk broke', version = version + 1 WHERE job_type = \
+             'cleanup_account'",
+        )
+        .await;
+    let given_up = stack.cleanup_jobs().await;
+
+    // Another cleanup shows when the start is over. Its account has no files.
+    stack.queue_cleanup(1).await;
+    let completed = "job_type = 'cleanup_account' AND status = 'Completed'";
+    stack.run_worker_until(completed, 1).await;
+    assert_eq!(stack.cleanup_jobs().await[..1], given_up);
+    assert_eq!(stack.has_files(gone), (true, true));
+
+    let (code, _, errors) = stack.leftovers(&[gone], "y\n").await;
+    assert_eq!((code, errors.as_str()), (ExitCode::SUCCESS, ""));
+    stack.run_worker_until(completed, 2).await;
+    assert_eq!(stack.cleanup_jobs().await[..1], given_up);
+    assert_eq!(stack.has_files(gone), (false, false));
 }
 
 /// Users deleted before mail was cleaned up left their search entries behind.
