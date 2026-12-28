@@ -75,7 +75,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = [
 webpki-roots = "1.0.12"
 
 # Async
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 tokio = { version = "1.55.1", default-features = false, features = ["full"] }
 tokio-graceful-shutdown = "0.20.0"
 tokio-util = "0.7.20"
