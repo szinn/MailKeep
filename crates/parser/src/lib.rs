@@ -1,6 +1,7 @@
 mod body;
 mod complexity;
 mod handler;
+mod html_text;
 mod parse;
 mod render;
 

@@ -42,7 +42,7 @@ use std::{
 };
 
 use chrono::Utc;
-use mail_parser::{MessageParser, MessagePart, PartKind, PartRole, decoders::html::html_to_text};
+use mail_parser::{MessageParser, MessagePart, PartKind, PartRole};
 use mk_core::{
     Error,
     message::{Message, MessageId},
@@ -55,6 +55,7 @@ use tokio_graceful_shutdown::{IntoSubsystem, SubsystemHandle};
 
 use crate::{
     SearchIndex,
+    html_text::html_to_text,
     index::{needs_rebuild, write_version},
     schema::to_document,
 };
@@ -434,8 +435,8 @@ impl IntoSubsystem<Error> for SearchSubsystem {
 }
 
 /// Extract the searchable text from raw `.eml` bytes: all text parts of the
-/// body, and the HTML where there is no other text version of it. A text that
-/// is in both can be found twice, but none is missing.
+/// body, and the HTML where there is no text version of it. So words that are
+/// only in the HTML aren't found if there is a shorter text version.
 ///
 /// Returns `Some(body)` when the message parses — the body is an empty string
 /// when it parses but has no text part, which is a valid (searchable) document.

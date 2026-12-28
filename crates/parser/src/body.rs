@@ -6,7 +6,9 @@ use std::{
     iter,
 };
 
-use mail_parser::{MessagePart, PartId, PartKind, PartRole, decoders::html::html_to_text};
+use mail_parser::{MessagePart, PartId, PartKind, PartRole};
+
+use crate::html_text::html_to_text;
 
 /// The parts of the body in both versions, in order. A part outside of any
 /// `multipart/alternative` is in both. For each outermost alternative, the page
@@ -188,7 +190,7 @@ impl RelatedHtml {
     fn parent_of(&self, part: &MessagePart<'_>) -> Option<PartId> {
         let is_attached = part.content_disposition().is_some_and(|disposition| disposition.is_attachment());
         let parent = part.parent().filter(|parent| parent.is_content_type("multipart", "related"))?.id();
-        let starts_with_media = self.media.contains_key(&parent) || !self.body_has_text;
-        (is_html(part) && !is_attached && starts_with_media && !self.texts.contains_key(&parent)).then_some(parent)
+        let has_media = self.media.contains_key(&parent) || !self.body_has_text;
+        (is_html(part) && !is_attached && has_media && !self.texts.contains_key(&parent)).then_some(parent)
     }
 }

@@ -80,6 +80,8 @@ impl JobHandler for ParseMessageHandler {
         let mut attachments = Vec::with_capacity(parsed.attachments.len());
         for att in parsed.attachments {
             let size_bytes = att.bytes.len() as i64;
+            // Written even if the message is already recorded without this
+            // attachment. The file then has no row until MK-65.
             let hash = self.attachment_storage_service.put_if_absent(payload.account_id, &att.bytes).await?;
             attachments.push(ParsedAttachment {
                 content_hash: hash,

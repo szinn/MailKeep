@@ -24,6 +24,7 @@
 //!
 //! [Tantivy]: https://github.com/quickwit-oss/tantivy
 
+mod html_text;
 pub mod index;
 pub mod indexer;
 pub mod schema;
