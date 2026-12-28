@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.17](https://github.com/szinn/MailKeep/compare/v0.1.16..v0.1.17) - 2026-12-28
+
+### Features
+
+- _(core)_ Watch the database and mail storage - ([f9824ed](https://github.com/szinn/MailKeep/commit/f9824ed7775689c97757e670553bbc8d89182a86))
+- _(database)_ Check that the database can be read and written - ([43a89b7](https://github.com/szinn/MailKeep/commit/43a89b7504f52b276a234965aa49ef71989afe59))
+- _(frontend)_ Report problems at /readyz and /statusz - ([7a578ce](https://github.com/szinn/MailKeep/commit/7a578cefcbb109a031e5a35bfac320c8628103fa))
+- _(storage)_ Check that mail storage can be written - ([8cbc625](https://github.com/szinn/MailKeep/commit/8cbc62554542caae539e2bc69317a888b618f833))
+
+### Bug Fixes
+
+- _(cli)_ Show the session library's errors in the log - ([b1d4440](https://github.com/szinn/MailKeep/commit/b1d4440d7d7bda4617288b6a7090cf9c7c7336c0))
+- _(core)_ Refuse a session that has expired - ([8d5882c](https://github.com/szinn/MailKeep/commit/8d5882cd4f96a6dd2ae87d1f417db6b5431d4756))
+- _(frontend)_ Keep cleaning up expired sessions after an error - ([bd7b721](https://github.com/szinn/MailKeep/commit/bd7b721245b26242763ae2fdfc2f12bb1c65d88e))
+- _(frontend)_ Log when a session can't be loaded - ([344adab](https://github.com/szinn/MailKeep/commit/344adab48efc1e1b4bf6ce182ac179a8b8fe01ce))
+- _(parser)_ Treat a < that starts no tag as text - ([cd8b415](https://github.com/szinn/MailKeep/commit/cd8b4155946fea7deeb9b675b7fd063e226a4936))
+- _(parser)_ Recognise every form of remote image address - ([935184e](https://github.com/szinn/MailKeep/commit/935184ecb10cde8a9770a72c3f007acc6c2d12fd))
+
+### Documentation
+
+- _(cli)_ Say that waiting cleanups are tried again - ([2b65914](https://github.com/szinn/MailKeep/commit/2b659145ff0a010c8730f39a259332b868cda7c5))
+
 ## [0.1.16](https://github.com/szinn/MailKeep/compare/v0.1.15..v0.1.16) - 2026-12-28
 
 ### Features
