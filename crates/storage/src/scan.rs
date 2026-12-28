@@ -623,12 +623,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_startup_write_test_is_expected_only_as_a_file_beside_the_accounts() {
+    async fn the_write_test_is_expected_only_as_a_file_beside_the_accounts() {
         let dir = storage();
         let (raw, attachments) = (dir.path().join("raw"), dir.path().join("attachments"));
-        fs::write(raw.join(".mailkeep-write-test"), "ok").unwrap();
+        for root in [&raw, &attachments] {
+            fs::write(root.join(".mailkeep-write-test"), "ok").unwrap();
+        }
         assert_eq!(scan(dir.path()).await, StorageScan::default());
 
+        fs::remove_file(attachments.join(".mailkeep-write-test")).unwrap();
         fs::create_dir(attachments.join(".mailkeep-write-test")).unwrap();
         assert_eq!(names(&scan(dir.path()).await), ["attachments/.mailkeep-write-test"]);
     }

@@ -1,8 +1,9 @@
 //! Filesystem adapter implementing `mk_core::storage` traits.
 //!
 //! `create_filesystem_storage` returns both storage services with a shared
-//! cipher, and the one that creates the data directory layout and validates
-//! writability. It creates nothing itself.
+//! cipher, the one that creates the data directory layout and validates
+//! writability, and the one that checks writing later. It creates nothing
+//! itself.
 //! `open_filesystem_storage_scan` opens existing storage to list what it holds,
 //! without a key and without changing anything.
 
@@ -10,6 +11,7 @@ mod atomic;
 mod attachment;
 mod blob;
 mod error;
+mod health;
 mod path;
 mod raw;
 mod scan;
@@ -20,16 +22,17 @@ use std::{path::Path, sync::Arc};
 pub use error::StorageOpenError;
 use mk_core::{
     crypto::CipherService,
+    health::StorageHealthService,
     storage::{AttachmentStorageService, RawStorageService, StorageSetupService},
 };
 pub use scan::open_filesystem_storage_scan;
 
-use crate::{attachment::FilesystemAttachmentStorage, raw::FilesystemRawStorage, setup::FilesystemStorageSetup};
+use crate::{attachment::FilesystemAttachmentStorage, health::FilesystemStorageHealth, raw::FilesystemRawStorage, setup::FilesystemStorageSetup};
 
 const RAW_DIR: &str = "raw";
 const ATTACHMENTS_DIR: &str = "attachments";
 
-/// Written directly under each root at startup, and removed at once.
+/// Written directly under each root to test writing, and removed at once.
 const WRITE_TEST_FILE: &str = ".mailkeep-write-test";
 
 /// Bundle returned by `create_filesystem_storage`.
@@ -37,6 +40,7 @@ pub struct FilesystemStorage {
     pub raw_storage_service: Arc<dyn RawStorageService>,
     pub attachment_storage_service: Arc<dyn AttachmentStorageService>,
     pub storage_setup_service: Arc<dyn StorageSetupService>,
+    pub storage_health_service: Arc<dyn StorageHealthService>,
 }
 
 /// Build the storage services for `data_dir`, with a shared cipher.
@@ -50,6 +54,7 @@ pub fn create_filesystem_storage(data_dir: &Path, cipher_service: Arc<dyn Cipher
         raw_storage_service: Arc::new(FilesystemRawStorage::new(data_dir.join(RAW_DIR), cipher_service.clone())),
         attachment_storage_service: Arc::new(FilesystemAttachmentStorage::new(data_dir.join(ATTACHMENTS_DIR), cipher_service)),
         storage_setup_service: Arc::new(FilesystemStorageSetup::new(data_dir.to_path_buf())),
+        storage_health_service: Arc::new(FilesystemStorageHealth::new(data_dir.to_path_buf())),
     }
 }
 

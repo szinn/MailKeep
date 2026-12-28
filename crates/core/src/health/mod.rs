@@ -6,6 +6,6 @@
 
 mod service;
 
-pub use service::DatabaseHealthService;
+pub use service::{DatabaseHealthService, StorageHealthService};
 #[cfg(any(test, feature = "test-support"))]
-pub use service::MockDatabaseHealthService;
+pub use service::{MockDatabaseHealthService, MockStorageHealthService};
