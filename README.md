@@ -54,6 +54,9 @@ With Docker:
 docker exec -it <container> /app/mailkeep leftovers --delete A_KYW2RCUH7U6FW
 ```
 
+If a cleanup is still waiting, MailKeep tries it again by itself, at least once a day. To try at
+once, restart the server.
+
 If the server runs in Docker, always use the `docker exec` form. Running the command outside
 the container could damage the database.
 
