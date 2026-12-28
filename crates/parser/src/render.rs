@@ -1,20 +1,24 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    ops::Range,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use mail_parser::{MessageParser, PartKind};
+use mail_parser::{MessageParser, MessagePart, PartKind};
 use mk_core::Error;
 
 use crate::parse::content_type_string;
 
+/// The most bytes that inline images may take up in one page, as written there.
+const MAX_INLINE_IMAGE_BYTES: usize = 40 * 1024 * 1024;
+
 /// Display-ready message body produced from raw `.eml` bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderedBody {
     /// Sanitized HTML ready for the iframe srcdoc, when the message has a
     /// usable HTML body.
@@ -25,6 +29,9 @@ pub struct RenderedBody {
     /// True when the render stripped at least one remote resource because
     /// `load_remote` was false — drives the "Load remote content" affordance.
     pub has_remote_content: bool,
+    /// True when inline images were left out because the page would be too
+    /// large.
+    pub images_left_out: bool,
 }
 
 /// Re-parse the raw `.eml` and produce a display-ready body.
@@ -33,8 +40,13 @@ pub struct RenderedBody {
 /// only `Err` is an unparseable message. `load_remote=false` blocks remote
 /// resources (dropping their `src`) and sets `has_remote_content`; `true`
 /// keeps the real remote `src`. Inline `cid:` images are always resolved to
-/// `data:` URIs and are never gated.
+/// `data:` URIs and are never gated, but one that no longer fits in the page
+/// is left out and sets `images_left_out`.
 pub fn render_message_for_display(raw: &[u8], load_remote: bool) -> Result<RenderedBody, Error> {
+    render_with_limit(raw, load_remote, MAX_INLINE_IMAGE_BYTES)
+}
+
+fn render_with_limit(raw: &[u8], load_remote: bool, max_image_bytes: usize) -> Result<RenderedBody, Error> {
     let msg = MessageParser::default()
         .parse(raw)
         .ok_or_else(|| Error::Validation("mail-parser could not parse message".into()))?;
@@ -48,34 +60,33 @@ pub fn render_message_for_display(raw: &[u8], load_remote: bool) -> Result<Rende
     if !has_real_html {
         let text = msg.body_text(0).map(Cow::into_owned);
         return Ok(RenderedBody {
-            html: None,
             text,
-            has_remote_content: false,
+            ..RenderedBody::default()
         });
     }
+    let image_parts = image_parts(&msg);
+    let images = Arc::new(Mutex::new(InlineImages::new(&image_parts, max_image_bytes)));
+    let removed_remote = Arc::new(AtomicBool::new(false));
     // Safe: `has_real_html` confirms `html_body[0]` resolves to an actual
     // HTML part, so `body_html(0)` returns `Some`.
-    let html = msg.body_html(0).expect("checked has_real_html above");
-
-    let cid_map = build_cid_map(&msg);
-    let removed_remote = Arc::new(AtomicBool::new(false));
-    let sanitized = sanitize_html(&html, load_remote, cid_map, &removed_remote);
+    let sanitized = sanitize_html(&msg.body_html(0).expect("checked has_real_html above"), load_remote, &images, &removed_remote);
 
     // Sanitizing to whitespace-only (e.g. HTML that was entirely script/style)
     // is treated as "no HTML" — fall back to text/plain.
     if sanitized.trim().is_empty() {
         let text = msg.body_text(0).map(Cow::into_owned);
         return Ok(RenderedBody {
-            html: None,
             text,
-            has_remote_content: false,
+            ..RenderedBody::default()
         });
     }
 
+    let images = images.lock().expect("not poisoned");
     Ok(RenderedBody {
-        html: Some(sanitized),
+        html: Some(insert_images(sanitized, &image_parts, &images.placed)),
         text: None,
         has_remote_content: removed_remote.load(Ordering::Relaxed),
+        images_left_out: images.left_out,
     })
 }
 
@@ -85,16 +96,145 @@ fn normalize_cid(id: &str) -> String {
     id.trim().trim_start_matches('<').trim_end_matches('>').to_string()
 }
 
-/// Map each inline part's normalized Content-ID to a `data:` URI of its bytes.
-fn build_cid_map(msg: &mail_parser::Message<'_>) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for part in msg.attachments() {
-        let Some(cid) = part.content_id() else { continue };
-        let mime = content_type_string(&part);
-        let encoded = BASE64.encode(part.decoded());
-        map.insert(normalize_cid(cid), format!("data:{mime};base64,{encoded}"));
+/// The parts an `<img>` can refer to, with their normalized Content-IDs.
+fn image_parts<'m>(msg: &'m mail_parser::Message<'_>) -> Vec<(String, MessagePart<'m>)> {
+    msg.attachments().filter_map(|part| Some((normalize_cid(part.content_id()?), part))).collect()
+}
+
+/// Encloses an index into `InlineImages::placed` where a `cid:` image goes once
+/// the HTML is sanitized. The HTML parser never lets this character through, so
+/// a sender can't write it.
+const PLACEHOLDER: char = '\0';
+
+/// Decides which inline images a page gets. Works with sizes only: the images
+/// are encoded once, straight into the finished page.
+struct InlineImages {
+    by_cid: HashMap<String, InlineImage>,
+    /// Bytes still free for images in the page.
+    room: usize,
+    /// The images that got room. ammonia may still drop the place of one, for
+    /// example in an SVG `<animate>`. Its room is not given back.
+    placed: Vec<InlineImage>,
+    left_out: bool,
+}
+
+#[derive(Clone, Copy)]
+struct InlineImage {
+    /// Index into `image_parts`.
+    part: usize,
+    /// Length of its `data:` URI in the page.
+    len: usize,
+}
+
+impl InlineImages {
+    fn new(parts: &[(String, MessagePart<'_>)], max_bytes: usize) -> Self {
+        let by_cid = parts
+            .iter()
+            .enumerate()
+            .map(|(index, (cid, part))| {
+                let len = data_uri_len(part);
+                (cid.clone(), InlineImage { part: index, len })
+            })
+            .collect();
+        Self {
+            by_cid,
+            room: max_bytes,
+            placed: Vec::new(),
+            left_out: false,
+        }
     }
-    map
+
+    /// Whether `len` more bytes fit in the page. If so, they are used up.
+    fn take_room(&mut self, len: usize) -> bool {
+        if let Some(room) = self.room.checked_sub(len) {
+            self.room = room;
+            return true;
+        }
+        self.left_out = true;
+        false
+    }
+
+    /// The `src` for a `cid:` image, or `None` if it is unknown or doesn't fit.
+    fn place(&mut self, cid: &str) -> Option<String> {
+        let image = *self.by_cid.get(&normalize_cid(cid))?;
+        self.take_room(image.len).then(|| {
+            self.placed.push(image);
+            format!("{PLACEHOLDER}{}{PLACEHOLDER}", self.placed.len() - 1)
+        })
+    }
+}
+
+/// Length of what `push_data_uri` writes.
+fn data_uri_len(part: &MessagePart<'_>) -> usize {
+    let encoded = base64::encoded_len(part.decoded_len(), true).unwrap_or(usize::MAX);
+    "data:;base64,"
+        .len()
+        .saturating_add(escaped_len(&content_type_string(part)))
+        .saturating_add(encoded)
+}
+
+fn push_data_uri(page: &mut String, part: &MessagePart<'_>) {
+    page.push_str("data:");
+    for c in content_type_string(part).chars() {
+        match escape(c) {
+            Some(escaped) => page.push_str(escaped),
+            None => page.push(c),
+        }
+    }
+    page.push_str(";base64,");
+    BASE64.encode_string(part.decoded(), page);
+    #[cfg(test)]
+    ENCODED.with_borrow_mut(|encoded| encoded.push(normalize_cid(part.content_id().unwrap_or_default())));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Content-IDs of the images that `push_data_uri` encoded.
+    static ENCODED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How ammonia writes a character in an attribute value, if not as itself.
+fn escape(c: char) -> Option<&'static str> {
+    match c {
+        '&' => Some("&amp;"),
+        '"' => Some("&quot;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        '\u{a0}' => Some("&nbsp;"),
+        _ => None,
+    }
+}
+
+/// Length of an attribute value in the page.
+fn escaped_len(value: &str) -> usize {
+    value.chars().map(|c| escape(c).map_or(c.len_utf8(), str::len)).sum()
+}
+
+/// Put the images in place of their placeholders.
+fn insert_images(sanitized: String, parts: &[(String, MessagePart<'_>)], placed: &[InlineImage]) -> String {
+    if placed.is_empty() {
+        return sanitized;
+    }
+    let mut page = String::with_capacity(sanitized.len() + placed.iter().map(|image| image.len).sum::<usize>());
+    let mut written: HashMap<usize, Range<usize>> = HashMap::new();
+    // Text and indexes take turns.
+    for (n, piece) in sanitized.split(PLACEHOLDER).enumerate() {
+        if n % 2 == 0 {
+            page.push_str(piece);
+            continue;
+        }
+        let Some(image) = piece.parse().ok().and_then(|index: usize| placed.get(index)) else {
+            continue;
+        };
+        if let Some(copy) = written.get(&image.part) {
+            page.extend_from_within(copy.clone());
+        } else {
+            let start = page.len();
+            push_data_uri(&mut page, &parts[image.part].1);
+            written.insert(image.part, start..page.len());
+        }
+    }
+    page
 }
 
 /// `str::strip_prefix`, ignoring ASCII case.
@@ -103,35 +243,52 @@ fn strip_prefix_any_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     start.eq_ignore_ascii_case(prefix).then_some(rest)
 }
 
-/// Rewrite an `<img src>` value: resolve `cid:` to a `data:` URI; block or keep
-/// remote URLs per `load_remote`; pass everything else through.
-fn rewrite_img_src(value: &str, load_remote: bool, cid_map: &HashMap<String, String>, removed_remote: &Arc<AtomicBool>) -> Option<String> {
+/// Whether a browser would read this address as a `data:` URI. Browsers skip
+/// control characters and spaces before it, and tabs and line breaks anywhere.
+fn is_data_uri(value: &str) -> bool {
+    value
+        .trim_start_matches(|c| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .take(5)
+        .map(|c| c.to_ascii_lowercase())
+        .eq("data:".chars())
+}
+
+/// Rewrite an `<img src>` value: put a placeholder for a `cid:` image; block or
+/// keep remote URLs per `load_remote`; keep `data:` URIs that fit; pass
+/// everything else through.
+fn rewrite_img_src<'a>(value: &'a str, load_remote: bool, images: &Mutex<InlineImages>, removed_remote: &AtomicBool) -> Option<Cow<'a, str>> {
     let trimmed = value.trim();
     // The `cid` URI scheme is case-insensitive (RFC 2392), so match the prefix
     // case-insensitively while preserving the original substring after it.
     if let Some(cid) = strip_prefix_any_case(trimmed, "cid:") {
-        // Unknown cid -> None drops the src (neutral broken-image placeholder).
-        return cid_map.get(&normalize_cid(cid)).cloned();
+        // None drops the src (neutral broken-image placeholder).
+        return images.lock().expect("not poisoned").place(cid).map(Cow::Owned);
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let is_remote = lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//");
-    if is_remote {
-        if load_remote {
-            return Some(value.to_string());
-        }
+    if is_data_uri(value) {
+        let fits = images.lock().expect("not poisoned").take_room(escaped_len(value));
+        return fits.then_some(Cow::Borrowed(value));
+    }
+    let is_remote = ["http://", "https://", "//"]
+        .iter()
+        .any(|prefix| strip_prefix_any_case(trimmed, prefix).is_some());
+    if is_remote && !load_remote {
         removed_remote.store(true, Ordering::Relaxed);
         return None; // block: drop src
     }
-    // data: URIs (already inline) and anything else the scheme filter allows.
-    Some(value.to_string())
+    // Anything else the scheme filter allows.
+    Some(Cow::Borrowed(value))
 }
 
 /// Sanitize with ammonia: tighten URL schemes, force link hardening, delete
 /// `<style>`/`<script>` content, and rewrite `<img src>` via the attribute
 /// filter. The default ammonia allowlist already excludes `script`, `style`,
 /// `iframe`, `object`, `embed`, `form`, `input`, `svg`, `math` and the inline
-/// `style=` attribute, so we do not re-add them.
-fn sanitize_html(html: &str, load_remote: bool, cid_map: HashMap<String, String>, removed_remote: &Arc<AtomicBool>) -> String {
+/// `style=` attribute, so we do not re-add them. `insert_images` completes the
+/// result.
+fn sanitize_html(html: &str, load_remote: bool, images: &Arc<Mutex<InlineImages>>, removed_remote: &Arc<AtomicBool>) -> String {
+    let images = Arc::clone(images);
     let removed_remote = Arc::clone(removed_remote);
     // `data`/`cid` are included so the attribute filter can resolve inline
     // images to data: URIs regardless of ammonia's scheme-check ordering.
@@ -147,15 +304,20 @@ fn sanitize_html(html: &str, load_remote: bool, cid_map: HashMap<String, String>
         .set_tag_attribute_value("a", "target", "_blank")
         .attribute_filter(move |element, attribute, value| {
             if element == "img" && attribute == "src" {
-                return rewrite_img_src(value, load_remote, &cid_map, &removed_remote).map(Cow::Owned);
+                return rewrite_img_src(value, load_remote, &images, &removed_remote);
             }
             Some(Cow::Borrowed(value))
         });
-    builder.clean(html).to_string()
+    // `to_string` would hold the page twice.
+    let mut sanitized = Vec::with_capacity(html.len());
+    builder.clean(html).write_to(&mut sanitized).expect("writing to memory can't fail");
+    String::from_utf8(sanitized).expect("ammonia writes UTF-8")
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     fn render(fixture: &[u8], load_remote: bool) -> RenderedBody {
@@ -294,5 +456,172 @@ mod tests {
         }
         let html = render(&html_message("<img src=\"CID:日本\" alt=\"x\">"), false).html.unwrap();
         assert_eq!(html.trim(), "<img alt=\"x\">");
+    }
+
+    /// An HTML message with inline parts, given as Content-ID, type and bytes.
+    fn related_message(html: &str, images: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        let mut raw = format!(
+            "From: alice@example.com\nContent-Type: multipart/related; boundary=\"b1\"\n\n--b1\nContent-Type: text/html; \
+             charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n{html}\n"
+        );
+        for (cid, content_type, bytes) in images {
+            let body = BASE64.encode(bytes);
+            let _ = write!(
+                raw,
+                "--b1\nContent-Type: {content_type}\nContent-ID: <{cid}>\nContent-Transfer-Encoding: base64\n\n{body}\n"
+            );
+        }
+        raw.push_str("--b1--\n");
+        raw.into_bytes()
+    }
+
+    #[test]
+    fn ordinary_message_gives_the_same_page_as_before_the_limit() {
+        let raw = related_message(
+            "<p>Hi &amp; bye\u{a0}日本</p><img src=\"cid:a\" alt=\"A\" width=\"10\"><img alt=\"B\" src=\" CID:&lt;b&gt; \">\
+             <img src=\"cid:a\"><img src='data:image/svg+xml,<svg a=\"1\">&amp;\u{a0}'><img src=\"pic.png\"><img src=\"cid:none\" alt=\"N\">\
+             <img src=\"https://x.example/i.png\"><a href=\"https://x.example/\">x</a>",
+            &[("a", "image/png", b"first"), ("b", "image/x&y", b"second"), ("unused", "image/png", b"unused")],
+        );
+        let page = |remote: &str| {
+            format!(
+                "<p>Hi &amp; bye&nbsp;日本</p><img src=\"data:image/png;base64,Zmlyc3Q=\" alt=\"A\" width=\"10\">\
+                 <img alt=\"B\" src=\"data:image/x&amp;y;base64,c2Vjb25k\"><img src=\"data:image/png;base64,Zmlyc3Q=\">\
+                 <img src=\"data:image/svg+xml,&lt;svg a=&quot;1&quot;&gt;&amp;&nbsp;\"><img src=\"pic.png\"><img alt=\"N\">\
+                 <img{remote}><a href=\"https://x.example/\" target=\"_blank\" rel=\"noopener noreferrer\">x</a>"
+            )
+        };
+        assert_eq!(render(&raw, false).html.unwrap().trim(), page(""));
+        assert_eq!(render(&raw, true).html.unwrap().trim(), page(" src=\"https://x.example/i.png\""));
+    }
+
+    #[test]
+    fn images_stay_in_their_places_in_unusual_html() {
+        let raw = related_message(
+            "x\0y&#0;<p title=\"\0&#0;\">\0</p><svg><![CDATA[\0]]><a><img src=\"cid:b\" alt=\"b\"></a><foreignObject>\0<img src=\"cid:a\" \
+             alt=\"a\"></foreignObject></svg><math><mi>\0<img src=\"cid:b\" alt=\"b\"></mi></math><table>\0<img src=\"cid:a\" alt=\"a\"><tr><td><img \
+             src=\"cid:b\" alt=\"b\"></td></tr></table><select><option selected><img src=\"cid:a\" alt=\"a\"></option></select><form><img src=\"cid:b\" \
+             alt=\"b\"></form><template><img src=\"cid:a\" alt=\"a\"></template><textarea>\0<img src=\"cid:a\"></textarea><img src=\"cid:a\" alt=\"a\">",
+            &[("a", "image/png", b"first"), ("b", "image/png", b"second")],
+        );
+        let html = render(&raw, false).html.unwrap();
+        assert!(!html.contains('\0'), "{html:?}");
+        let images: Vec<_> = html.split("<img ").skip(1).map(|img| img.split('>').next().unwrap()).collect();
+        assert!(images.len() >= 7, "{html}");
+        for img in images {
+            assert!(
+                img == "src=\"data:image/png;base64,Zmlyc3Q=\" alt=\"a\"" || img == "src=\"data:image/png;base64,c2Vjb25k\" alt=\"b\"",
+                "{img} in {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_dropped_with_its_element_does_not_shift_the_others() {
+        // ammonia asks for the `values` of the `<animate>`, then drops it.
+        let raw = related_message(
+            "<img id=q src=cid:b><svg><animate href=\"#q\" attributeName=src values=\"cid:a;cid:a\"></animate></svg><img src=cid:b>",
+            &[("a", "image/png", b"first"), ("b", "image/png", b"second")],
+        );
+        let image = "<img src=\"data:image/png;base64,c2Vjb25k\">";
+        assert_eq!(render(&raw, false).html.unwrap().trim(), format!("{image}{image}"));
+    }
+
+    #[test]
+    fn an_image_is_encoded_once_and_only_if_the_page_shows_it() {
+        let raw = related_message(
+            "<img src=\"cid:shown\"><img src=\"cid:shown\"><img src=\"cid:large\">",
+            &[
+                ("unused", "image/png", b"unused"),
+                ("shown", "image/png", b"shown"),
+                ("large", "image/png", &[0; 300]),
+            ],
+        );
+        ENCODED.take();
+        let (html, left_out) = page_with_room(&raw, 100);
+        assert_eq!(html.matches("data:").count(), 2);
+        assert!(left_out);
+        // `page_with_room` renders twice.
+        assert_eq!(ENCODED.take(), ["shown", "shown"]);
+    }
+
+    /// The page with room for `max` bytes of inline images, and whether images
+    /// were left out. Must be the same with remote images loaded.
+    fn page_with_room(raw: &[u8], max: usize) -> (String, bool) {
+        let out = render_with_limit(raw, false, max).unwrap();
+        assert_eq!(render_with_limit(raw, true, max).unwrap(), out);
+        assert!(!out.has_remote_content);
+        (out.html.unwrap().trim().to_string(), out.images_left_out)
+    }
+
+    #[test]
+    fn copies_of_an_image_stop_at_the_limit_and_smaller_ones_still_appear() {
+        let raw = related_message(
+            &format!("{}<img src=\"cid:small\" alt=\"s\">", "<img src=\"cid:big\" alt=\"b\">".repeat(1000)),
+            &[("big", "image/png", &[0; 300]), ("small", "image/png", b"abc")],
+        );
+        let big = format!("data:image/png;base64,{}", "A".repeat(400));
+        let small = "data:image/png;base64,YWJj";
+        let (html, left_out) = page_with_room(&raw, 3 * big.len() + small.len());
+        assert_eq!(
+            html,
+            format!(
+                "{}{}<img src=\"{small}\" alt=\"s\">",
+                format!("<img src=\"{big}\" alt=\"b\">").repeat(3),
+                "<img alt=\"b\">".repeat(997)
+            )
+        );
+        assert!(left_out);
+    }
+
+    #[test]
+    fn the_limit_counts_every_byte_that_ends_up_in_the_page() {
+        for (html, content_type) in [
+            ("<img src=\"cid:a\">", "image/png"),
+            ("<img src=\"cid:a\">", "image/x&y"),
+            ("<img src='data:image/svg+xml,<svg a=\"1\">&amp;\u{a0}日本'>", "image/png"),
+        ] {
+            let raw = related_message(html, &[("a", content_type, b"ab")]);
+            let full = render(&raw, false).html.unwrap().trim().to_string();
+            let size = full.len() - "<img src=\"\">".len();
+            assert_eq!(page_with_room(&raw, size), (full, false), "{html}");
+            assert_eq!(page_with_room(&raw, size - 1), ("<img>".to_string(), true), "{html}");
+        }
+    }
+
+    #[test]
+    fn images_written_into_the_html_share_the_limit_in_page_order() {
+        let data = "data:image/png;base64,YWJj";
+        let raw = related_message(
+            &format!("<img src=\"{data}\"><img src=\"cid:a\"><img src=\"{data}\"><img src=\"cid:a\">"),
+            &[("a", "image/png", b"xyz")],
+        );
+        let (html, left_out) = page_with_room(&raw, 2 * data.len());
+        assert_eq!(html, format!("<img src=\"{data}\"><img src=\"data:image/png;base64,eHl6\"><img><img>"));
+        assert!(left_out);
+    }
+
+    #[test]
+    fn a_data_address_is_recognized_as_browsers_do() {
+        for src in [
+            "DATA:image/png;base64,YWJj",
+            " \u{1}data:image/png;base64,YWJj",
+            "da\tt\na:image/png;base64,YWJj",
+        ] {
+            let (html, left_out) = page_with_room(&html_message(&format!("<img src=\"{src}\" alt=\"x\">")), 10);
+            assert_eq!((html.as_str(), left_out), ("<img alt=\"x\">", true), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn only_images_over_the_limit_are_reported_as_left_out() {
+        let raw = related_message(
+            "<img src=\"cid:none\" alt=\"gone\"><img src=\"https://x.example/i.png\"><img src=\"pic.png\">",
+            &[("unused", "image/png", &[0; 300])],
+        );
+        let out = render_with_limit(&raw, false, 0).unwrap();
+        assert_eq!(out.html.unwrap().trim(), "<img alt=\"gone\"><img><img src=\"pic.png\">");
+        assert!(out.has_remote_content);
+        assert!(!out.images_left_out);
     }
 }

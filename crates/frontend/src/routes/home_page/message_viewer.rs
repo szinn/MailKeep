@@ -445,8 +445,8 @@ mod tests {
     fn build_dto_maps_headers_body_and_attachments() {
         let rendered = RenderedBody {
             html: Some("<p>hi</p>".into()),
-            text: None,
             has_remote_content: true,
+            ..RenderedBody::default()
         };
         let dto = build_dto(&sample_message(), &[sample_attachment()], Some(rendered));
         assert_eq!(dto.subject.as_deref(), Some("Hi"));
