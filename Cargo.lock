@@ -4749,6 +4749,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
+ "html5ever",
  "insta",
  "mail-parser",
  "mk-core",

@@ -1,3 +1,4 @@
+mod complexity;
 mod handler;
 mod parse;
 mod render;

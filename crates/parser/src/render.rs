@@ -9,10 +9,13 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use mail_parser::{MessageParser, MessagePart, PartKind};
+use mail_parser::{MessageParser, MessagePart, PartKind, decoders::html::html_to_text};
 use mk_core::Error;
 
-use crate::parse::content_type_string;
+use crate::{
+    complexity::{HtmlLimits, is_too_complex},
+    parse::content_type_string,
+};
 
 /// The most bytes that inline images may take up in one page, as written there.
 const MAX_INLINE_IMAGE_BYTES: usize = 40 * 1024 * 1024;
@@ -32,6 +35,9 @@ pub struct RenderedBody {
     /// True when inline images were left out because the page would be too
     /// large.
     pub images_left_out: bool,
+    /// True when the HTML is too complex to show, so that `text` stands in for
+    /// it.
+    pub only_text_shown: bool,
 }
 
 /// Re-parse the raw `.eml` and produce a display-ready body.
@@ -41,12 +47,13 @@ pub struct RenderedBody {
 /// resources (dropping their `src`) and sets `has_remote_content`; `true`
 /// keeps the real remote `src`. Inline `cid:` images are always resolved to
 /// `data:` URIs and are never gated, but one that no longer fits in the page
-/// is left out and sets `images_left_out`.
+/// is left out and sets `images_left_out`. HTML that would take too much memory
+/// or time to sanitize is replaced by its text, which sets `only_text_shown`.
 pub fn render_message_for_display(raw: &[u8], load_remote: bool) -> Result<RenderedBody, Error> {
-    render_with_limit(raw, load_remote, MAX_INLINE_IMAGE_BYTES)
+    render_with_limits(raw, load_remote, MAX_INLINE_IMAGE_BYTES, HtmlLimits::PAGE)
 }
 
-fn render_with_limit(raw: &[u8], load_remote: bool, max_image_bytes: usize) -> Result<RenderedBody, Error> {
+fn render_with_limits(raw: &[u8], load_remote: bool, max_image_bytes: usize, html_limits: HtmlLimits) -> Result<RenderedBody, Error> {
     let msg = MessageParser::default()
         .parse(raw)
         .ok_or_else(|| Error::Validation("mail-parser could not parse message".into()))?;
@@ -64,12 +71,24 @@ fn render_with_limit(raw: &[u8], load_remote: bool, max_image_bytes: usize) -> R
             ..RenderedBody::default()
         });
     }
+    // Safe: `has_real_html` confirms `html_body[0]` resolves to an actual
+    // HTML part, so `body_html(0)` returns `Some`.
+    let html = msg.body_html(0).expect("checked has_real_html above");
+    if is_too_complex(&html, html_limits) {
+        // An empty text part next to the HTML is common.
+        let own_text = msg.body_text(0).filter(|text| !text.trim().is_empty());
+        return Ok(RenderedBody {
+            text: Some(own_text.map_or_else(|| html_to_text(&html), Cow::into_owned)),
+            only_text_shown: true,
+            ..RenderedBody::default()
+        });
+    }
+
     let image_parts = image_parts(&msg);
     let images = Arc::new(Mutex::new(InlineImages::new(&image_parts, max_image_bytes)));
     let removed_remote = Arc::new(AtomicBool::new(false));
-    // Safe: `has_real_html` confirms `html_body[0]` resolves to an actual
-    // HTML part, so `body_html(0)` returns `Some`.
-    let sanitized = sanitize_html(&msg.body_html(0).expect("checked has_real_html above"), load_remote, &images, &removed_remote);
+    let sanitized = sanitize_html(&html, load_remote, &images, &removed_remote);
+    drop(html);
 
     // Sanitizing to whitespace-only (e.g. HTML that was entirely script/style)
     // is treated as "no HTML" — fall back to text/plain.
@@ -87,6 +106,7 @@ fn render_with_limit(raw: &[u8], load_remote: bool, max_image_bytes: usize) -> R
         text: None,
         has_remote_content: removed_remote.load(Ordering::Relaxed),
         images_left_out: images.left_out,
+        only_text_shown: false,
     })
 }
 
@@ -245,7 +265,7 @@ fn strip_prefix_any_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// Whether a browser would read this address as a `data:` URI. Browsers skip
 /// control characters and spaces before it, and tabs and line breaks anywhere.
-fn is_data_uri(value: &str) -> bool {
+pub(crate) fn is_data_uri(value: &str) -> bool {
     value
         .trim_start_matches(|c| c <= ' ')
         .chars()
@@ -548,8 +568,8 @@ mod tests {
     /// The page with room for `max` bytes of inline images, and whether images
     /// were left out. Must be the same with remote images loaded.
     fn page_with_room(raw: &[u8], max: usize) -> (String, bool) {
-        let out = render_with_limit(raw, false, max).unwrap();
-        assert_eq!(render_with_limit(raw, true, max).unwrap(), out);
+        let out = render_with_limits(raw, false, max, HtmlLimits::PAGE).unwrap();
+        assert_eq!(render_with_limits(raw, true, max, HtmlLimits::PAGE).unwrap(), out);
         assert!(!out.has_remote_content);
         (out.html.unwrap().trim().to_string(), out.images_left_out)
     }
@@ -619,9 +639,90 @@ mod tests {
             "<img src=\"cid:none\" alt=\"gone\"><img src=\"https://x.example/i.png\"><img src=\"pic.png\">",
             &[("unused", "image/png", &[0; 300])],
         );
-        let out = render_with_limit(&raw, false, 0).unwrap();
+        let out = render_with_limits(&raw, false, 0, HtmlLimits::PAGE).unwrap();
         assert_eq!(out.html.unwrap().trim(), "<img alt=\"gone\"><img><img src=\"pic.png\">");
         assert!(out.has_remote_content);
         assert!(!out.images_left_out);
+    }
+
+    /// Limits low enough for small tests.
+    const LOW: HtmlLimits = HtmlLimits {
+        elements: 50,
+        depth: 10,
+        text: 1000,
+        ..HtmlLimits::PAGE
+    };
+
+    /// HTML that is over one of the `LOW` limits, each with the word "hello".
+    fn too_complex() -> [String; 4] {
+        [
+            format!("<p><b title=1><b title=2><b title=3><b title=4>{}hello", "<p>x".repeat(10)),
+            format!("<p title='{}'>hello", "x".repeat(1000)),
+            format!("{}hello", "<div>".repeat(11)),
+            format!("{}hello", "<br>".repeat(51)),
+        ]
+    }
+
+    #[test]
+    fn too_complex_html_is_replaced_by_its_text() {
+        for html in too_complex() {
+            let raw = html_message(&format!("{html} &lt;b&gt;<img src=\"https://x.example/i.png\">"));
+            for load_remote in [false, true] {
+                let out = render_with_limits(&raw, load_remote, 1000, LOW).unwrap();
+                assert!(out.text.as_ref().unwrap().trim().ends_with("hello <b>"), "{out:?}");
+                let expected = RenderedBody {
+                    text: out.text.clone(),
+                    only_text_shown: true,
+                    ..RenderedBody::default()
+                };
+                assert_eq!(out, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn too_complex_html_is_replaced_by_the_text_part_unless_that_is_empty() {
+        for (own_text, expected) in [("own text", "own text"), (" ", "hello")] {
+            for html in too_complex() {
+                let raw = format!(
+                    "From: alice@example.com\nContent-Type: multipart/alternative; boundary=\"b1\"\n\n--b1\nContent-Type: \
+                     text/plain\n\n{own_text}\n--b1\nContent-Type: text/html\n\n{html}\n--b1--\n"
+                );
+                let out = render_with_limits(raw.as_bytes(), false, 1000, LOW).unwrap();
+                assert!(out.only_text_shown);
+                assert_eq!(out.html, None);
+                assert!(out.text.as_ref().unwrap().trim().ends_with(expected), "{out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_image_in_the_html_does_not_make_it_too_complex() {
+        let raw = html_message(&format!("<p>hello</p><img alt=\"x\" src=\"data:image/png;base64,{}\">", "A".repeat(2000)));
+        let shown = render_with_limits(&raw, false, 3000, LOW).unwrap();
+        assert_eq!(shown, render(&raw, false));
+        let left_out = render_with_limits(&raw, false, 1000, LOW).unwrap();
+        assert_eq!(left_out.html.unwrap().trim(), "<p>hello</p><img alt=\"x\">");
+        assert!(left_out.images_left_out);
+        assert!(!left_out.only_text_shown);
+    }
+
+    #[test]
+    fn html_at_a_limit_gives_the_same_page_as_without_limits() {
+        for (html, limits) in [
+            (
+                "<p><b title=1><b title=2>a<p>b",
+                HtmlLimits {
+                    elements: 6,
+                    ..HtmlLimits::PAGE
+                },
+            ),
+            ("<div><div><div>a</div></div></div>", HtmlLimits { depth: 3, ..HtmlLimits::PAGE }),
+            ("<p title=abc>0123456789", HtmlLimits { text: 19, ..HtmlLimits::PAGE }),
+        ] {
+            // Without the line break after the HTML.
+            let raw = related_message(html, &[]);
+            assert_eq!(render_with_limits(&raw, false, 1000, limits).unwrap(), render(&raw, false), "{html}");
+        }
     }
 }
