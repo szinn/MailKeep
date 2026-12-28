@@ -159,6 +159,26 @@ impl MessageRepository for MessageRepositoryAdapter {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn list_oldest_content_hashes(&self, transaction: &dyn Transaction, account_id: AccountId, limit: u32) -> Result<Vec<ContentHash>, Error> {
+        if account_id == 0 {
+            return Err(Error::InvalidId(account_id));
+        }
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+        // No tie-break by ID: the index on account and sent date serves this
+        // order without sorting.
+        let hashes: Vec<String> = prelude::Messages::find()
+            .select_only()
+            .column(messages::Column::ContentHash)
+            .filter(messages::Column::AccountId.eq(account_id as i64))
+            .order_by_with_nulls(messages::Column::SentDate, Order::Asc, NullOrdering::Last)
+            .limit(u64::from(limit))
+            .into_tuple()
+            .all(transaction)
+            .await
+            .map_err(handle_dberr)?;
+        hashes.iter().map(ContentHash::from_hex).collect()
+    }
+
     async fn list_by_ids_for_user(&self, transaction: &dyn Transaction, user_id: mk_core::user::UserId, ids: &[MessageId]) -> Result<Vec<Message>, Error> {
         if user_id == 0 {
             return Err(Error::InvalidId(user_id));
@@ -450,6 +470,39 @@ mod tests {
         let row2 = new_row(account_id, "<dup@example.com>");
         let result = svc.message_repository().create(&*tx, row2).await;
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Constraint(_)))));
+    }
+
+    #[tokio::test]
+    async fn oldest_content_hashes_are_ordered_by_sent_date_with_nulls_last() {
+        use chrono::{Duration, TimeZone, Utc};
+
+        let svc = setup().await;
+        let user_id = make_user(&svc, "alice", "alice@example.com").await;
+        let account_id = make_account(&svc, user_id, "example.com").await;
+        let other_id = make_account(&svc, user_id, "example.org").await;
+        let tx = svc.repository().begin().await.unwrap();
+        let base = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        for (account_id, name, day) in [
+            (account_id, "undated", None),
+            (account_id, "third", Some(3)),
+            (account_id, "first", Some(1)),
+            (other_id, "other", Some(0)),
+            (account_id, "second", Some(2)),
+        ] {
+            let row = NewMessageRow {
+                sent_date: day.map(|day| base + Duration::days(day)),
+                ..new_row(account_id, name)
+            };
+            svc.message_repository().create(&*tx, row).await.unwrap();
+        }
+
+        for limit in [1, 3, 20] {
+            let hashes = svc.message_repository().list_oldest_content_hashes(&*tx, account_id, limit).await.unwrap();
+            let expected = ["first", "second", "third", "undated"].map(|name| ContentHash::compute(name.as_bytes()));
+            assert_eq!(hashes, expected[..expected.len().min(limit as usize)]);
+        }
+        let result = svc.message_repository().list_oldest_content_hashes(&*tx, 0, 20).await;
+        assert!(matches!(result, Err(Error::InvalidId(0))));
     }
 
     #[tokio::test]

@@ -13,6 +13,19 @@ If MailKeep is behind an HTTPS proxy, set this to the HTTPS address, for example
 HTTP, so signing in works only over HTTPS. If you open MailKeep over plain HTTP instead,
 the login form comes back without an error.
 
+## If MailKeep doesn't find its mail
+
+At every start, MailKeep looks for some of the messages that it has stored. If it finds none,
+it doesn't start, so that new mail doesn't end up on the wrong disk. Usually the storage isn't
+mounted, or `MAILKEEP__STORAGE_PATH` names another folder. Correct that and start MailKeep again.
+
+If you're moving the storage, copy all of it before you start MailKeep.
+
+If the stored mail is really lost and you want to go on without it, first make sure that the
+right storage is mounted. Then create an empty file named `mailkeep-accept-storage` in the
+storage folder, beside `raw` and `attachments` if they exist, and start MailKeep. Old messages
+stay in the list, but can't be opened.
+
 ## Mail left behind by deleted accounts
 
 Deleting an account also deletes its stored mail. If that failed, or the account was deleted

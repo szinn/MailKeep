@@ -28,17 +28,15 @@ impl JobRow {
         jobs::Column::CompletedAt,
         jobs::Column::ErrorMessage,
     ];
-}
 
-impl FromQueryResult for JobRow {
-    fn from_query_result(res: &QueryResult, pre: &str) -> Result<Self, DbErr> {
+    fn read(res: &QueryResult, pre: &str, payload: Result<serde_json::Value, DbErr>) -> Result<JobRecord, DbErr> {
         let id = res.try_get(pre, "id")?;
         let read = || {
             let status: String = res.try_get(pre, "status")?;
             let time = |column| Ok::<_, DbErr>(res.try_get::<Option<DateTimeWithTimeZone>>(pre, column)?.map(|t| t.with_timezone(&Utc)));
             Ok(JobRecord {
                 id,
-                payload: res.try_get(pre, "payload")?,
+                payload: payload?,
                 status: jobs::str_to_job_status(&status).ok_or_else(|| DbErr::Type(format!("unknown status '{status}'")))?,
                 scheduled_at: res.try_get::<DateTimeWithTimeZone>(pre, "scheduled_at")?.with_timezone(&Utc),
                 started_at: time("started_at")?,
@@ -46,7 +44,22 @@ impl FromQueryResult for JobRow {
                 error_message: res.try_get(pre, "error_message")?,
             })
         };
-        read().map(Self).map_err(|e: DbErr| DbErr::Type(format!("can't read job {id}: {e}")))
+        read().map_err(|e: DbErr| DbErr::Type(format!("can't read job {id}: {e}")))
+    }
+}
+
+impl FromQueryResult for JobRow {
+    fn from_query_result(res: &QueryResult, pre: &str) -> Result<Self, DbErr> {
+        Self::read(res, pre, res.try_get(pre, "payload")).map(Self)
+    }
+}
+
+/// Like [`JobRow`], but a payload that isn't valid JSON is null.
+struct AnyPayloadJobRow(JobRecord);
+
+impl FromQueryResult for AnyPayloadJobRow {
+    fn from_query_result(res: &QueryResult, pre: &str) -> Result<Self, DbErr> {
+        JobRow::read(res, pre, Ok(res.try_get(pre, "payload").unwrap_or_default())).map(Self)
     }
 }
 
@@ -366,6 +379,31 @@ impl JobRepository for JobRepositoryAdapter {
             .filter(jobs::Column::Status.is_in([jobs::job_status_to_str(&JobStatus::Pending), jobs::job_status_to_str(&JobStatus::Running)]))
             .order_by_asc(jobs::Column::Id)
             .into_model::<JobRow>()
+            .all(db_tx)
+            .await
+            .map_err(handle_dberr)?;
+
+        Ok(rows.into_iter().map(|row| row.0).collect())
+    }
+
+    async fn list_unfinished_after(&self, transaction: &dyn Transaction, job_type: &str, after: JobId, limit: u32) -> Result<Vec<JobRecord>, Error> {
+        if limit == 0 {
+            return Err(Error::InvalidPageSize(0));
+        }
+        let db_tx = TransactionImpl::get_db_transaction(transaction)?;
+
+        // "Neither completed nor failed", because for "pending or running"
+        // SQLite uses an index on the status, and then sorts all of those jobs
+        // for every page. This way it walks the primary key.
+        let rows = prelude::Jobs::find()
+            .select_only()
+            .columns(JobRow::COLUMNS)
+            .filter(jobs::Column::JobType.eq(job_type))
+            .filter(jobs::Column::Status.is_not_in([jobs::job_status_to_str(&JobStatus::Completed), jobs::job_status_to_str(&JobStatus::Failed)]))
+            .filter(jobs::Column::Id.gt(after))
+            .order_by_asc(jobs::Column::Id)
+            .limit(u64::from(limit))
+            .into_model::<AnyPayloadJobRow>()
             .all(db_tx)
             .await
             .map_err(handle_dberr)?;
@@ -1012,6 +1050,18 @@ mod tests {
             [(ids[2], JobStatus::Running), (ids[3], JobStatus::Pending), (delayed.id, JobStatus::Pending)]
         );
         assert_eq!(jobs[2].payload, serde_json::json!({ "n": 1 }));
+
+        let mut pages = vec![];
+        let mut after = 0;
+        loop {
+            let page = repo.list_unfinished_after(&*tx, "test", after, 2).await.unwrap();
+            let Some(last) = page.last() else { break };
+            after = last.id;
+            pages.extend(page);
+        }
+        assert_eq!(pages, jobs, "the same, page by page");
+        let result = repo.list_unfinished_after(&*tx, "test", 0, 0).await;
+        assert!(matches!(result, Err(Error::InvalidPageSize(0))));
     }
 
     #[tokio::test]
@@ -1029,6 +1079,25 @@ mod tests {
         let error = repo.list_unfinished_by_type(&*tx, "test").await.unwrap_err();
 
         assert!(error.to_string().contains(&format!("job {id}")), "{error}");
+    }
+
+    #[tokio::test]
+    async fn list_unfinished_after_returns_null_for_a_payload_that_is_not_json() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.job_repository();
+        let bad = repo.enqueue_raw(&*tx, "test", serde_json::json!({}), 0).await.unwrap().id;
+        jobs::Entity::update_many()
+            .col_expr(jobs::Column::Payload, Expr::value("{not json"))
+            .exec(TransactionImpl::get_db_transaction(&*tx).unwrap())
+            .await
+            .unwrap();
+        let good = repo.enqueue_raw(&*tx, "test", serde_json::json!({ "n": 1 }), 0).await.unwrap().id;
+
+        let jobs = repo.list_unfinished_after(&*tx, "test", 0, 10).await.unwrap();
+
+        let found: Vec<_> = jobs.into_iter().map(|job| (job.id, job.payload)).collect();
+        assert_eq!(found, [(bad, serde_json::Value::Null), (good, serde_json::json!({ "n": 1 }))]);
     }
 
     // ─── delete_old_jobs

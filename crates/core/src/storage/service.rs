@@ -26,7 +26,8 @@ pub trait RawStorageService: Send + Sync {
     /// if the stored ciphertext is tampered or bound to a different account.
     async fn get(&self, account_id: AccountId, key: &ContentHash) -> Result<Vec<u8>, Error>;
 
-    /// Reports whether a blob is stored. Does not read or decrypt.
+    /// Reports whether a blob is stored. Does not read or decrypt. If that
+    /// can't be told, it's an error.
     async fn exists(&self, account_id: AccountId, key: &ContentHash) -> Result<bool, Error>;
 
     /// Remove all blobs for the given account; having none is not an error. A

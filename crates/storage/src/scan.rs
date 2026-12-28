@@ -21,9 +21,8 @@ use crate::{
 
 /// Open existing storage at `data_dir` to list what it holds.
 ///
-/// Unlike `create_filesystem_storage` this needs no key and creates nothing, so
-/// storage that isn't mounted is `StorageOpenError::NotFound` rather than a new
-/// and empty one.
+/// Needs no key and creates nothing, so storage that isn't mounted is
+/// `StorageOpenError::NotFound`.
 pub async fn open_filesystem_storage_scan(data_dir: &Path) -> Result<Arc<dyn StorageScanService>, StorageOpenError> {
     for name in [RAW_DIR, ATTACHMENTS_DIR] {
         let path = data_dir.join(name);
@@ -309,11 +308,11 @@ mod tests {
         time::{Duration, Instant, UNIX_EPOCH},
     };
 
-    use mk_core::{crypto::create_cipher_service, types::ContentHash};
+    use mk_core::{storage::ACCEPT_FILE, types::ContentHash};
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{create_filesystem_storage, path::blob_path};
+    use crate::{path::blob_path, setup::testing::prepared_storage};
 
     /// Storage with empty `raw/` and `attachments/`.
     fn storage() -> TempDir {
@@ -366,7 +365,7 @@ mod tests {
     #[tokio::test]
     async fn counts_what_storage_writes() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), create_cipher_service("test-secret")).await.unwrap();
+        let storage = prepared_storage(&dir).await;
         storage.raw_storage_service.put_if_absent(7, b"one").await.unwrap();
         storage.raw_storage_service.put_if_absent(7, b"two").await.unwrap();
         storage.attachment_storage_service.put_if_absent(7, b"three").await.unwrap();
@@ -386,6 +385,17 @@ mod tests {
         assert!(files.first_saved_at.is_some());
         assert_eq!(names(&scan), Vec::<String>::new());
         assert_eq!(tree(dir.path()), before, "scanning changes nothing");
+    }
+
+    /// It isn't mail, so it's neither a leftover nor unexpected.
+    #[tokio::test]
+    async fn accept_file_is_ignored_and_stays() {
+        let dir = storage();
+        fs::write(dir.path().join(ACCEPT_FILE), "").unwrap();
+
+        assert_eq!(scan(dir.path()).await, StorageScan::default());
+
+        assert!(dir.path().join(ACCEPT_FILE).is_file());
     }
 
     #[tokio::test]

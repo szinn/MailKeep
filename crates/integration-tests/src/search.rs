@@ -61,7 +61,8 @@ async fn setup() -> SearchCtx {
     // decrypt-on-demand read path runs for real.
     let cipher = create_cipher_service("integration-search-secret");
     let storage_dir = TempDir::new().unwrap();
-    let storage = create_filesystem_storage(storage_dir.path(), cipher.clone()).await.unwrap();
+    let storage = create_filesystem_storage(storage_dir.path(), cipher.clone());
+    storage.storage_setup_service.prepare().await.unwrap();
 
     // Real Tantivy index + read service sharing one Arc.
     let index_dir = TempDir::new().unwrap();

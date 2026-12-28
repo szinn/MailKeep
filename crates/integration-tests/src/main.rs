@@ -26,6 +26,9 @@ mod leftovers;
 mod search;
 
 #[cfg(feature = "sqlite")]
+mod storage_check;
+
+#[cfg(feature = "sqlite")]
 mod user_delete;
 
 #[cfg(feature = "sqlite")]

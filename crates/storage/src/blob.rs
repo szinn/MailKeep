@@ -73,7 +73,6 @@ mod tests {
         },
     };
 
-    use mk_core::crypto::create_cipher_service;
     use tempfile::TempDir;
     use tokio::runtime::Runtime;
     use tracing::{
@@ -84,7 +83,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{ATTACHMENTS_DIR, FilesystemStorage, RAW_DIR, create_filesystem_storage};
+    use crate::{ATTACHMENTS_DIR, FilesystemStorage, RAW_DIR, setup::testing::prepared_storage};
 
     const ACCOUNT: AccountId = 7;
     const CONTENT: &[u8] = b"the only copy of a message";
@@ -102,7 +101,7 @@ mod tests {
     impl Storage {
         async fn new(kind: &'static str) -> Self {
             let dir = TempDir::new().unwrap();
-            let services = create_filesystem_storage(dir.path(), create_cipher_service("test-secret")).await.unwrap();
+            let services = prepared_storage(&dir).await;
             let logs = Logs::default();
             let guard = tracing::subscriber::set_default(logs.clone());
             Self {

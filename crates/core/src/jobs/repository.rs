@@ -81,6 +81,14 @@ pub trait JobRepository: Send + Sync {
     /// order. Fails, naming the job, if one can't be read.
     async fn list_unfinished_by_type(&self, transaction: &dyn Transaction, job_type: &str) -> Result<Vec<JobRecord>, Error>;
 
+    /// Like [`Self::list_unfinished_by_type`], but only the jobs whose ID is
+    /// greater than `after`, capped at `limit`. Pass 0 to start, then the last
+    /// ID of each result.
+    ///
+    /// A payload that isn't valid JSON is returned as null, so that one bad job
+    /// doesn't hide the others.
+    async fn list_unfinished_after(&self, transaction: &dyn Transaction, job_type: &str, after: JobId, limit: u32) -> Result<Vec<JobRecord>, Error>;
+
     /// Delete completed or failed jobs older than the given cutoff.
     /// Returns the number of jobs deleted.
     ///

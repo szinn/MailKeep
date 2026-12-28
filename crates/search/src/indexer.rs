@@ -1286,6 +1286,10 @@ mod tests {
             unimplemented!()
         }
 
+        async fn list_oldest_content_hashes(&self, _: &dyn Transaction, _: AccountId, _: u32) -> Result<Vec<ContentHash>, Error> {
+            unimplemented!()
+        }
+
         async fn list_by_ids_for_user(&self, _: &dyn Transaction, _: UserId, _: &[MessageId]) -> Result<Vec<Message>, Error> {
             unimplemented!()
         }

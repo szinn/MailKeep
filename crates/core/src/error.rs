@@ -54,6 +54,19 @@ pub enum Error {
     #[error("Storage unavailable: {0}")]
     StorageUnavailable(String),
 
+    /// At start, none of the messages looked for was in storage, which is
+    /// probably not mounted.
+    #[error(
+        "None of the mail in the database was found in the storage at {location} (looked for {looked_for} {}). MailKeep didn't start and wrote nothing there.",
+        if *looked_for == 1 { "message" } else { "messages" }
+    )]
+    KnownMailNotFound { location: String, looked_for: usize },
+
+    /// At start, a message couldn't be looked for in storage, and none of the
+    /// others was found.
+    #[error("Couldn't look for known mail at {location}: {cause}")]
+    KnownMailUnreadable { location: String, cause: String },
+
     /// Encrypted blob not present in the store.
     #[error("Blob not found for account {account_id}")]
     BlobNotFound { account_id: u64, hash: String },
@@ -132,7 +145,7 @@ impl Error {
             | Self::Unimplemented(_)
             | Self::Cancelled
             | Self::JobCrashed(_) => ErrorKind::Internal,
-            Self::StorageUnavailable(_) => ErrorKind::ServiceUnavailable,
+            Self::StorageUnavailable(_) | Self::KnownMailNotFound { .. } | Self::KnownMailUnreadable { .. } => ErrorKind::ServiceUnavailable,
             Self::BlobNotFound { .. } | Self::FolderNotFound(_) | Self::FolderRowNotFound(_) | Self::AccountRowNotFound => ErrorKind::NotFound,
             Self::RepositoryError(e) => e.kind(),
             Self::LeftoverRefusal(_) => ErrorKind::Conflict,

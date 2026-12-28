@@ -48,7 +48,8 @@ async fn setup_parts_with(
 ) -> (TestContext, DatabaseConnection, TempDir) {
     let dir = TempDir::new().unwrap();
     let cipher = test_cipher_service();
-    let storage = mk_storage::create_filesystem_storage(dir.path(), cipher.clone()).await.unwrap();
+    let storage = mk_storage::create_filesystem_storage(dir.path(), cipher.clone());
+    storage.storage_setup_service.prepare().await.unwrap();
 
     let db = Database::connect("sqlite::memory:").await.unwrap();
     let repository_service = create_repository_service(db.clone()).await.unwrap();

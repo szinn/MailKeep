@@ -73,6 +73,10 @@ pub trait MessageRepository: Send + Sync {
 
     async fn list_for_account(&self, transaction: &dyn Transaction, account_id: AccountId, limit: u32, offset: u32) -> Result<Vec<Message>, Error>;
 
+    /// The content hashes of the account's messages with the oldest sent dates,
+    /// oldest first, at most `limit`. Messages without a date come last.
+    async fn list_oldest_content_hashes(&self, transaction: &dyn Transaction, account_id: AccountId, limit: u32) -> Result<Vec<ContentHash>, Error>;
+
     /// Fetch the given messages that belong to `user_id` (join through
     /// `accounts.user_id`), in no particular order. Ownership-scoped: ids not
     /// owned by the user, or not found, are omitted. Empty `ids` → empty vec.

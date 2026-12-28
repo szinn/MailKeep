@@ -51,7 +51,7 @@ async fn cmd_server(config: mailkeep::config::Config) -> anyhow::Result<()> {
     use std::time::Duration;
 
     use anyhow::Context;
-    use mailkeep::config::database_url;
+    use mailkeep::{config::database_url, storage::open_storage};
     use mk_core::{ExternalServicesBuilder, create_core_subsystem, create_services};
     use mk_database::{create_repository_service, open_database};
     use mk_frontend::server::create_frontend_subsystem;
@@ -67,9 +67,9 @@ async fn cmd_server(config: mailkeep::config::Config) -> anyhow::Result<()> {
     let repository_service = create_repository_service(database).await.context("Couldn't create database connection")?;
 
     let cipher_service = mk_core::crypto::create_cipher_service(&config.encryption_secret);
-    let storage_service = mk_storage::create_filesystem_storage(&config.storage_path, cipher_service.clone())
-        .await
-        .context("Couldn't initialize storage")?;
+    // Before anything else that writes files, as those could be in the same
+    // folder.
+    let storage_service = open_storage(&config.storage_path, cipher_service.clone(), repository_service.clone()).await?;
 
     let search_index_dir = config.metadata_path.join("index");
     let search_index = mk_search::open_search_index(&search_index_dir).context("Couldn't open search index")?;

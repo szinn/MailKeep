@@ -48,7 +48,8 @@ impl Server {
         let db = open_database(&url(dir)).await.unwrap();
         let repos = create_repository_service(db.clone()).await.unwrap();
         let cipher = test_cipher_service();
-        let storage = create_filesystem_storage(dir, cipher.clone()).await.unwrap();
+        let storage = create_filesystem_storage(dir, cipher.clone());
+        storage.storage_setup_service.prepare().await.unwrap();
         let services = mk_core::create_services(
             default_external_services_builder()
                 .repository_service(repos.clone())

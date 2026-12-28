@@ -1,7 +1,8 @@
 //! Filesystem adapter implementing `mk_core::storage` traits.
 //!
-//! `create_filesystem_storage` creates the data directory layout, validates
-//! writability, and returns both storage services with a shared cipher.
+//! `create_filesystem_storage` returns both storage services with a shared
+//! cipher, and the one that creates the data directory layout and validates
+//! writability. It creates nothing itself.
 //! `open_filesystem_storage_scan` opens existing storage to list what it holds,
 //! without a key and without changing anything.
 
@@ -12,18 +13,18 @@ mod error;
 mod path;
 mod raw;
 mod scan;
+mod setup;
 
 use std::{path::Path, sync::Arc};
 
-pub use error::{StorageInitError, StorageOpenError};
+pub use error::StorageOpenError;
 use mk_core::{
     crypto::CipherService,
-    storage::{AttachmentStorageService, RawStorageService},
+    storage::{AttachmentStorageService, RawStorageService, StorageSetupService},
 };
 pub use scan::open_filesystem_storage_scan;
-use tokio::fs;
 
-use crate::{attachment::FilesystemAttachmentStorage, raw::FilesystemRawStorage};
+use crate::{attachment::FilesystemAttachmentStorage, raw::FilesystemRawStorage, setup::FilesystemStorageSetup};
 
 const RAW_DIR: &str = "raw";
 const ATTACHMENTS_DIR: &str = "attachments";
@@ -35,112 +36,39 @@ const WRITE_TEST_FILE: &str = ".mailkeep-write-test";
 pub struct FilesystemStorage {
     pub raw_storage_service: Arc<dyn RawStorageService>,
     pub attachment_storage_service: Arc<dyn AttachmentStorageService>,
+    pub storage_setup_service: Arc<dyn StorageSetupService>,
 }
 
-/// Initialize the filesystem storage adapter against `data_dir`.
+/// Build the storage services for `data_dir`, with a shared cipher.
 ///
-/// Creates `data_dir`, `data_dir/raw`, and `data_dir/attachments` if missing;
-/// probe-writes a test file in each subdir to surface permission errors at
-/// startup; constructs both storage services with the shared cipher.
-pub async fn create_filesystem_storage(data_dir: &Path, cipher_service: Arc<dyn CipherService>) -> Result<FilesystemStorage, StorageInitError> {
-    fs::create_dir_all(data_dir).await.map_err(|source| StorageInitError::CreateDir {
-        path: data_dir.to_path_buf(),
-        source,
-    })?;
-
-    let raw_root = data_dir.join(RAW_DIR);
-    let attachment_root = data_dir.join(ATTACHMENTS_DIR);
-
-    fs::create_dir_all(&raw_root).await.map_err(|source| StorageInitError::CreateDir {
-        path: raw_root.clone(),
-        source,
-    })?;
-    fs::create_dir_all(&attachment_root).await.map_err(|source| StorageInitError::CreateDir {
-        path: attachment_root.clone(),
-        source,
-    })?;
-
-    probe_writable(&raw_root).await?;
-    probe_writable(&attachment_root).await?;
-
-    Ok(FilesystemStorage {
-        raw_storage_service: Arc::new(FilesystemRawStorage::new(raw_root, cipher_service.clone())),
-        attachment_storage_service: Arc::new(FilesystemAttachmentStorage::new(attachment_root, cipher_service)),
-    })
-}
-
-async fn probe_writable(dir: &Path) -> Result<(), StorageInitError> {
-    let probe = dir.join(WRITE_TEST_FILE);
-    match fs::write(&probe, b"ok").await {
-        Ok(()) => {
-            let _ = fs::remove_file(&probe).await;
-            Ok(())
-        }
-        Err(source) => Err(StorageInitError::NotWritable {
-            path: dir.to_path_buf(),
-            source,
-        }),
+/// Neither reads nor creates anything. Until
+/// `mk_core::storage::prepare_storage` has prepared the storage, nothing can be
+/// stored if its main folders are missing.
+#[must_use]
+pub fn create_filesystem_storage(data_dir: &Path, cipher_service: Arc<dyn CipherService>) -> FilesystemStorage {
+    FilesystemStorage {
+        raw_storage_service: Arc::new(FilesystemRawStorage::new(data_dir.join(RAW_DIR), cipher_service.clone())),
+        attachment_storage_service: Arc::new(FilesystemAttachmentStorage::new(data_dir.join(ATTACHMENTS_DIR), cipher_service)),
+        storage_setup_service: Arc::new(FilesystemStorageSetup::new(data_dir.to_path_buf())),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use mk_core::{Error, crypto::create_cipher_service, types::ContentHash};
+    use mk_core::{Error, types::ContentHash};
     use tempfile::TempDir;
-    use tokio::sync::Barrier;
+    use tokio::{fs, sync::Barrier};
 
     use super::*;
-    use crate::path::blob_path;
+    use crate::{path::blob_path, setup::testing::prepared_storage};
 
     const ACCOUNT_A: u64 = 100;
     const ACCOUNT_B: u64 = 200;
 
-    fn cipher() -> Arc<dyn CipherService> {
-        create_cipher_service("test-secret")
-    }
-
-    #[tokio::test]
-    async fn factory_creates_subdirs() {
-        let dir = TempDir::new().unwrap();
-        let _storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
-        assert!(dir.path().join("raw").is_dir());
-        assert!(dir.path().join("attachments").is_dir());
-    }
-
-    #[tokio::test]
-    async fn factory_succeeds_when_subdirs_already_exist() {
-        let dir = TempDir::new().unwrap();
-        fs::create_dir_all(dir.path().join("raw")).await.unwrap();
-        fs::create_dir_all(dir.path().join("attachments")).await.unwrap();
-        let _storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn factory_fails_when_data_dir_is_readonly() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
-        let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
-        perms.set_mode(0o555);
-        std::fs::set_permissions(dir.path(), perms).unwrap();
-
-        let result = create_filesystem_storage(dir.path(), cipher()).await;
-
-        // Restore perms before TempDir teardown.
-        let mut perms2 = std::fs::metadata(dir.path()).unwrap().permissions();
-        perms2.set_mode(0o755);
-        std::fs::set_permissions(dir.path(), perms2).unwrap();
-
-        match result {
-            Err(StorageInitError::CreateDir { .. } | StorageInitError::NotWritable { .. }) => {}
-            Ok(_) => panic!("expected init error, got Ok"),
-        }
-    }
-
     #[tokio::test]
     async fn put_and_get_roundtrip_raw() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         let plaintext = b"raw message body";
         let hash = storage.raw_storage_service.put_if_absent(ACCOUNT_A, plaintext).await.unwrap();
@@ -152,7 +80,7 @@ mod tests {
     #[tokio::test]
     async fn put_and_get_roundtrip_attachment() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         let plaintext = b"attachment payload";
         let hash = storage.attachment_storage_service.put_if_absent(ACCOUNT_A, plaintext).await.unwrap();
@@ -164,7 +92,7 @@ mod tests {
     #[tokio::test]
     async fn put_if_absent_is_idempotent() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         let plaintext = b"identical";
         let h1 = storage.raw_storage_service.put_if_absent(ACCOUNT_A, plaintext).await.unwrap();
@@ -176,7 +104,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn many_writers_of_one_content_all_succeed() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         for round in 0..10 {
             let plaintext: Arc<[u8]> = vec![round; 3_000_000].into();
@@ -224,7 +152,7 @@ mod tests {
     async fn failed_put_is_reported_for_messages() {
         for with_link in [false, true] {
             let dir = TempDir::new().unwrap();
-            let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+            let storage = prepared_storage(&dir).await;
             block_folder(&dir.path().join("raw"), b"hello", with_link).await;
 
             let result = storage.raw_storage_service.put_if_absent(ACCOUNT_A, b"hello").await;
@@ -238,7 +166,7 @@ mod tests {
     async fn failed_put_is_reported_for_attachments() {
         for with_link in [false, true] {
             let dir = TempDir::new().unwrap();
-            let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+            let storage = prepared_storage(&dir).await;
             block_folder(&dir.path().join("attachments"), b"hello", with_link).await;
 
             let result = storage.attachment_storage_service.put_if_absent(ACCOUNT_A, b"hello").await;
@@ -250,7 +178,7 @@ mod tests {
     #[tokio::test]
     async fn put_writes_under_expected_sharded_path() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         let plaintext = b"hello";
         let hash = storage.raw_storage_service.put_if_absent(ACCOUNT_A, plaintext).await.unwrap();
@@ -270,7 +198,7 @@ mod tests {
     #[tokio::test]
     async fn exists_reflects_put() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         let plaintext = b"existence-check";
         let hash = ContentHash::compute(plaintext);
@@ -283,7 +211,7 @@ mod tests {
     #[tokio::test]
     async fn get_missing_returns_blob_not_found() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         let hash = ContentHash::compute(b"never put");
         let err = storage.raw_storage_service.get(ACCOUNT_A, &hash).await.unwrap_err();
@@ -293,7 +221,7 @@ mod tests {
     #[tokio::test]
     async fn get_with_other_account_returns_blob_not_found() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         let plaintext = b"private to A";
         let hash = storage.raw_storage_service.put_if_absent(ACCOUNT_A, plaintext).await.unwrap();
@@ -308,7 +236,7 @@ mod tests {
     #[tokio::test]
     async fn tampered_file_yields_decryption_failed() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         let plaintext = b"unmodified content";
         let hash = storage.raw_storage_service.put_if_absent(ACCOUNT_A, plaintext).await.unwrap();
@@ -332,7 +260,7 @@ mod tests {
     #[tokio::test]
     async fn delete_account_removes_subtree_and_is_idempotent() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         storage.raw_storage_service.put_if_absent(ACCOUNT_A, b"one").await.unwrap();
         storage.raw_storage_service.put_if_absent(ACCOUNT_A, b"two").await.unwrap();
@@ -351,7 +279,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_an_unknown_raw_account_succeeds_while_the_root_exists() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         storage.raw_storage_service.delete_account(ACCOUNT_A).await.unwrap();
     }
@@ -359,7 +287,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_an_unknown_attachment_account_succeeds_while_the_root_exists() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         storage.attachment_storage_service.delete_account(ACCOUNT_A).await.unwrap();
     }
@@ -367,7 +295,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_a_raw_account_fails_when_the_root_is_missing() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
         let root = dir.path().join("raw");
         fs::remove_dir_all(&root).await.unwrap();
 
@@ -381,7 +309,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_an_attachment_account_fails_when_the_root_is_missing() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
         let root = dir.path().join("attachments");
         fs::remove_dir_all(&root).await.unwrap();
 
@@ -395,7 +323,7 @@ mod tests {
     #[tokio::test]
     async fn two_accounts_with_identical_plaintext_have_independent_blobs() {
         let dir = TempDir::new().unwrap();
-        let storage = create_filesystem_storage(dir.path(), cipher()).await.unwrap();
+        let storage = prepared_storage(&dir).await;
 
         let plaintext = b"shared content";
         let h_a = storage.raw_storage_service.put_if_absent(ACCOUNT_A, plaintext).await.unwrap();

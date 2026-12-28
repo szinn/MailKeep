@@ -30,6 +30,7 @@ use mk_core::{
     jobs::{Enqueueable, JobRepositoryExt},
     message::{Message, MessageFlags, ParsedMessage},
     repository::{RepositoryService, transaction},
+    storage::ACCEPT_FILE,
     test_support::{default_external_services_builder, test_cipher_service},
     types::{Capabilities, Capability, EmailAddress},
     user::{NewUser, UserId},
@@ -63,7 +64,8 @@ async fn setup() -> Stack {
     let db = open_database(&database_url(dir.path())).await.unwrap();
     let repos = create_repository_service(db.clone()).await.unwrap();
     let cipher = test_cipher_service();
-    let storage = create_filesystem_storage(dir.path(), cipher.clone()).await.unwrap();
+    let storage = create_filesystem_storage(dir.path(), cipher.clone());
+    storage.storage_setup_service.prepare().await.unwrap();
     let index = open_search_index(&dir.path().join("index")).unwrap();
 
     let stopped = Arc::new(Mutex::new(Vec::new()));
@@ -735,6 +737,8 @@ async fn leftovers_are_deleted_only_for_the_account_named() {
     let other = stack.add_leftover(alice, "ostrich").await;
     let unrecognized = AccountToken::generate().id();
     stack.services.raw_storage_service.put_if_absent(unrecognized, b"mail").await.unwrap();
+    // Not mail, so it is neither listed nor deleted.
+    std::fs::write(stack.dir.path().join(ACCEPT_FILE), "").unwrap();
     let before = stack.files();
 
     let (code, output, errors) = stack.leftovers(&[], "y\n").await;
@@ -744,7 +748,7 @@ async fn leftovers_are_deleted_only_for_the_account_named() {
     for id in [named, other, unrecognized] {
         assert!(output.contains(&format!("\n  {}  (folder {id})\n", AccountToken::new(id))), "{output}");
     }
-    assert!(!output.contains(&kept.to_string()), "{output}");
+    assert!(!output.contains(&kept.to_string()) && !output.contains(ACCEPT_FILE), "{output}");
     assert!(stack.files() == before, "listing changes no file and no row");
 
     let (code, output, errors) = stack.leftovers(&[named, unrecognized], "y\n").await;
@@ -767,7 +771,11 @@ async fn leftovers_are_deleted_only_for_the_account_named() {
 
     assert_eq!(stack.has_files(named), (false, false));
     let mut left = before;
-    left.retain(|path, _| ["raw", "attachments"].iter().any(|kind| path.starts_with(stack.dir.path().join(kind))));
+    left.retain(|path, _| {
+        ["raw", "attachments", ACCEPT_FILE]
+            .iter()
+            .any(|kind| path.starts_with(stack.dir.path().join(kind)))
+    });
     left.retain(|path, _| !path.iter().any(|part| part == named.to_string().as_str()));
     let files = stack.files();
     for (path, content) in &left {
