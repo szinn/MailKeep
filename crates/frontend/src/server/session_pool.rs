@@ -1,6 +1,6 @@
 use std::{fmt::Debug, sync::Arc};
 
-use axum_session::{DatabaseError, DatabasePool, SessionConfig, SessionStore};
+use axum_session::{DatabaseError, DatabasePool, SessionConfig, SessionError, SessionStore};
 use axum_session_auth::{AuthConfig, HasPermission};
 use chrono::DateTime;
 use mk_core::{
@@ -52,12 +52,24 @@ pub(crate) fn is_cookie_https_only(base_url: &str) -> bool {
 
 /// Configuration for the session layer of a server whose public address is
 /// `base_url`.
-pub(crate) fn session_config(base_url: &str) -> SessionConfig {
+fn session_config(base_url: &str) -> SessionConfig {
     // Don't add `with_prefix_with_host`: axum_session 0.23.1 then writes the
     // cookie under one name and reads it under another, so no sign-in sticks.
     SessionConfig::default()
         .with_lifetime(SESSION_LIFETIME)
         .with_secure(is_cookie_https_only(base_url))
+}
+
+/// Creates the session store of a server whose public address is `base_url`,
+/// and deletes expired sessions.
+///
+/// The library first does that 6 hours after the start, so a server that is
+/// restarted more often would never do it.
+pub(crate) async fn start_session_store(pool: BackendSessionPool, base_url: &str) -> Result<SessionStore<BackendSessionPool>, SessionError> {
+    let store = SessionStore::new(Some(pool), session_config(base_url)).await?;
+    // A failure has already been logged, and mustn't stop the start.
+    let _ = store.cleanup().await;
+    Ok(store)
 }
 
 /// Configuration for the authentication layer.
@@ -250,11 +262,13 @@ impl DatabasePool for BackendSessionPool {
     }
 
     async fn delete_by_expiry(&self, _table_name: &str) -> Result<Vec<String>, DatabaseError> {
-        self.core_services
-            .auth_service
-            .delete_by_expiry()
-            .await
-            .map_err(|e| DatabaseError::GenericDeleteError(e.to_string()))
+        // An error would end the library's cleanup loop, for its memory too,
+        // until the next restart. The list can be empty instead, because the
+        // library only uses it with its `key-store` feature, which is off.
+        Ok(self.core_services.auth_service.delete_by_expiry().await.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "Couldn't delete expired sessions, will try again later");
+            Vec::new()
+        }))
     }
 
     async fn delete_all(&self, _table_name: &str) -> Result<(), DatabaseError> {
@@ -461,6 +475,14 @@ mod tests {
             }
         }
 
+        fn delete_expired_sessions(&self) -> Vec<String> {
+            let now = chrono::Utc::now();
+            let mut rows = self.rows.lock().unwrap();
+            let ids: Vec<_> = rows.values().filter(|s| s.expires_at < now).map(|s| s.id.clone()).collect();
+            rows.retain(|id, _| !ids.contains(id));
+            ids
+        }
+
         /// Fails if session writes are set to fail.
         fn check_session_write(&self) -> Result<(), Error> {
             if *self.fail_session_writes.lock().unwrap() {
@@ -548,6 +570,11 @@ mod tests {
             let deleted = fake.check_session_write().map(|()| {
                 fake.rows.lock().unwrap().remove(id);
             });
+            Box::pin(async move { deleted })
+        });
+        let fake = db.clone();
+        repo.expect_delete_by_expiry().returning(move |_| {
+            let deleted = fake.check_session_write().map(|()| fake.delete_expired_sessions());
             Box::pin(async move { deleted })
         });
         let fake = db.clone();
@@ -646,7 +673,7 @@ mod tests {
         /// Like `start`, with a chosen `base_url`.
         async fn start_at(db: &Arc<FakeDb>, base_url: &str) -> Self {
             let pool = session_pool(db);
-            let store = SessionStore::new(Some(pool.clone()), session_config(base_url)).await.unwrap();
+            let store = start_session_store(pool.clone(), base_url).await.unwrap();
             let hold = Arc::new(Hold::default());
 
             let router = Router::new()
@@ -1548,6 +1575,64 @@ mod tests {
         let bob = TestApp::start(&db).await.sign_in(BOB).await;
 
         assert_eq!(TestApp::start(&db).await.whoami(&bob).await, "bob");
+    }
+
+    // ─── cleaning up expired sessions ────────────────────────────────────────
+
+    const FAILED_CLEANUP: &str = "ERROR message=Couldn't delete expired sessions, will try again later error=Database busy: database is locked";
+
+    /// A database with one expired session, whose ID is `MADE_UP_ID`.
+    fn db_with_expired_session() -> Arc<FakeDb> {
+        let db = Arc::new(FakeDb::default());
+        db.store(NewSession::new(MADE_UP_ID, "{}", chrono::Utc::now()).unwrap());
+        db.expire_sessions();
+        db
+    }
+
+    #[tokio::test]
+    async fn failing_to_delete_expired_sessions_is_logged_and_not_returned() {
+        let db = db_with_expired_session();
+        *db.fail_session_writes.lock().unwrap() = true;
+        let pool = session_pool(&db);
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+
+        let result = pool.delete_by_expiry("sessions").await;
+
+        assert_eq!(result.unwrap(), Vec::<String>::new());
+        let logs = logs.0.lock().unwrap();
+        assert_eq!(*logs, [FAILED_CLEANUP]);
+        assert!(!logs[0].contains(MADE_UP_ID));
+    }
+
+    #[tokio::test]
+    async fn starting_deletes_only_expired_sessions_and_logs_nothing() {
+        let db = db_with_expired_session();
+        let valid = NewSession::new("valid", "{}", chrono::Utc::now() + chrono::Duration::days(1)).unwrap();
+        db.store(valid);
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+
+        TestApp::start(&db).await;
+
+        assert_eq!(db.rows.lock().unwrap().keys().collect::<Vec<_>>(), ["valid"]);
+        assert_eq!(*logs.0.lock().unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn server_starts_when_deleting_expired_sessions_fails() {
+        let db = db_with_expired_session();
+        *db.fail_session_writes.lock().unwrap() = true;
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+
+        let app = TestApp::start(&db).await;
+
+        assert_eq!(*logs.0.lock().unwrap(), [FAILED_CLEANUP]);
+        assert!(db.rows.lock().unwrap().contains_key(MADE_UP_ID));
+        *db.fail_session_writes.lock().unwrap() = false;
+        let bob = app.sign_in(BOB).await;
+        assert_eq!(app.whoami(&bob).await, "bob");
     }
 
     // ─── who may act on whom ─────────────────────────────────────────────────
