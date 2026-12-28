@@ -210,7 +210,8 @@ const PHOTO_RULE_HASH: &str = "sha256-o4K+Or7mWNzIlgmbrQ1jWD3cHpU+507QzQ2LEfJNK2
 
 /// Assemble the iframe `srcdoc`: a minimal document wrapping the sanitized body
 /// with a strict CSP and a new-tab base target. `img-src` widens only when the
-/// user has opted into remote content.
+/// user has opted into remote content. It never names MailKeep itself, because
+/// inline images are `data:` URIs.
 ///
 /// Emails are always rendered as a light document, independent of MailKeep's
 /// own light/dark theme: the sanitizer strips all author CSS (`<style>` and
@@ -225,11 +226,7 @@ const PHOTO_RULE_HASH: &str = "sha256-o4K+Or7mWNzIlgmbrQ1jWD3cHpU+507QzQ2LEfJNK2
 /// If the parser added images to the body, the page also gets `PHOTO_RULE`,
 /// the only style that the CSP allows.
 fn build_srcdoc(body_html: &str, load_remote: bool) -> String {
-    let img_src = if load_remote {
-        "img-src 'self' data: https: http:"
-    } else {
-        "img-src 'self' data:"
-    };
+    let img_src = if load_remote { "img-src data: https: http:" } else { "img-src data:" };
     // A sender can't write this: the sanitizer removes classes and escapes `<`.
     let (style_src, style) = if body_html.contains("<img class=\"mk-photo\"") {
         (format!("; style-src '{PHOTO_RULE_HASH}'"), format!("<style>{PHOTO_RULE}</style>"))
@@ -238,8 +235,8 @@ fn build_srcdoc(body_html: &str, load_remote: bool) -> String {
     };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; \
-         {img_src}; font-src 'self'{style_src}\"><base target=\"_blank\"><meta name=\"color-scheme\" content=\"light\">{style}</head><body \
-         bgcolor=\"#ffffff\" text=\"#111827\">{body_html}</body></html>"
+         {img_src}{style_src}\"><base target=\"_blank\"><meta name=\"color-scheme\" content=\"light\">{style}</head><body bgcolor=\"#ffffff\" \
+         text=\"#111827\">{body_html}</body></html>"
     )
 }
 
@@ -612,7 +609,7 @@ mod tests {
         let blocked = build_srcdoc("<p>x</p>", false);
         assert!(blocked.contains("default-src 'none'"));
         assert!(blocked.contains("base-uri 'none'"));
-        assert!(blocked.contains("img-src 'self' data:"));
+        assert!(blocked.contains("; img-src data:\""));
         assert!(!blocked.contains("https:"), "blocked mode must not permit remote image schemes");
         assert!(blocked.contains("<base target=\"_blank\">"));
         assert!(blocked.contains("<p>x</p>"));
@@ -631,7 +628,12 @@ mod tests {
 
         // Opt-in mode widens img-src to remote schemes.
         let allowed = build_srcdoc("<p>x</p>", true);
-        assert!(allowed.contains("img-src 'self' data: https: http:"));
+        assert!(allowed.contains("; img-src data: https: http:\""));
+
+        // Nothing may load from MailKeep itself.
+        for page in [blocked, allowed] {
+            assert!(!page.contains("'self'") && !page.contains("font-src"), "{page}");
+        }
     }
 
     /// The page that `parts` of a message give, made of what the parser
@@ -647,7 +649,7 @@ mod tests {
 
     #[test]
     fn added_images_are_fitted_to_the_window_by_one_allowed_rule() {
-        for (load_remote, img_src) in [(false, "img-src 'self' data:"), (true, "img-src 'self' data: https: http:")] {
+        for (load_remote, img_src) in [(false, "img-src data:"), (true, "img-src data: https: http:")] {
             let page = page_of(&["Content-Type: text/plain\n\nhello", PHOTO], load_remote);
             let (head, body) = page.split_once("</head>").unwrap();
             // The class in the rule is the one that the parser gives them.
@@ -661,10 +663,7 @@ mod tests {
             // Browsers hash the exact text of the element.
             let hash = BASE64.encode(ContentHash::compute(rule.as_bytes()).as_bytes());
             let policy = before.split_once("Content-Security-Policy\" content=\"").unwrap().1.split_once('"').unwrap().0;
-            assert_eq!(
-                policy,
-                format!("default-src 'none'; base-uri 'none'; {img_src}; font-src 'self'; style-src 'sha256-{hash}'")
-            );
+            assert_eq!(policy, format!("default-src 'none'; base-uri 'none'; {img_src}; style-src 'sha256-{hash}'"));
         }
     }
 
@@ -677,8 +676,8 @@ mod tests {
         assert_eq!(
             page_of(&[html, text], false),
             "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; \
-             img-src 'self' data:; font-src 'self'\"><base target=\"_blank\"><meta name=\"color-scheme\" content=\"light\"></head><body bgcolor=\"#ffffff\" \
-             text=\"#111827\"><div><p>a</p><img src=\"pic.png\" alt=\"&lt;img class=&quot;mk-photo&quot;\"></div><div>&lt;style&gt;x&lt;/style&gt;&lt;img \
+             img-src data:\"><base target=\"_blank\"><meta name=\"color-scheme\" content=\"light\"></head><body bgcolor=\"#ffffff\" \
+             text=\"#111827\"><div><p>a</p><img alt=\"&lt;img class=&quot;mk-photo&quot;\"></div><div>&lt;style&gt;x&lt;/style&gt;&lt;img \
              class=\"mk-photo\"&gt;</div></body></html>"
         );
     }

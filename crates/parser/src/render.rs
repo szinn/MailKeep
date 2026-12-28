@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use ammonia::url::{ParseError, Url};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use mail_parser::{MessageParser, MessagePart, PartId, decoders::html::text_to_html};
 use mk_core::Error;
@@ -49,10 +50,11 @@ pub struct RenderedBody {
 /// Total contract on content: sanitization never errors (ammonia can't). The
 /// only `Err` is an unparseable message. `load_remote=false` blocks remote
 /// resources (dropping their `src`) and sets `has_remote_content`; `true`
-/// keeps the real remote `src`. Inline `cid:` images are always resolved to
-/// `data:` URIs and are never gated, but one that no longer fits in the page
-/// is left out and sets `images_left_out`. HTML that would take too much memory
-/// or time to sanitize is replaced by its text, which sets `only_text_shown`.
+/// keeps them, as addresses with a server name. Inline `cid:` images are always
+/// resolved to `data:` URIs and are never gated, but one that no longer fits in
+/// the page is left out and sets `images_left_out`. HTML that would take too
+/// much memory or time to sanitize is replaced by its text, which sets
+/// `only_text_shown`.
 pub fn render_message_for_display(raw: &[u8], load_remote: bool) -> Result<RenderedBody, Error> {
     render_with_limits(raw, load_remote, MAX_INLINE_IMAGE_BYTES, HtmlLimits::PAGE)
 }
@@ -411,23 +413,43 @@ fn strip_prefix_any_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     start.eq_ignore_ascii_case(prefix).then_some(rest)
 }
 
-/// Whether a browser would read this address as a `data:` URI. Browsers skip
+/// The first `n` characters of an address as a browser reads it. Browsers skip
 /// control characters and spaces before it, and tabs and line breaks anywhere.
-pub(crate) fn is_data_uri(value: &str) -> bool {
+fn address_start(value: &str, n: usize) -> impl Iterator<Item = char> {
     value
         .trim_start_matches(|c| c <= ' ')
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .take(5)
-        .map(|c| c.to_ascii_lowercase())
-        .eq("data:".chars())
+        .take(n)
 }
 
-/// Rewrite an `<img src>` value: put a placeholder for a `cid:` image; block or
-/// keep remote URLs per `load_remote`; keep `data:` URIs that fit; pass
-/// everything else through.
+/// Whether a browser would read this address as a `data:` URI.
+pub(crate) fn is_data_uri(value: &str) -> bool {
+    address_start(value, 5).map(|c| c.to_ascii_lowercase()).eq("data:".chars())
+}
+
+/// The `http` or `https` address that a browser would load for this value.
+/// `None` if there is none, or if it has no server name, so that a browser
+/// would ask MailKeep for it.
+fn remote_address(value: &str) -> Option<Url> {
+    let url = match Url::parse(value) {
+        // Without a scheme, only two slashes can start a server name.
+        // `Url::join` rejects more than two, which browsers accept.
+        Err(ParseError::RelativeUrlWithoutBase) => {
+            let has_server = address_start(value, 2).filter(|c| matches!(c, '/' | '\\')).count() == 2;
+            let address = has_server.then(|| format!("https:{}", value.trim_start_matches(|c| c <= ' ')))?;
+            Url::parse(&address)
+        }
+        parsed => parsed,
+    }
+    .ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+/// Rewrite an `<img src>` value: put a placeholder for a `cid:` image; keep
+/// `data:` URIs that fit; block or keep remote addresses per `load_remote`;
+/// drop everything else.
 fn rewrite_img_src<'a>(value: &'a str, load_remote: bool, images: &Mutex<InlineImages>, removed_remote: &AtomicBool) -> Option<Cow<'a, str>> {
-    let trimmed = value.trim();
     if let Some(cid) = cid_in_address(value) {
         // None drops the src (neutral broken-image placeholder).
         return images.lock().expect("not poisoned").place_cid(&cid).map(Cow::Owned);
@@ -436,15 +458,14 @@ fn rewrite_img_src<'a>(value: &'a str, load_remote: bool, images: &Mutex<InlineI
         let fits = images.lock().expect("not poisoned").take_room(escaped_len(value));
         return fits.then_some(Cow::Borrowed(value));
     }
-    let is_remote = ["http://", "https://", "//"]
-        .iter()
-        .any(|prefix| strip_prefix_any_case(trimmed, prefix).is_some());
-    if is_remote && !load_remote {
+    let address = remote_address(value)?;
+    if !load_remote {
         removed_remote.store(true, Ordering::Relaxed);
         return None; // block: drop src
     }
-    // Anything else the scheme filter allows.
-    Some(Cow::Borrowed(value))
+    // Never the sender's own text: in a page from an https MailKeep, a browser
+    // reads `https:api/v1/events` as an address of MailKeep.
+    Some(Cow::Owned(address.into()))
 }
 
 /// Sanitize with ammonia: tighten URL schemes, force link hardening, delete
@@ -604,14 +625,126 @@ mod tests {
         format!("From: alice@example.com\nContent-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n{html}\n").into_bytes()
     }
 
+    /// The page for this HTML, and whether remote images were blocked.
+    fn image_page(html: &str, load_remote: bool) -> (String, bool) {
+        let out = render(&html_message(html), load_remote);
+        (out.html.unwrap().trim().to_string(), out.has_remote_content)
+    }
+
     #[test]
-    fn non_latin_image_names_are_kept() {
+    fn every_form_of_remote_image_address_is_recognized() {
+        let image = "https://h.example/i.png";
+        for (src, address) in [
+            (image, image),
+            ("http://h.example/i.png", "http://h.example/i.png"),
+            ("//h.example/i.png", image),
+            ("https://u:p@h.example:8443/i?a=1&amp;b=2", "https://u:p@h.example:8443/i?a=1&amp;b=2"),
+            ("HTTPS://H.EXAMPLE/i.png", image),
+            ("https://h%2Eexample/i.png", image),
+            ("https://例え.example/a b.png", "https://xn--r8jz45g.example/a%20b.png"),
+            // Backslashes.
+            ("https:\\\\h.example\\i.png", image),
+            ("https:/\\h.example/i.png", image),
+            ("/\\h.example/i.png", image),
+            ("\\/h.example/i.png", image),
+            ("\\\\h.example/i.png", image),
+            // Tabs and line breaks.
+            ("ht\ntps://h.example/i.png", image),
+            ("ht\ttps://h.example/i.png", image),
+            ("https&#13;://h.example/i.png", image),
+            ("/\t/h.example/i.png", image),
+            ("/\n\\h.example/i.png", image),
+            // Spaces and control characters in front.
+            (" \n https://h.example/i.png ", image),
+            ("\u{1}https://h.example/i.png", image),
+            ("\u{1f} //h.example/i.png", image),
+            // Missing and additional slashes.
+            ("https:h.example/i.png", image),
+            ("https:/h.example/i.png", image),
+            ("https:///h.example/i.png", image),
+            ("///h.example/i.png", image),
+            ("/\\/\t/h.example/i.png", image),
+            // A browser would read this as an address of MailKeep.
+            ("https:api/v1/events", "https://api/v1/events"),
+        ] {
+            let img = format!("<img src=\"{src}\" alt=\"x\">");
+            assert_eq!(image_page(&img, false), ("<img alt=\"x\">".to_string(), true), "{src:?}");
+            let loaded = format!("<img src=\"{address}\" alt=\"x\">");
+            assert_eq!(image_page(&img, true), (loaded, false), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn image_addresses_without_a_server_name_are_dropped() {
+        for src in [
+            "",
+            "pic.png",
+            "/api/v1/events",
+            "\\api\\v1\\events",
+            "/\t api/v1/events",
+            "../x",
+            "?x=1",
+            "#x",
+            "//",
+            "https://",
+            "%68ttps://h.example/i.png",
+            "\u{a0}https://h.example/i.png",
+            "//bad host/i.png",
+            "mailto:a@h.example",
+            "tel:1",
+            "file:///i.png",
+            "ftp://h.example/i.png",
+            "blob:https://h.example/i.png",
+            "\u{1}cid:a",
+        ] {
+            for load_remote in [false, true] {
+                let page = image_page(&format!("<img src=\"{src}\" alt=\"x\">"), load_remote);
+                assert_eq!(page, ("<img alt=\"x\">".to_string(), false), "{src:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_but_an_image_can_load_an_address() {
+        for html in [
+            "<img srcset=\"https://h.example/i.png 2x\">",
+            "<table background=\"https://h.example/i.png\"><tr><td background=\"https://h.example/i.png\">a</td></tr></table>",
+            "<p style=\"background:url(https://h.example/i.png)\">a</p>",
+            "<style>@import 'https://h.example/i.css';</style>",
+            "<link rel=\"stylesheet\" href=\"https://h.example/i.css\">",
+            "<base href=\"https://h.example/\">",
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://h.example/\">",
+            "<picture><source srcset=\"https://h.example/i.png\"></picture>",
+            "<video src=\"https://h.example/i.mp4\" poster=\"https://h.example/i.png\"><source src=\"https://h.example/i.mp4\"></video>",
+            "<audio src=\"https://h.example/i.mp3\"></audio>",
+            "<svg><image href=\"https://h.example/i.png\" xlink:href=\"https://h.example/i.png\"/><use href=\"https://h.example/i.svg#a\"/></svg>",
+            "<iframe src=\"https://h.example/\"></iframe>",
+            "<object data=\"https://h.example/\"></object>",
+            "<embed src=\"https://h.example/\">",
+            "<input type=\"image\" src=\"https://h.example/i.png\">",
+            "<a ping=\"https://h.example/\">a</a>",
+            "<map name=\"m\"><area href=\"https://h.example/\"></map>",
+        ] {
+            for load_remote in [false, true] {
+                let (page, _) = image_page(&format!("<p>before</p>{html}"), load_remote);
+                assert!(page.starts_with("<p>before</p>") && !page.contains("h.example"), "{html} gives {page}");
+            }
+        }
+        // The old name of `<img>`.
+        let image = "<image src=\"https:h.example/i.png\">";
+        assert_eq!(image_page(image, false), ("<img>".to_string(), true));
+        assert_eq!(image_page(image, true), ("<img src=\"https://h.example/i.png\">".to_string(), false));
+    }
+
+    #[test]
+    fn non_latin_image_names_do_not_crash() {
         for name in ["é", "日", "🙂"] {
             for before in 0..=5 {
                 for after in ["", ".png"] {
                     let img = format!("<img src=\"{}{name}{after}\">", &"image"[..before]);
-                    let html = render(&html_message(&img), false).html.unwrap();
-                    assert_eq!(html.trim(), img);
+                    for load_remote in [false, true] {
+                        assert_eq!(image_page(&img, load_remote), ("<img>".to_string(), false), "{img}");
+                    }
                 }
             }
         }
@@ -657,7 +790,7 @@ mod tests {
             format!(
                 "<p>Hi &amp; bye&nbsp;日本</p><img src=\"data:image/png;base64,Zmlyc3Q=\" alt=\"A\" width=\"10\">\
                  <img alt=\"B\" src=\"data:image/x&amp;y;base64,c2Vjb25k\"><img src=\"data:image/png;base64,Zmlyc3Q=\">\
-                 <img src=\"data:image/svg+xml,&lt;svg a=&quot;1&quot;&gt;&amp;&nbsp;\"><img src=\"pic.png\"><img alt=\"N\">\
+                 <img src=\"data:image/svg+xml,&lt;svg a=&quot;1&quot;&gt;&amp;&nbsp;\"><img><img alt=\"N\">\
                  <img{remote}><a href=\"https://x.example/\" target=\"_blank\" rel=\"noopener noreferrer\">x</a>"
             )
         };
@@ -790,7 +923,7 @@ mod tests {
             &[("unused", "image/png", &[0; 300])],
         );
         let out = render_with_limits(&raw, false, 0, HtmlLimits::PAGE).unwrap();
-        assert_eq!(out.html.unwrap().trim(), "<img alt=\"gone\"><img><img src=\"pic.png\">");
+        assert_eq!(out.html.unwrap().trim(), "<img alt=\"gone\"><img><img>");
         assert!(out.has_remote_content);
         assert!(!out.images_left_out);
     }
@@ -1308,7 +1441,7 @@ mod tests {
             html("<img class=\"mk-photo\" src=\"pic.png\"><p class=mk-photo style=\"x\">a</p>"),
             text("<img class=\"mk-photo\">"),
         ]);
-        let page = "<div><img src=\"pic.png\"><p>a</p></div><div>&lt;img class=\"mk-photo\"&gt;</div>";
+        let page = "<div><img><p>a</p></div><div>&lt;img class=\"mk-photo\"&gt;</div>";
         assert_eq!(render(&raw, false).html.unwrap(), page);
     }
 
