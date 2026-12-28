@@ -11,13 +11,13 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use mail_parser::{
-    MessageParser, MessagePart, PartId, PartKind,
+    MessageParser, MessagePart, PartId, PartKind, PartRole,
     decoders::html::{html_to_text, text_to_html},
 };
 use mk_core::Error;
 
 use crate::{
-    complexity::{HtmlLimits, is_too_complex},
+    complexity::{self, Checked, HtmlLimits},
     parse::content_type_string,
 };
 
@@ -47,6 +47,7 @@ pub struct RenderedBody {
 /// Re-parse the raw `.eml` and produce a display-ready body.
 ///
 /// Every part of the body is shown, in order and each sanitized on its own.
+/// Images between them are added afterwards.
 ///
 /// Total contract on content: sanitization never errors (ammonia can't). The
 /// only `Err` is an unparseable message. `load_remote=false` blocks remote
@@ -66,15 +67,16 @@ fn render_with_limits(raw: &[u8], load_remote: bool, max_image_bytes: usize, htm
 
     let body = Body::new(&msg);
     let mut text_versions = body.alternatives_without_html_text();
+    let mut used = HtmlLimits::default();
     loop {
         let parts = body.parts_with(&text_versions);
-        if !parts.iter().any(|part| is_html(&part.part)) {
+        if !parts.iter().any(|part| is_html(&part.part) || photo_type(&part.part).is_some()) {
             return Ok(RenderedBody {
                 text: join_texts(parts.iter().map(|part| part.part)),
                 ..RenderedBody::default()
             });
         }
-        let Some(sources) = html_sources(&parts, html_limits) else {
+        let Some(sources) = html_sources(&parts, html_limits, used) else {
             return Ok(RenderedBody {
                 text: join_texts(body.parts_with(&body.alternatives_with_text()).iter().map(|part| part.part)),
                 only_text_shown: true,
@@ -82,24 +84,36 @@ fn render_with_limits(raw: &[u8], load_remote: bool, max_image_bytes: usize, htm
             });
         };
 
-        let image_parts = image_parts(&msg);
-        let images = Arc::new(Mutex::new(InlineImages::new(&image_parts, max_image_bytes)));
+        used = sources.checked.used;
+        let images = Arc::new(Mutex::new(InlineImages::new(&msg, max_image_bytes)));
+        let in_html = images.lock().expect("not poisoned").parts_with(&sources.checked.cids);
         let removed_remote = Arc::new(AtomicBool::new(false));
         let cleaner = cleaner(load_remote, &images, &removed_remote);
         let mut pieces = Vec::new();
         let mut shown_alternatives = HashSet::new();
-        for (part, source) in parts.iter().zip(sources) {
-            let Some(source) = source else { continue };
-            let sanitized = sanitize_html(&cleaner, &source);
-            // Whitespace-only, for example if it was entirely script/style.
-            if !sanitized.trim().is_empty() {
-                pieces.push(sanitized);
-                shown_alternatives.extend(part.alternative);
+        let mut photos_left_out = false;
+        for (part, source) in parts.iter().zip(sources.html) {
+            if let Some(source) = source {
+                let sanitized = sanitize_html(&cleaner, &source);
+                // Whitespace-only, for example if it was entirely script/style.
+                if !sanitized.trim().is_empty() {
+                    pieces.push(sanitized);
+                    if is_html(&part.part) {
+                        shown_alternatives.extend(part.alternative);
+                    }
+                }
+            } else if let Some(photo_type) = photo_type(&part.part)
+                && !in_html.contains(&part.part.id())
+            {
+                let photo = images.lock().expect("not poisoned").place_photo(&part.part, photo_type);
+                photos_left_out |= photo.is_none();
+                pieces.extend(photo);
             }
         }
 
         // An alternative with nothing in its HTML is shown as text instead.
-        // That happens at most once, since the others stay as they are.
+        // That happens at most once, since the others stay as they are. Both
+        // pages count towards the limits, so it doesn't take twice as long.
         let mut only_in_text = body.alternatives_with_text();
         only_in_text.retain(|alternative| !shown_alternatives.contains(alternative) && !text_versions.contains(alternative));
         if !only_in_text.is_empty() {
@@ -109,13 +123,14 @@ fn render_with_limits(raw: &[u8], load_remote: bool, max_image_bytes: usize, htm
         if pieces.is_empty() {
             return Ok(RenderedBody {
                 text: join_texts(body.parts.iter().filter(|part| part.in_text).map(|part| part.part)),
+                images_left_out: photos_left_out,
                 ..RenderedBody::default()
             });
         }
 
         let images = images.lock().expect("not poisoned");
         return Ok(RenderedBody {
-            html: Some(build_page(pieces, &image_parts, &images.placed)),
+            html: Some(build_page(pieces, &msg, &images.placed)),
             text: None,
             has_remote_content: removed_remote.load(Ordering::Relaxed),
             images_left_out: images.left_out,
@@ -143,40 +158,54 @@ struct BodyPart<'m> {
 impl<'m> Body<'m> {
     fn new(msg: &'m mail_parser::Message<'_>) -> Self {
         let root = msg.root();
-        // `mail-parser` takes only the first part of a `multipart/related` for
-        // the body. If that is an image, the HTML is among the others.
-        let has_text = root.html_body().any(|part| part.is_text());
-        let mut related = HashSet::new();
-        let mut is_related_html = |part: &MessagePart<'_>| {
-            !has_text
-                && is_html(part)
-                && !part.content_disposition().is_some_and(|disposition| disposition.is_attachment())
-                && part
-                    .parent()
-                    .is_some_and(|parent| parent.is_content_type("multipart", "related") && related.insert(parent.id()))
+        // `mail-parser` leaves a text out of both of its lists if it follows
+        // HTML inside of an alternative, and HTML if it follows a text.
+        let is_in_body = |part: &MessagePart<'_>| part.in_html_body() || part.in_text_body() || (part.is_text() && part.role() == PartRole::Dropped);
+        let body_parts = || root.parts().filter(is_in_body);
+        let related = RelatedHtml {
+            texts: count_inside(body_parts().filter(MessagePart::is_text)),
+            media: count_inside(body_parts().filter(|part| !part.is_text())),
+            body_has_text: root.html_body().any(|part| part.is_text()),
         };
-        let mut parts: Vec<_> = root
+        let mut found = HashSet::new();
+        let parts: Vec<_> = root
             .parts()
-            .filter_map(|part| {
-                let in_html = part.in_html_body() || is_related_html(&part);
-                let in_text = part.in_text_body();
-                (in_html || in_text).then(|| BodyPart {
-                    part,
-                    alternative: outermost_alternative(&part),
-                    in_html,
-                    in_text,
-                })
-            })
+            .filter(|part| is_in_body(part) || related.parent_of(part).is_some_and(|parent| found.insert(parent)))
             .collect();
 
-        // `mail-parser` puts a lone version in both lists, even if it is itself
-        // in an alternative that has the other one.
-        let html = count_inside(parts.iter().filter(|part| part.in_html && is_html(&part.part)));
-        let text = count_inside(parts.iter().filter(|part| part.in_text && is_plain_text(&part.part)));
-        for part in &mut parts {
-            part.in_html &= !(is_plain_text(&part.part) && is_other_version(&part.part, &html));
-            part.in_text &= !(is_html(&part.part) && is_other_version(&part.part, &text));
-        }
+        // Decided here, because `mail-parser` can put both versions of the same
+        // content in one list if alternatives are nested.
+        let html = count_inside(parts.iter().copied().filter(is_html));
+        let text = count_inside(parts.iter().copied().filter(is_plain_text));
+        let with_text_branch: HashSet<_> = parts
+            .iter()
+            .filter(|part| is_plain_text(part))
+            .flat_map(alternatives_around)
+            .filter(|(_, branch)| !html.contains_key(&branch.id()))
+            .map(|(alternative, _)| alternative.id())
+            .collect();
+        // Whether `part` is a piece of an HTML version that has a text version.
+        let is_piece_of_html =
+            |part: &_| alternatives_around(part).any(|(alternative, branch)| with_text_branch.contains(&alternative.id()) && html.contains_key(&branch.id()));
+
+        let parts = parts
+            .into_iter()
+            .map(|part| {
+                let (in_html, in_text) = if is_html(&part) {
+                    (true, !is_other_version(&part, &text))
+                } else if is_plain_text(&part) {
+                    (!is_other_version(&part, &html), !is_piece_of_html(&part))
+                } else {
+                    (part.in_html_body(), part.in_text_body())
+                };
+                BodyPart {
+                    part,
+                    alternative: alternatives_around(&part).last().map(|(alternative, _)| alternative.id()),
+                    in_html,
+                    in_text,
+                }
+            })
+            .collect();
         Self { parts }
     }
 
@@ -217,25 +246,26 @@ fn is_plain_text(part: &MessagePart<'_>) -> bool {
     matches!(part.kind(), PartKind::Text)
 }
 
-fn is_alternative(part: &MessagePart<'_>) -> bool {
-    part.is_content_type("multipart", "alternative")
-}
-
 /// The multiparts that a part is in, from the inside out. `mail-parser` allows
 /// no more than 64.
-fn multiparts_around<'m>(part: &MessagePart<'m>) -> impl Iterator<Item = MessagePart<'m>> {
+fn multiparts_around<'m>(part: &MessagePart<'m>) -> impl Iterator<Item = MessagePart<'m>> + use<'m> {
     iter::successors(part.parent(), MessagePart::parent)
 }
 
-fn outermost_alternative(part: &MessagePart<'_>) -> Option<PartId> {
-    multiparts_around(part).filter(is_alternative).last().map(|alternative| alternative.id())
+/// The alternatives that a part is in, from the inside out, each with its
+/// branch that has the part.
+fn alternatives_around<'m>(part: &MessagePart<'m>) -> impl Iterator<Item = (MessagePart<'m>, MessagePart<'m>)> + use<'m> {
+    multiparts_around(part)
+        .zip(iter::once(*part).chain(multiparts_around(part)))
+        .filter(|(multipart, _)| multipart.is_content_type("multipart", "alternative"))
 }
 
-/// How many of these parts each multipart has inside.
-fn count_inside<'a, 'm: 'a>(parts: impl Iterator<Item = &'a BodyPart<'m>>) -> HashMap<PartId, usize> {
+/// How many of these parts there are inside of each multipart, or 1 for the
+/// part itself.
+fn count_inside<'m>(parts: impl Iterator<Item = MessagePart<'m>>) -> HashMap<PartId, usize> {
     let mut counts = HashMap::new();
-    for multipart in parts.flat_map(|part| multiparts_around(&part.part)) {
-        *counts.entry(multipart.id()).or_default() += 1;
+    for part in parts.flat_map(|part| iter::once(part).chain(multiparts_around(&part))) {
+        *counts.entry(part.id()).or_default() += 1;
     }
     counts
 }
@@ -243,13 +273,29 @@ fn count_inside<'a, 'm: 'a>(parts: impl Iterator<Item = &'a BodyPart<'m>>) -> Ha
 /// Whether one of the counted parts is in another branch of an alternative that
 /// `part` is in.
 fn is_other_version(part: &MessagePart<'_>, counts: &HashMap<PartId, usize>) -> bool {
-    let count = |part: &MessagePart<'_>| counts.get(&part.id()).copied().unwrap_or_default();
-    let mut branch = *part;
-    multiparts_around(part).any(|multipart| {
-        let is_in_other_branch = is_alternative(&multipart) && count(&multipart) > count(&branch);
-        branch = multipart;
-        is_in_other_branch
-    })
+    let count = |part: MessagePart<'_>| counts.get(&part.id()).copied().unwrap_or_default();
+    alternatives_around(part).any(|(alternative, branch)| count(alternative) > count(branch))
+}
+
+/// `mail-parser` takes only the first part of a `multipart/related` for the
+/// body. If that is an image, the HTML is among the others.
+struct RelatedHtml {
+    /// How many texts of the body each multipart has inside.
+    texts: HashMap<PartId, usize>,
+    /// How many images, audio and video parts of the body.
+    media: HashMap<PartId, usize>,
+    body_has_text: bool,
+}
+
+impl RelatedHtml {
+    /// The `multipart/related` that has this part as its HTML, if no text of it
+    /// is in the body.
+    fn parent_of(&self, part: &MessagePart<'_>) -> Option<PartId> {
+        let is_attached = part.content_disposition().is_some_and(|disposition| disposition.is_attachment());
+        let parent = part.parent().filter(|parent| parent.is_content_type("multipart", "related"))?.id();
+        let starts_with_media = self.media.contains_key(&parent) || !self.body_has_text;
+        (is_html(part) && !is_attached && starts_with_media && !self.texts.contains_key(&parent)).then_some(parent)
+    }
 }
 
 /// The text of all these parts that have one, each starting on a new line.
@@ -268,16 +314,22 @@ fn join_texts<'m>(parts: impl Iterator<Item = MessagePart<'m>>) -> Option<String
     Some(joined)
 }
 
-/// The HTML of each of these parts, before it is sanitized. `None` if that is
-/// too complex.
-fn html_sources<'m>(parts: &[&BodyPart<'m>], mut limits: HtmlLimits) -> Option<Vec<Option<Cow<'m, str>>>> {
+struct Sources<'m> {
+    /// The HTML of each part, before it is sanitized. `None` for images and
+    /// blank texts.
+    html: Vec<Option<Cow<'m, str>>>,
+    checked: Checked,
+}
+
+/// `None` if the parts are together too complex. See `complexity::check`.
+fn html_sources<'m>(parts: &[&BodyPart<'m>], mut limits: HtmlLimits, used: HtmlLimits) -> Option<Sources<'m>> {
     // The HTML of a text can be several times as long, so stop before making
     // too much of it.
     let mut room_for_text = limits.text;
-    let mut sources = Vec::with_capacity(parts.len());
+    let mut html = Vec::with_capacity(parts.len());
     for BodyPart { part, .. } in parts {
         let text = part.text();
-        sources.push(if is_html(part) {
+        html.push(if is_html(part) {
             text
         } else if let Some(text) = text {
             room_for_text = room_for_text.checked_sub(text.len())?;
@@ -286,12 +338,12 @@ fn html_sources<'m>(parts: &[&BodyPart<'m>], mut limits: HtmlLimits) -> Option<V
             None
         });
     }
-    if parts.len() > 1 {
-        // `build_page` adds one for each part.
-        limits.elements = limits.elements.checked_sub(parts.len())?;
-    }
-    let is_too_complex = is_too_complex(sources.iter().flatten().map(|source| &**source), limits);
-    (!is_too_complex).then_some(sources)
+    // What is added for photos, and by `build_page` for each part.
+    let photos = parts.iter().filter(|part| photo_type(&part.part).is_some()).count();
+    let wrappers = if parts.len() > 1 { parts.len() } else { 0 };
+    limits.elements = limits.elements.checked_sub(photos + wrappers)?;
+    let checked = complexity::check(html.iter().flatten().map(|source| &**source), limits, used).ok()?;
+    Some(Sources { html, checked })
 }
 
 /// Replace the spaces that a browser would leave out.
@@ -313,14 +365,29 @@ fn normalize_cid(id: &str) -> String {
     id.trim().trim_start_matches('<').trim_end_matches('>').to_string()
 }
 
-/// The parts an `<img>` can refer to, with their normalized Content-IDs.
-fn image_parts<'m>(msg: &'m mail_parser::Message<'_>) -> Vec<(String, MessagePart<'m>)> {
-    msg.root()
-        .parts()
-        .filter(|part| part.is_attachment() || part.content_type().is_some_and(|content_type| content_type.ctype() == "image"))
-        .filter_map(|part| Some((normalize_cid(part.content_id()?), part)))
-        .collect()
+/// The normalized Content-ID in the address of an image, if it is a `cid:` one.
+/// The `cid` URI scheme is case-insensitive (RFC 2392).
+pub(crate) fn cid_in_address(value: &str) -> Option<String> {
+    strip_prefix_any_case(value.trim(), "cid:").map(normalize_cid)
 }
+
+/// The type to show an image of the body with, or `None` if it isn't shown.
+/// Fixed, so that nothing the sender wrote gets into the page.
+fn photo_type(part: &MessagePart<'_>) -> Option<&'static str> {
+    let content_type = part.content_type().filter(|content_type| content_type.ctype() == "image")?;
+    // In lowercase, however it is written.
+    match content_type.subtype()? {
+        "png" => Some("image/png"),
+        "jpeg" | "jpg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Marks the images that `place_photo` adds. Senders can't use it, because the
+/// sanitizer removes every `class`.
+const PHOTO_CLASS: &str = "mk-photo";
 
 /// Encloses an index into `InlineImages::placed` where a `cid:` image goes once
 /// the HTML is sanitized. The HTML parser never lets this character through, so
@@ -341,20 +408,33 @@ struct InlineImages {
 
 #[derive(Clone, Copy)]
 struct InlineImage {
-    /// Index into `image_parts`.
-    part: usize,
+    part: PartId,
+    /// See `photo_type`. `None` for a `cid:` image, which has the type that the
+    /// sender wrote.
+    photo_type: Option<&'static str>,
     /// Length of its `data:` URI in the page.
     len: usize,
 }
 
 impl InlineImages {
-    fn new(parts: &[(String, MessagePart<'_>)], max_bytes: usize) -> Self {
+    fn new(msg: &mail_parser::Message<'_>, max_bytes: usize) -> Self {
+        // An `<img>` can refer to any attachment and to the images of the body.
+        // Of several with the same name, it gets the last.
+        let parts: HashMap<_, _> = msg
+            .root()
+            .parts()
+            .filter(|part| part.is_attachment() || part.content_type().is_some_and(|content_type| content_type.ctype() == "image"))
+            .filter_map(|part| Some((normalize_cid(part.content_id()?), part)))
+            .collect();
         let by_cid = parts
-            .iter()
-            .enumerate()
-            .map(|(index, (cid, part))| {
-                let len = data_uri_len(part);
-                (cid.clone(), InlineImage { part: index, len })
+            .into_iter()
+            .map(|(cid, part)| {
+                let image = InlineImage {
+                    part: part.id(),
+                    photo_type: None,
+                    len: data_uri_len(&part, &content_type_string(&part)),
+                };
+                (cid, image)
             })
             .collect();
         Self {
@@ -363,6 +443,11 @@ impl InlineImages {
             placed: Vec::new(),
             left_out: false,
         }
+    }
+
+    /// The parts that these Content-IDs stand for.
+    fn parts_with(&self, cids: &HashSet<String>) -> HashSet<PartId> {
+        cids.iter().filter_map(|cid| self.by_cid.get(cid)).map(|image| image.part).collect()
     }
 
     /// Whether `len` more bytes fit in the page. If so, they are used up.
@@ -376,8 +461,21 @@ impl InlineImages {
     }
 
     /// The `src` for a `cid:` image, or `None` if it is unknown or doesn't fit.
-    fn place(&mut self, cid: &str) -> Option<String> {
-        let image = *self.by_cid.get(&normalize_cid(cid))?;
+    fn place_cid(&mut self, cid: &str) -> Option<String> {
+        self.place(*self.by_cid.get(cid)?)
+    }
+
+    /// The element for an image of the body, or `None` if it doesn't fit.
+    fn place_photo(&mut self, part: &MessagePart<'_>, photo_type: &'static str) -> Option<String> {
+        let src = self.place(InlineImage {
+            part: part.id(),
+            photo_type: Some(photo_type),
+            len: data_uri_len(part, photo_type),
+        })?;
+        Some(format!("<img class=\"{PHOTO_CLASS}\" src=\"{src}\">"))
+    }
+
+    fn place(&mut self, image: InlineImage) -> Option<String> {
         self.take_room(image.len).then(|| {
             self.placed.push(image);
             format!("{PLACEHOLDER}{}{PLACEHOLDER}", self.placed.len() - 1)
@@ -386,17 +484,14 @@ impl InlineImages {
 }
 
 /// Length of what `push_data_uri` writes.
-fn data_uri_len(part: &MessagePart<'_>) -> usize {
+fn data_uri_len(part: &MessagePart<'_>, content_type: &str) -> usize {
     let encoded = base64::encoded_len(part.decoded_len(), true).unwrap_or(usize::MAX);
-    "data:;base64,"
-        .len()
-        .saturating_add(escaped_len(&content_type_string(part)))
-        .saturating_add(encoded)
+    "data:;base64,".len().saturating_add(escaped_len(content_type)).saturating_add(encoded)
 }
 
-fn push_data_uri(page: &mut String, part: &MessagePart<'_>) {
+fn push_data_uri(page: &mut String, part: &MessagePart<'_>, content_type: &str) {
     page.push_str("data:");
-    for c in content_type_string(part).chars() {
+    for c in content_type.chars() {
         match escape(c) {
             Some(escaped) => page.push_str(escaped),
             None => page.push(c),
@@ -433,7 +528,7 @@ fn escaped_len(value: &str) -> usize {
 
 /// Join the sanitized parts, and put the images in place of their placeholders.
 /// If there are several parts, each gets its own `<div>`.
-fn build_page(mut pieces: Vec<String>, parts: &[(String, MessagePart<'_>)], placed: &[InlineImage]) -> String {
+fn build_page(mut pieces: Vec<String>, msg: &mail_parser::Message<'_>, placed: &[InlineImage]) -> String {
     const START: &str = "<div>";
     const END: &str = "</div>";
 
@@ -443,7 +538,7 @@ fn build_page(mut pieces: Vec<String>, parts: &[(String, MessagePart<'_>)], plac
     }
     let len = pieces.iter().map(|piece| START.len() + piece.len() + END.len()).sum::<usize>() + placed.iter().map(|image| image.len).sum::<usize>();
     let mut page = String::with_capacity(len);
-    let mut written: HashMap<usize, Range<usize>> = HashMap::new();
+    let mut written: HashMap<_, Range<usize>> = HashMap::new();
     for piece in pieces {
         if !is_alone {
             page.push_str(START);
@@ -457,12 +552,15 @@ fn build_page(mut pieces: Vec<String>, parts: &[(String, MessagePart<'_>)], plac
             let Some(image) = text.parse().ok().and_then(|index: usize| placed.get(index)) else {
                 continue;
             };
-            if let Some(copy) = written.get(&image.part) {
+            let key = (image.part, image.photo_type);
+            if let Some(copy) = written.get(&key) {
                 page.extend_from_within(copy.clone());
             } else {
                 let start = page.len();
-                push_data_uri(&mut page, &parts[image.part].1);
-                written.insert(image.part, start..page.len());
+                let part = msg.part(image.part).expect("an id from this message");
+                let content_type = image.photo_type.map_or_else(|| content_type_string(&part), str::to_string);
+                push_data_uri(&mut page, &part, &content_type);
+                written.insert(key, start..page.len());
             }
         }
         if !is_alone {
@@ -495,11 +593,9 @@ pub(crate) fn is_data_uri(value: &str) -> bool {
 /// everything else through.
 fn rewrite_img_src<'a>(value: &'a str, load_remote: bool, images: &Mutex<InlineImages>, removed_remote: &AtomicBool) -> Option<Cow<'a, str>> {
     let trimmed = value.trim();
-    // The `cid` URI scheme is case-insensitive (RFC 2392), so match the prefix
-    // case-insensitively while preserving the original substring after it.
-    if let Some(cid) = strip_prefix_any_case(trimmed, "cid:") {
+    if let Some(cid) = cid_in_address(value) {
         // None drops the src (neutral broken-image placeholder).
-        return images.lock().expect("not poisoned").place(cid).map(Cow::Owned);
+        return images.lock().expect("not poisoned").place_cid(&cid).map(Cow::Owned);
     }
     if is_data_uri(value) {
         let fits = images.lock().expect("not poisoned").take_room(escaped_len(value));
@@ -1043,6 +1139,16 @@ mod tests {
             (alternative(&[t("1"), alternative(&[h("1")])]), "H1"),
             (alternative(&[t("1"), alternative(&[empty()])]), "T1"),
             (alternative(&[t("1"), mixed(&[alternative(&[t("2")]), h("2")])]), "T2 H2"),
+            // `mail-parser` leaves some of these texts out of both lists.
+            (alternative(&[t("1"), mixed(&[h("1"), t("2")])]), "H1 T2"),
+            (alternative(&[t("1"), mixed(&[t("2"), h("2")])]), "T2 H2"),
+            (alternative(&[t("1"), mixed(&[t("2"), h("2"), t("3"), h("3")])]), "T2 H2 T3 H3"),
+            (alternative(&[mixed(&[h("1"), t("1")]), t("2")]), "H1 T1"),
+            (alternative(&[mixed(&[t("1"), h("1")])]), "T1 H1"),
+            (alternative(&[t("1"), mixed(&[h("1"), alternative(&[h("2"), t("2")]), t("3")])]), "H1 H2 T3"),
+            // The text version then, without the pieces of the other one.
+            (alternative(&[t("1"), mixed(&[empty(), t("2")])]), "T1"),
+            (alternative(&[t("1"), mixed(&[t("2"), empty()])]), "T1"),
             // Only one version has text.
             (alternative(&[t("1"), related(&[image("")])]), "T1"),
             (alternative(&[t("1"), "Content-Type: text/calendar\n\nx".into()]), "T1"),
@@ -1071,9 +1177,50 @@ mod tests {
         for body in [related(), multipart("alternative", &[text("own"), related()]), multipart("mixed", &[related()])] {
             assert_eq!(render(&message(&body), false).html.as_deref(), Some(page), "{body}");
         }
+        // A text elsewhere doesn't matter.
+        let raw = mixed_message(&[related(), text("footer"), related().replace("logo", "other")]);
+        assert_eq!(
+            render(&raw, false).html.unwrap(),
+            format!("<div>{page}</div><div>footer</div><div>{page}</div>")
+        );
+
         let attached = html("<p>hello</p>").replace("\n\n", "\nContent-Disposition: attachment\n\n");
-        let raw = message(&multipart("related", &[logo(), attached]));
-        assert!(!format!("{:?}", render(&raw, false)).contains("hello"));
+        let pdf = "Content-Type: application/pdf\n\nPDF".to_string();
+        for (body, elsewhere) in [
+            (vec![logo(), attached], ""),
+            (vec![text("own"), html("<p>hello</p>")], ""),
+            (vec![pdf, html("<p>hello</p>")], "footer"),
+        ] {
+            let raw = mixed_message(&[multipart("related", &body), text(elsewhere)]);
+            assert!(!format!("{:?}", render(&raw, false)).contains("hello"), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn a_too_complex_page_shows_the_pieces_of_one_version() {
+        let long = html(&"<br>".repeat(51));
+        for (own, expected) in [("own", "own\nfooter"), (" ", "\npiece\nfooter")] {
+            let body = multipart("alternative", &[text(own), multipart("mixed", &[long.clone(), text("piece")])]);
+            let out = render_with_limits(&mixed_message(&[body, text("footer")]), false, 1000, LOW).unwrap();
+            assert!(out.only_text_shown);
+            assert!(out.text.as_ref().unwrap().ends_with(expected), "{out:?}");
+            assert_eq!(out.text.unwrap().contains("piece"), own == " ");
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_built_twice_has_the_same_limits() {
+        let blank = multipart("alternative", &[text("own"), html("<script>x</script>")]);
+        let raw = mixed_message(&[html(&"a".repeat(20)), blank]);
+        // The first part both times, "x" and "own".
+        let used = 2 * 20 + 1 + 3;
+        for (limit, too_complex) in [(used, false), (used - 1, true)] {
+            let limits = HtmlLimits {
+                text: limit,
+                ..HtmlLimits::PAGE
+            };
+            assert_eq!(render_with_limits(&raw, false, 1000, limits).unwrap().only_text_shown, too_complex);
+        }
     }
 
     #[test]
@@ -1178,5 +1325,164 @@ mod tests {
         let raw = mixed_message(&[html("<p>one"), html("<p>two")]);
         assert!(!render_with_limits(&raw, false, 1000, limits(4)).unwrap().only_text_shown);
         assert!(render_with_limits(&raw, false, 1000, limits(3)).unwrap().only_text_shown);
+    }
+
+    /// What the page has for a photo of the body.
+    fn photo(image_type: &str) -> String {
+        format!("<img class=\"mk-photo\" src=\"data:image/{image_type};base64,YWJj\">")
+    }
+
+    #[test]
+    fn images_of_the_body_appear_in_their_place() {
+        let png = photo("png");
+        for (parts, expected) in [
+            (vec![image("")], png.clone()),
+            (vec![image(""), text("a")], format!("<div>{png}</div><div>a</div>")),
+            (vec![text("a"), image(""), text("b")], format!("<div>a</div><div>{png}</div><div>b</div>")),
+            (
+                vec![html("<b>a"), image(""), image("")],
+                format!("<div><b>a</b></div><div>{png}</div><div>{png}</div>"),
+            ),
+            (vec![text(" "), image("Content-Disposition: inline\n"), text("")], png.clone()),
+            // The HTML version has only the image.
+            (
+                vec![multipart("alternative", &[text("a"), multipart("related", &[image("")])])],
+                format!("<div>a</div><div>{png}</div>"),
+            ),
+        ] {
+            let expected = RenderedBody {
+                html: Some(expected),
+                ..RenderedBody::default()
+            };
+            assert_eq!(render(&mixed_message(&parts), false), expected, "{parts:?}");
+        }
+        assert_eq!(render(&message(&image("")), false).html, Some(png));
+    }
+
+    #[test]
+    fn images_of_the_body_get_a_fixed_type() {
+        for (written, expected) in [
+            ("image/png", "png"),
+            ("IMAGE/PNG", "png"),
+            ("Image/Jpeg; name=\"x.html\"", "jpeg"),
+            ("image/jpg", "jpeg"),
+            ("image/GIF", "gif"),
+            ("image/webp", "webp"),
+        ] {
+            let headers =
+                format!("Content-Type: {written}\nContent-ID: <secret>\nContent-Description: secret\nContent-Disposition: inline; filename=\"secret\"\n");
+            assert_eq!(render(&message(&image(&headers)), false).html, Some(photo(expected)), "{written}");
+        }
+    }
+
+    #[test]
+    fn other_types_and_attached_images_are_not_shown() {
+        for headers in [
+            "Content-Type: image/heic\n",
+            "Content-Type: image/svg+xml\n",
+            "Content-Type: image/png\"><script>\n",
+            "Content-Type: image\n",
+            "Content-Type: video/mp4\n",
+            "Content-Type: audio/mpeg\n",
+            "Content-Disposition: attachment\n",
+        ] {
+            let raw = mixed_message(&[text("a"), image(headers), text("b")]);
+            let expected = RenderedBody {
+                text: Some("a\nb".into()),
+                ..RenderedBody::default()
+            };
+            assert_eq!(render(&raw, false), expected, "{headers}");
+        }
+    }
+
+    #[test]
+    fn an_image_that_the_html_shows_appears_once() {
+        let (a, b) = (image("Content-ID: <a>\n"), image("Content-ID: <b>\nContent-Type: image/gif\n"));
+        let img = |image_type: &str| format!("<div><img src=\"data:image/{image_type};base64,YWJj\"></div>");
+        for src in ["cid:a", " CID:a ", "cid:&lt;a>", "&#99;id:a"] {
+            // The HTML can come later, or in several parts.
+            let raw = mixed_message(&[a.clone(), b.clone(), html(&format!("<img src=\"{src}\">")), html("<img src=cid:a>")]);
+            assert_eq!(
+                render(&raw, false).html.unwrap(),
+                format!("<div>{}</div>{}{}", photo("gif"), img("png"), img("png")),
+                "{src}"
+            );
+        }
+        // Only shown by the HTML if it is an image there.
+        let raw = mixed_message(&[html("<!--<img src=cid:a>--><a title='cid:a'>x</a>cid:a"), a.clone()]);
+        assert!(render(&raw, false).html.unwrap().ends_with(&format!("<div>{}</div>", photo("png"))));
+        // Of two with the same name, the HTML shows the last.
+        let first = a.replace("image/png", "image/webp");
+        let raw = mixed_message(&[first, a, html("<img src=cid:a>")]);
+        assert_eq!(render(&raw, false).html.unwrap(), format!("<div>{}</div>{}", photo("webp"), img("png")));
+    }
+
+    #[test]
+    fn images_of_the_body_share_the_limit_in_page_order() {
+        let data = "data:image/png;base64,YWJj";
+        // The type as written is longer than the one in the page.
+        let png = image("Content-Type: image/PNG; name=\"a long name\"\n");
+        let raw = mixed_message(&[
+            png.clone(),
+            html(&format!("<img src=\"{data}\" alt=\"1\">")),
+            png,
+            html(&format!("<img src=\"{data}\" alt=\"2\">")),
+        ]);
+        let expected = [
+            format!("<div>{}</div>", photo("png")),
+            format!("<div><img src=\"{data}\" alt=\"1\"></div>"),
+            format!("<div>{}</div>", photo("png")),
+            format!("<div><img src=\"{data}\" alt=\"2\"></div>"),
+        ];
+        assert_eq!(page_with_room(&raw, 4 * data.len()), (expected.concat(), false));
+        let without_src = "<div><img alt=\"2\"></div>".to_string();
+        assert_eq!(page_with_room(&raw, 4 * data.len() - 1), (expected[..3].concat() + &without_src, true));
+        let (page, left_out) = page_with_room(&raw, 3 * data.len() - 1);
+        assert_eq!((page, left_out), (expected[..2].concat() + &without_src, true));
+    }
+
+    #[test]
+    fn an_image_that_does_not_fit_is_reported_even_if_nothing_else_is_shown() {
+        for (parts, text) in [(vec![image("")], None), (vec![text(" "), image("")], Some(" ".to_string()))] {
+            let expected = RenderedBody {
+                text,
+                images_left_out: true,
+                ..RenderedBody::default()
+            };
+            assert_eq!(render_with_limits(&mixed_message(&parts), false, 10, HtmlLimits::PAGE).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn if_the_page_is_too_complex_its_images_are_not_shown() {
+        let raw = mixed_message(&[text("a"), image(""), html(&format!("{}b", "<br>".repeat(51)))]);
+        let out = render_with_limits(&raw, false, 10, LOW).unwrap();
+        assert_eq!((out.html, out.only_text_shown, out.images_left_out), (None, true, false));
+        assert!(out.text.unwrap().starts_with('a'));
+        // Two for each image, and one for the text.
+        let raw = mixed_message(&[text("a"), image(""), image("")]);
+        for (elements, too_complex) in [(5, false), (4, true)] {
+            let limits = HtmlLimits { elements, ..HtmlLimits::PAGE };
+            assert_eq!(render_with_limits(&raw, false, 1000, limits).unwrap().only_text_shown, too_complex);
+        }
+    }
+
+    #[test]
+    fn senders_cannot_use_the_class_of_the_added_images() {
+        let raw = mixed_message(&[
+            html("<img class=\"mk-photo\" src=\"pic.png\"><p class=mk-photo style=\"x\">a</p>"),
+            text("<img class=\"mk-photo\">"),
+        ]);
+        let page = "<div><img src=\"pic.png\"><p>a</p></div><div>&lt;img class=\"mk-photo\"&gt;</div>";
+        assert_eq!(render(&raw, false).html.unwrap(), page);
+    }
+
+    #[test]
+    fn a_message_with_very_many_parts_is_shown() {
+        let parts: Vec<_> = (0..3000)
+            .flat_map(|n| [image(&format!("Content-ID: <{n}>\n")), text("a"), html(&format!("<img src=cid:{n}>"))])
+            .collect();
+        let page = render(&mixed_message(&parts), false).html.unwrap();
+        assert_eq!((page.matches("<div>").count(), page.matches("<img").count()), (6000, 3000));
     }
 }

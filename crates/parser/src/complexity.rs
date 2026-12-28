@@ -8,7 +8,6 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     collections::HashSet,
-    mem,
     ops::Range,
     rc::{Rc, Weak},
 };
@@ -20,7 +19,7 @@ use html5ever::{
     tree_builder::{ElementFlags, NodeOrText, QuirksMode, Tracer, TreeBuilder, TreeSink, create_element},
 };
 
-use crate::render::is_data_uri;
+use crate::render::{cid_in_address, is_data_uri};
 
 /// The most a page's HTML may contain. A message at a limit is still shown
 /// with its formatting.
@@ -82,18 +81,29 @@ impl HtmlLimits {
     }
 }
 
-/// Whether the parts of a page, which are sanitized one by one, are together
-/// over a limit.
-pub(crate) fn is_too_complex<'a>(parts: impl IntoIterator<Item = &'a str>, limits: HtmlLimits) -> bool {
-    let mut before = Before::default();
-    parts.into_iter().any(|html| {
-        let mut reader = Reader::new(html, limits, mem::take(&mut before));
-        let result = reader.read();
+pub(crate) struct Checked {
+    /// The normalized Content-IDs that images refer to.
+    pub cids: HashSet<String>,
+    /// What the parts contain, and what was already used before.
+    pub used: HtmlLimits,
+}
+
+/// Checks the parts of a page, which are sanitized one by one, against the
+/// limits for all of them together and what is already `used`.
+pub(crate) fn check<'a>(parts: impl IntoIterator<Item = &'a str>, limits: HtmlLimits, used: HtmlLimits) -> Result<Checked, TooComplex> {
+    let mut before = Before { used, ..Before::default() };
+    for html in parts {
+        let mut reader = Reader::new(html, limits, before);
+        reader.read()?;
         before = Before {
             used: reader.used(),
             long_names: reader.long_names,
+            cids: reader.tokenizer.sink.tree.sink.cids.into_inner(),
         };
-        result.is_err()
+    }
+    Ok(Checked {
+        cids: before.cids,
+        used: before.used,
     })
 }
 
@@ -102,10 +112,11 @@ pub(crate) fn is_too_complex<'a>(parts: impl IntoIterator<Item = &'a str>, limit
 struct Before<'a> {
     used: HtmlLimits,
     long_names: HashSet<&'a str>,
+    cids: HashSet<String>,
 }
 
 #[derive(Debug)]
-struct TooComplex;
+pub(crate) struct TooComplex;
 
 /// Longest piece given to the parser at once.
 const PIECE: usize = 64 * 1024;
@@ -132,7 +143,10 @@ impl<'a> Reader<'a> {
     fn new(html: &'a str, limits: HtmlLimits, before: Before<'a>) -> Self {
         // As in ammonia's `make_parser` and html5ever's `parse_fragment`.
         let opts = ParseOpts::default();
-        let sink = Counter::default();
+        let sink = Counter {
+            cids: RefCell::new(before.cids),
+            ..Counter::default()
+        };
         let context = create_element(&sink, QualName::new(None, ns!(html), local_name!("div")), vec![]);
         let tree = TreeBuilder::new_for_fragment(sink, context, None, opts.tree_builder);
         let initial_state = Some(tree.tokenizer_state_for_context_elem(false));
@@ -658,6 +672,8 @@ struct Counter {
     /// For the attributes of the root.
     comparisons: Cell<usize>,
     escape_reads: Cell<usize>,
+    /// Content-IDs that images refer to, also those of the parts before.
+    cids: RefCell<HashSet<String>>,
 }
 
 impl Counter {
@@ -672,8 +688,12 @@ impl Counter {
     fn add_attribute(&self, attribute: &Attribute, is_img: bool) {
         self.attributes.set(self.attributes.get() + 1);
         self.add_text(attribute.name.local.len());
+        let is_image = is_img && attribute.name.local == local_name!("src");
+        if is_image && let Some(cid) = cid_in_address(&attribute.value) {
+            self.cids.borrow_mut().insert(cid);
+        }
         // These count as images instead.
-        if !(is_img && attribute.name.local == local_name!("src") && is_data_uri(&attribute.value)) {
+        if !(is_image && is_data_uri(&attribute.value)) {
             self.add_text(attribute.value.len());
             self.add_escape_reads(&attribute.value, &mut 0);
         }
@@ -829,7 +849,7 @@ mod tests {
     }
 
     fn is_too_complex(html: &str, limits: HtmlLimits) -> bool {
-        super::is_too_complex([html], limits)
+        check([html], limits, HtmlLimits::default()).is_err()
     }
 
     #[test]
@@ -1044,12 +1064,13 @@ mod tests {
         fn tight(parts: [&str; 3], limit: fn(&mut HtmlLimits) -> &mut usize, value: usize) {
             let mut limits = HtmlLimits::PAGE;
             *limit(&mut limits) = value;
-            assert!(!super::is_too_complex(parts, limits), "{parts:?}");
+            assert!(check(parts, limits, HtmlLimits::default()).is_ok(), "{parts:?}");
             *limit(&mut limits) = value - 1;
-            assert!(super::is_too_complex(parts, limits), "{parts:?}");
+            assert!(check(parts, limits, HtmlLimits::default()).is_err(), "{parts:?}");
         }
         tight(["<p>", "", "<p><b>"], |limits| &mut limits.elements, 3);
-        tight(["<p title=abc>", "é&amp;", "<!--xy-->"], |limits| &mut limits.text, 13);
+        // Each is shorter than the limit as written.
+        tight(["abc", "é&amp;", "defg"], |limits| &mut limits.text, 3 + 3 + 4);
         tight(["</x>", "<!---->", "</x>"], |limits| &mut limits.tags, 3);
         tight(["<p a b>", "</p c>", "<br d>"], |limits| &mut limits.attributes, 4);
         // Written once and repeated, then only written.
@@ -1067,6 +1088,17 @@ mod tests {
         // These two are for each part.
         tight(["<div><div>", "<div>", "<div><div>"], |limits| &mut limits.depth, 2);
         tight(["<p a b>", "<html a>", "<html b>"], |limits| &mut limits.attributes_per_tag, 2);
+    }
+
+    #[test]
+    fn finds_the_content_ids_of_the_images_in_all_parts() {
+        let parts = [
+            "<img src=cid:a><p title=cid:x><!--<img src=cid:x>--><img src=x alt=cid:x>",
+            "<image src=' CID:&lt;b> ' src=cid:x><img src=cid:a>",
+            "<textarea><img src=cid:x>",
+        ];
+        let checked = check(parts, HtmlLimits::PAGE, HtmlLimits::default()).unwrap();
+        assert_eq!(checked.cids, ["a".to_string(), "b".to_string()].into());
     }
 
     #[test]
