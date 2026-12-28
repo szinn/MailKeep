@@ -454,32 +454,32 @@ fn html_to_text(html: &str) -> String {
     while let Some(lt) = rest.find('<') {
         out.push_str(&rest[..lt]);
         let tag = &rest[lt..];
-        // ASCII-lowercase preserves byte length, so indices into `lower` map
-        // 1:1 onto `tag`; only ASCII tag names matter here.
-        let lower = tag.to_ascii_lowercase();
-        let end_tag = if lower.starts_with("<script") {
-            Some("</script")
-        } else if lower.starts_with("<style") {
-            Some("</style")
+        // A script or style element is skipped up to its closing tag. Any other
+        // tag is dropped alone, keeping the text around it.
+        let last_tag = if starts_with_any_case(tag, "<script") {
+            find_any_case(tag, "</script")
+        } else if starts_with_any_case(tag, "<style") {
+            find_any_case(tag, "</style")
         } else {
-            None
+            Some(0)
         };
-        match end_tag {
-            // Skip the whole element, including its text content, up to and
-            // including the matching closing tag.
-            Some(close) => match lower.find(close).and_then(|e| tag[e..].find('>').map(|g| e + g)) {
-                Some(end) => rest = &tag[end + 1..],
-                None => return out, // unterminated element: drop the remainder
-            },
-            // Ordinary tag: drop just the tag, keeping any surrounding text.
-            None => match tag.find('>') {
-                Some(gt) => rest = &tag[gt + 1..],
-                None => return out, // unterminated tag: drop the remainder
-            },
-        }
+        let Some(end) = last_tag.and_then(|start| Some(start + tag[start..].find('>')?)) else {
+            return out; // unterminated: drop the remainder
+        };
+        rest = &tag[end + 1..];
     }
     out.push_str(rest);
     out
+}
+
+/// `str::starts_with`, ignoring ASCII case.
+fn starts_with_any_case(text: &str, start: &str) -> bool {
+    text.as_bytes().get(..start.len()).is_some_and(|s| s.eq_ignore_ascii_case(start.as_bytes()))
+}
+
+/// `str::find`, ignoring ASCII case.
+fn find_any_case(text: &str, wanted: &str) -> Option<usize> {
+    text.as_bytes().windows(wanted.len()).position(|s| s.eq_ignore_ascii_case(wanted.as_bytes()))
 }
 
 /// Map an index-management failure to a core error.
@@ -964,6 +964,39 @@ mod tests {
         assert!(out.contains("Visible body"), "visible text is kept: {out:?}");
         assert!(!out.contains("secrettoken"), "script content must be dropped: {out:?}");
         assert!(!out.contains("crimson"), "style content must be dropped: {out:?}");
+    }
+
+    #[test]
+    fn html_to_text_of_unusual_html() {
+        for (html, expected) in [
+            ("", ""),
+            ("a > b", "a > b"),
+            ("é<b\u{130}>日本</B>語", "é日本語"),
+            ("a<b", "a"),
+            ("a<", "a"),
+            ("a<b <i>c</i>d", "acd"),
+            ("a<ScRiPt x='>'>b<b>c</b></sCrIpT >d", "ad"),
+            ("a<STYLE>é</style\n>b<style/>c</style>d", "abd"),
+            ("a<script>b</style>c", "a"),
+            ("a<script>b</script", "a"),
+            ("a<scripted>b</script>c", "ac"),
+            ("a<styl>b</style>c", "abc"),
+            ("a< script>b</script>c", "abc"),
+        ] {
+            assert_eq!(html_to_text(html), expected, "{html}");
+        }
+    }
+
+    /// Takes minutes if each tag makes it go through the rest of the text.
+    #[test]
+    fn html_to_text_is_fast_with_many_tags() {
+        for (part, text) in [("<b>x", "x"), ("<script>y</script>x", "x"), ("<x", "")] {
+            let count = 4 * 1024 * 1024 / part.len();
+            let html = part.repeat(count);
+            let started = std::time::Instant::now();
+            assert!(html_to_text(&html) == text.repeat(count), "{part}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{part}: {:?}", started.elapsed());
+        }
     }
 
     #[tokio::test]

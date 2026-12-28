@@ -168,32 +168,38 @@ fn mail_dt_to_chrono(dt: &mail_parser::DateTime) -> Option<DateTime<Utc>> {
 /// Snippet: prefer text/plain body, else tag-stripped HTML; collapse whitespace
 /// and take the first 200 chars on a char boundary.
 fn build_snippet(msg: &mail_parser::Message<'_>) -> String {
-    let text = msg
-        .body_text(0)
-        .map(std::borrow::Cow::into_owned)
-        .or_else(|| msg.body_html(0).map(|h| html_to_text(&h)))
-        .unwrap_or_default();
-    normalize_snippet(&text)
+    if let Some(text) = msg.body_text(0) {
+        return normalize_snippet(text.chars());
+    }
+    msg.body_html(0).map(|html| normalize_snippet(without_tags(&html))).unwrap_or_default()
 }
 
 /// Minimal HTML-to-text: drop tags. Snippet-only fidelity, no entity table.
-fn html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
+fn without_tags(html: &str) -> impl Iterator<Item = char> {
     let mut in_tag = false;
-    for c in html.chars() {
+    html.chars().filter(move |c| {
         match c {
             '<' => in_tag = true,
             '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
+            _ => return !in_tag,
         }
-    }
-    out
+        false
+    })
 }
 
-fn normalize_snippet(text: &str) -> String {
-    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(SNIPPET_MAX_CHARS).collect()
+/// Reads no more of `text` than the snippet needs.
+fn normalize_snippet(text: impl Iterator<Item = char>) -> String {
+    let mut after_space = false;
+    text.filter_map(|c| {
+        let word_starts = after_space && !c.is_whitespace();
+        after_space = c.is_whitespace();
+        (!after_space).then_some([word_starts.then_some(' '), Some(c)])
+    })
+    .flatten()
+    .flatten()
+    .skip_while(|c| *c == ' ')
+    .take(SNIPPET_MAX_CHARS)
+    .collect()
 }
 
 #[cfg(test)]
@@ -215,6 +221,32 @@ mod tests {
         let raw = include_bytes!("../fixtures/no_message_id.eml");
         let parsed = parse_eml(hash(), raw).unwrap();
         assert_eq!(parsed.rfc822_message_id, format!("<{}@mailkeep.invalid>", hash().as_hex()));
+    }
+
+    #[test]
+    fn snippet_collapses_whitespace_and_is_cut_at_200_chars() {
+        for (text, expected) in [
+            ("", String::new()),
+            (" \r\n\t", String::new()),
+            ("  a \u{a0}\n b  ", "a b".into()),
+            (&"é".repeat(201), "é".repeat(200)),
+            (&format!("{} b", "a".repeat(199)), format!("{} ", "a".repeat(199))),
+            (&format!("{} ", "a".repeat(199)), "a".repeat(199)),
+        ] {
+            assert_eq!(normalize_snippet(text.chars()), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn snippet_stops_reading_once_it_is_full() {
+        let endless_text = "a<b>b</b> \n".chars().cycle();
+        assert_eq!(normalize_snippet(endless_text).chars().count(), 200);
+    }
+
+    #[test]
+    fn tags_are_dropped() {
+        let text = |html| without_tags(html).collect::<String>();
+        assert_eq!(text("a<b>é</b> > <<i>c>d<e"), "aé  cd");
     }
 
     #[test]
