@@ -35,9 +35,6 @@ where
         .add_directive("hyper::client=off".parse()?)
         .add_directive("hyper_util::client=off".parse()?)
         .add_directive("axum::serve=off".parse()?)
-        .add_directive("axum_session::handler=off".parse()?)
-        .add_directive("axum_session::service=off".parse()?)
-        .add_directive("axum_session_auth::service=off".parse()?)
         .add_directive("h2=off".parse()?)
         .add_directive("rustls=off".parse()?)
         .add_directive("tokio_util=off".parse()?)
@@ -57,7 +54,12 @@ where
 
 /// Drops the library messages that can contain a live session ID. `RUST_LOG`
 /// can get around the `off` rules above with a more specific rule, but not
-/// around this.
+/// around this. For `axum_session` and `axum_session_auth` there are no such
+/// rules, so this is the only protection.
+///
+/// If MailKeep ever sets a cookie signing key, check `axum_session` again: its
+/// warning about a failed signature, which this lets through, prints the text
+/// used for the check.
 ///
 /// Matches by the start of the target, so `axum_session` also covers
 /// `axum_session_auth`. When updating `axum_session`, SeaORM or Dioxus, check
@@ -229,6 +231,25 @@ mod tests {
         });
 
         assert!(log.contains("Session data unexpectedly missing"), "{log}");
+    }
+
+    #[test]
+    fn session_library_errors_follow_rust_log() {
+        let emit = || {
+            tracing::error!(target: "axum_session::handler", "Session Database Cleaning Failed with error: {}", "database is locked");
+            tracing::error!(target: "axum_session::service", err = "database is locked", "failed to save session to database");
+            tracing::error!(target: "axum_session_auth::service", "axum session extension is not loaded.");
+        };
+
+        let log = logged("info", emit);
+        for text in [
+            "Session Database Cleaning Failed with error: database is locked",
+            "failed to save session to database",
+            "axum session extension is not loaded.",
+        ] {
+            assert!(log.contains(text), "{text} is missing:\n{log}");
+        }
+        assert_eq!(logged("off", emit), "");
     }
 
     /// A raised maximum would show spans that a rule like `[sync]=info` hides,
