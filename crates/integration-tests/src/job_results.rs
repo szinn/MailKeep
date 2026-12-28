@@ -531,6 +531,48 @@ async fn a_database_error_at_startup_still_stops_the_server() {
     assert_eq!(fixture.jobs().await[0].status, "Running", "the reset must have failed");
 }
 
+/// Always works. Its jobs have no attempt limit.
+struct UnlimitedHandler;
+
+impl JobHandler for UnlimitedHandler {
+    const JOB_TYPE: &'static str = "integration.unlimited";
+    const DISPLAY_NAME: &'static str = "Unlimited Handler (integration test)";
+    const MAX_ATTEMPTS: Option<AttemptLimit> = Some(AttemptLimit::Unlimited);
+    type Payload = serde_json::Value;
+
+    async fn handle(&self, _payload: serde_json::Value) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn other_jobs_run_while_waiting_ones_cannot_be_made_due() {
+    let fixture = Fixture::new().await;
+    fixture.register(Ok(()), || Box::pin(std::future::ready(())));
+    let jobs = &fixture.services.job_service;
+    jobs.register(UnlimitedHandler);
+    jobs.enqueue_raw("integration.unlimited", serde_json::json!({}), 0).await.unwrap();
+    fixture.enqueue().await;
+    let obstacle = "UPDATE jobs SET attempt = 3, scheduled_at = '2999-01-01T00:00:00+00:00' WHERE id = 1;
+                    CREATE TRIGGER obstacle BEFORE UPDATE OF scheduled_at ON jobs BEGIN SELECT RAISE(ABORT, 'broken'); END";
+    fixture.db.execute_unprepared(obstacle).await.unwrap();
+
+    // Shutdown ends the wait for the next try.
+    let server = fixture.start(Duration::from_secs(3600));
+    fixture.wait_for_failure().await;
+    fixture.wait_for("the other job must run", |jobs| jobs[1].status == "Completed").await;
+    server.stop().await;
+    let waiting = &fixture.jobs().await[0];
+    assert_eq!((waiting.status.as_str(), waiting.attempt, waiting.version), ("Pending", 3, 0));
+
+    let server = fixture.start(SHORT);
+    fixture.wait_for_failure().await;
+    fixture.db.execute_unprepared("DROP TRIGGER obstacle").await.unwrap();
+    // The worker looks for jobs only every five seconds.
+    fixture.wait_for("it must be due", |jobs| jobs[0].version == 1).await;
+    server.stop().await;
+}
+
 /// Panics if its payload is `true`, during a transaction that has just queued
 /// another job.
 struct CrashingHandler {

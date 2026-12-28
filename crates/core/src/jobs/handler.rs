@@ -10,6 +10,7 @@ pub enum AttemptLimit {
     /// A job fails for good at this attempt.
     Attempts(i16),
     /// A job is tried until it works or fails with an error that isn't retried.
+    /// If it waits after a failure, it is also tried when the server starts.
     Unlimited,
 }
 

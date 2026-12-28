@@ -287,6 +287,27 @@ impl JobRepository for JobRepositoryAdapter {
         Ok(result.rows_affected)
     }
 
+    async fn make_failed_due(&self, transaction: &dyn Transaction, job_types: &[String]) -> Result<u64, Error> {
+        let db_tx = TransactionImpl::get_db_transaction(transaction)?;
+        let now = Utc::now();
+
+        // A job that was cut off, not failed, has an attempt too, but its
+        // scheduled time had passed when it was claimed, so it is due already.
+        let result = prelude::Jobs::update_many()
+            .col_expr(jobs::Column::ScheduledAt, Expr::value(now.fixed_offset()))
+            .col_expr(jobs::Column::Version, Expr::col(jobs::Column::Version).add(1))
+            .col_expr(jobs::Column::UpdatedAt, Expr::value(now.fixed_offset()))
+            .filter(jobs::Column::Status.eq(jobs::job_status_to_str(&JobStatus::Pending)))
+            .filter(jobs::Column::JobType.is_in(job_types))
+            .filter(jobs::Column::Attempt.gt(0))
+            .filter(jobs::Column::ScheduledAt.gt(now.fixed_offset()))
+            .exec(db_tx)
+            .await
+            .map_err(handle_dberr)?;
+
+        Ok(result.rows_affected)
+    }
+
     async fn count_pending_by_type(&self, transaction: &dyn Transaction, job_type: &str) -> Result<u64, Error> {
         let db_tx = TransactionImpl::get_db_transaction(transaction)?;
 
@@ -372,12 +393,13 @@ impl JobRepository for JobRepositoryAdapter {
 mod tests {
     use std::sync::Arc;
 
+    use chrono::Utc;
     use mk_core::{
         Error, RepositoryError,
         jobs::{Job, JobStatus},
-        repository::RepositoryService,
+        repository::{RepositoryService, Transaction},
     };
-    use sea_orm::{ColumnTrait, Database, EntityTrait, QueryFilter, sea_query::Expr};
+    use sea_orm::{ColumnTrait, ConnectionTrait, Database, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, sea_query::Expr};
 
     use crate::{create_repository_service, entities::jobs, transaction::TransactionImpl};
 
@@ -728,6 +750,96 @@ mod tests {
         // Both should be claimable again.
         let reclaimed = svc.job_repository().claim_next(&*tx).await.unwrap();
         assert!(reclaimed.is_some());
+    }
+
+    // ─── make_failed_due
+    // ──────────────────────────────────────────────────────
+
+    async fn all_jobs(tx: &dyn Transaction) -> Vec<Job> {
+        let db_tx = TransactionImpl::get_db_transaction(tx).unwrap();
+        let jobs = jobs::Entity::find().order_by_asc(jobs::Column::Id).all(db_tx).await.unwrap();
+        jobs.into_iter().map(Job::from).collect()
+    }
+
+    #[tokio::test]
+    async fn make_failed_due_changes_only_waiting_jobs_of_the_types_that_failed_before() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.job_repository();
+        let payload = || serde_json::json!({});
+        let claim = async |job_type: &str| {
+            repo.enqueue_raw(&*tx, job_type, payload(), 0).await.unwrap();
+            repo.claim_next(&*tx).await.unwrap().unwrap()
+        };
+        // Cut off by a shutdown.
+        claim("wanted").await;
+        repo.reset_running_to_pending(&*tx).await.unwrap();
+        let cut_off = repo.claim_next(&*tx).await.unwrap().unwrap().id;
+        let waiting = repo.fail(&*tx, claim("wanted").await, "boom".into()).await.unwrap();
+        let also_waiting = repo.fail(&*tx, claim("also wanted").await, "boom".into()).await.unwrap();
+        repo.fail(&*tx, claim("other").await, "boom".into()).await.unwrap();
+        repo.fail_terminal(&*tx, claim("wanted").await, "boom".into()).await.unwrap();
+        repo.complete(&*tx, claim("wanted").await).await.unwrap();
+        claim("wanted").await;
+        repo.enqueue_raw(&*tx, "wanted", payload(), 0).await.unwrap();
+        repo.enqueue_delayed(&*tx, "wanted", payload(), 0, chrono::Duration::hours(1)).await.unwrap();
+        jobs::Entity::update_many()
+            .col_expr(jobs::Column::Status, Expr::value("Pending"))
+            .filter(jobs::Column::Id.eq(cut_off))
+            .exec(TransactionImpl::get_db_transaction(&*tx).unwrap())
+            .await
+            .unwrap();
+        let before = all_jobs(&*tx).await;
+        let types = ["wanted".to_owned(), "also wanted".to_owned()];
+
+        assert_eq!(repo.make_failed_due(&*tx, &types).await.unwrap(), 2);
+
+        let after = all_jobs(&*tx).await;
+        assert_eq!(after.len(), before.len());
+        for (before, after) in before.iter().zip(&after) {
+            if [waiting.id, also_waiting.id].contains(&after.id) {
+                assert!(after.scheduled_at <= Utc::now() && after.scheduled_at < before.scheduled_at);
+                assert_eq!(after.scheduled_at, after.updated_at);
+                assert_eq!((&after.status, after.attempt, after.version), (&JobStatus::Pending, 1, before.version + 1));
+                assert_eq!(after.error_message.as_deref(), Some("boom"));
+            } else {
+                assert_eq!(format!("{after:?}"), format!("{before:?}"));
+            }
+        }
+
+        assert_eq!(repo.make_failed_due(&*tx, &types).await.unwrap(), 0, "they are due already");
+        assert_eq!(repo.make_failed_due(&*tx, &[]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn make_failed_due_handles_many_jobs_and_keeps_their_order() {
+        const JOBS: u64 = 50_000;
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let repo = svc.job_repository();
+        // The first ones wait longest.
+        let sql = format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {JOBS})
+             INSERT INTO jobs (id, job_type, payload, status, priority, attempt, max_attempts, version, scheduled_at, created_at, updated_at)
+             SELECT i, 'wanted', '{{}}', 'Pending', 0, 12, 3, 24, strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', (100000 - i) || ' seconds'),
+             '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00' FROM n"
+        );
+        let db_tx = TransactionImpl::get_db_transaction(&*tx).unwrap();
+        db_tx.execute_unprepared(&sql).await.unwrap();
+        let new = repo.enqueue_raw(&*tx, "wanted", serde_json::json!({}), 0).await.unwrap();
+
+        assert_eq!(repo.make_failed_due(&*tx, &["wanted".to_owned()]).await.unwrap(), JOBS);
+        let later = repo.enqueue_raw(&*tx, "wanted", serde_json::json!({}), 0).await.unwrap();
+
+        let raised = jobs::Entity::find().filter(jobs::Column::Version.eq(25)).count(db_tx).await.unwrap();
+        assert_eq!(raised, JOBS);
+        // What was due before, then these in the order they were queued.
+        for expected in [new.id, 1, 2, 3] {
+            let job = repo.claim_next(&*tx).await.unwrap().unwrap();
+            assert_eq!(job.id, expected);
+        }
+        jobs::Entity::delete_many().filter(jobs::Column::Id.lte(50_000)).exec(db_tx).await.unwrap();
+        assert_eq!(repo.claim_next(&*tx).await.unwrap().unwrap().id, later.id, "new mail comes after them");
     }
 
     // ─── count_pending_by_type

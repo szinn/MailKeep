@@ -27,8 +27,9 @@ struct RetryDecision {
     terminal: bool,
 }
 
-/// Applies the job type's retry policy to a failed job, putting the type's
-/// attempt limit (if it has one) on `job` for [`JobRepository::fail`] to use.
+/// Applies the job type's retry policy to a failed job. If the type sets an
+/// attempt limit, `job` gets it for [`JobRepository::fail`] to use;
+/// [`AttemptLimit::Unlimited`] removes the stored one.
 fn apply_retry_policy(job_service: &dyn JobService, job: &mut Job, error: &Error) -> RetryDecision {
     match job_service.handler_max_attempts(&job.job_type) {
         Some(AttemptLimit::Attempts(max_attempts)) => job.max_attempts = Some(max_attempts),
@@ -67,6 +68,16 @@ async fn run_handler(job_service: &dyn JobService, job: &Job) -> Result<(), Erro
     let run = async { job_service.dispatch(&job.job_type, job.payload.clone()).await };
     let result = AssertUnwindSafe(run).catch_unwind().await;
     result.unwrap_or_else(|panic| Err(Error::JobCrashed(crash_text(&*panic))))
+}
+
+/// Waits before a database action is tried again. Ends at once when shutdown is
+/// requested.
+async fn pause_after_error(subsys: &SubsystemHandle, pause: Duration, action: &str, error: &Error) {
+    tracing::warn!("DB unavailable in worker ({action}), pausing {pause:?}: {error}");
+    tokio::select! {
+        () = subsys.on_shutdown_requested() => {}
+        () = tokio::time::sleep(pause) => {}
+    }
 }
 
 pub(crate) struct JobWorker {
@@ -121,7 +132,7 @@ impl JobWorker {
                     tracing::warn!(job_type = job.job_type, job_id = job.id, "job was changed elsewhere; its result was dropped");
                     return false;
                 }
-                Err(e) => self.pause_after_error(subsys, action, &e).await,
+                Err(e) => pause_after_error(subsys, self.retry_pause, action, &e).await,
             }
             if subsys.is_shutdown_requested() {
                 return false;
@@ -141,16 +152,6 @@ impl JobWorker {
             })
         })
         .await
-    }
-
-    /// Waits before a database action is tried again. Ends at once when
-    /// shutdown is requested.
-    async fn pause_after_error(&self, subsys: &SubsystemHandle, action: &str, error: &Error) {
-        tracing::warn!("DB unavailable in worker ({action}), pausing {:?}: {error}", self.retry_pause);
-        tokio::select! {
-            () = subsys.on_shutdown_requested() => {}
-            () = tokio::time::sleep(self.retry_pause) => {}
-        }
     }
 }
 
@@ -178,7 +179,7 @@ impl IntoSubsystem<Error> for JobWorker {
                 match transaction(&*self.repository, |tx| Box::pin(async move { job_repo.claim_next(tx).await })).await {
                     Ok(j) => j,
                     Err(e) => {
-                        self.pause_after_error(subsys, "claim_next", &e).await;
+                        pause_after_error(subsys, self.retry_pause, "claim_next", &e).await;
                         continue;
                     }
                 }
@@ -246,6 +247,23 @@ pub(crate) struct JobWorkerSubsystem {
     notify: Arc<tokio::sync::Notify>,
 }
 
+impl JobWorkerSubsystem {
+    /// Makes jobs without an attempt limit due now if they wait after a
+    /// failure, because a restart often follows a repair.
+    async fn try_waiting_jobs(&self) -> Result<(), Error> {
+        let job_types = self.job_service.unlimited_job_types();
+        if job_types.is_empty() {
+            return Ok(());
+        }
+        let job_repo = self.job_repo.clone();
+        let count = transaction(&*self.repository, |tx| Box::pin(async move { job_repo.make_failed_due(tx, &job_types).await })).await?;
+        if count > 0 {
+            tracing::info!(count, "trying again to process stored messages");
+        }
+        Ok(())
+    }
+}
+
 impl IntoSubsystem<Error> for JobWorkerSubsystem {
     async fn run(self, subsys: &mut SubsystemHandle) -> Result<(), Error> {
         tracing::info!("JobWorkerSubsystem starting {} workers...", self.concurrency);
@@ -264,6 +282,10 @@ impl IntoSubsystem<Error> for JobWorkerSubsystem {
             tracing::warn!("reset {} running jobs to pending after startup", reset);
         }
 
+        // First without the workers, so that no job fails and is made due again
+        // in the same start.
+        let mut waiting_jobs = self.try_waiting_jobs().await;
+
         for i in 0..self.concurrency {
             let worker = JobWorker::new(
                 self.job_service.clone(),
@@ -277,6 +299,15 @@ impl IntoSubsystem<Error> for JobWorkerSubsystem {
         }
 
         tracing::info!("JobWorkerSubsystem started");
+
+        // The workers don't wait for this.
+        while let Err(e) = waiting_jobs {
+            pause_after_error(subsys, self.retry_pause, "make_failed_due", &e).await;
+            if subsys.is_shutdown_requested() {
+                return Ok(());
+            }
+            waiting_jobs = self.try_waiting_jobs().await;
+        }
 
         subsys.on_shutdown_requested().await;
         Ok(())
@@ -307,7 +338,7 @@ mod tests {
     use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle, Toplevel};
     use tracing::Level;
 
-    use super::{JobWorker, RetryDecision, apply_retry_policy, run_handler};
+    use super::{JobWorker, JobWorkerSubsystem, RetryDecision, apply_retry_policy, run_handler};
     use crate::{
         Error, RepositoryError,
         jobs::{AttemptLimit, Job, JobHandler, JobService, JobServiceExt, JobStatus, create_job_service, repository::MockJobRepository},
@@ -623,9 +654,15 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    async fn run_until(worker: JobWorker, done: Arc<Notify>) {
-        let server = Toplevel::new(async move |s: &mut SubsystemHandle| {
+    fn start_worker(worker: JobWorker) -> impl FnOnce(&mut SubsystemHandle) + Send + 'static {
+        |s| {
             s.start(SubsystemBuilder::new("worker", worker.into_subsystem()));
+        }
+    }
+
+    async fn run_until(start: impl FnOnce(&mut SubsystemHandle) + Send + 'static, done: Arc<Notify>) {
+        let server = Toplevel::new(async move |s: &mut SubsystemHandle| {
+            start(s);
             tokio::select! {
                 () = done.notified() => s.request_shutdown(),
                 () = s.on_shutdown_requested() => {}
@@ -680,7 +717,7 @@ mod tests {
             Duration::from_millis(1),
             Arc::new(Notify::new()),
         );
-        run_until(worker, next_claim).await;
+        run_until(start_worker(worker), next_claim).await;
 
         let calls = calls.lock().unwrap().clone();
         (calls, logs)
@@ -791,9 +828,122 @@ mod tests {
             Duration::from_millis(1),
             Arc::new(Notify::new()),
         );
-        run_until(worker, done).await;
+        run_until(start_worker(worker), done).await;
 
         assert_eq!(logs.take_warnings(), expected);
+    }
+
+    // ─── Waiting jobs at start ───────────────────────────────────────────────
+
+    /// Starts the server with four workers and two interrupted jobs. Making
+    /// jobs due returns each of `results` in turn. Returns the database calls
+    /// up to the first claim after the last result, and the log above DEBUG.
+    async fn start_server(service: Arc<dyn JobService>, results: Vec<Result<u64, Error>>) -> (Vec<&'static str>, Vec<(Level, String)>) {
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+        let calls = Arc::new(Mutex::new(vec![]));
+        let note = |name: &'static str| {
+            let calls = calls.clone();
+            move || calls.lock().unwrap().push(name)
+        };
+        let (reset, make_due, claim) = (note("reset"), note("make due"), note("claim"));
+        let results = Arc::new(Mutex::new(VecDeque::from(results)));
+        let done = Arc::new(Notify::new());
+
+        let mut jobs = MockJobRepository::new();
+        jobs.expect_reset_running_to_pending().returning(move |_| {
+            reset();
+            Box::pin(std::future::ready(Ok(2)))
+        });
+        let left = results.clone();
+        jobs.expect_make_failed_due().returning(move |_, job_types| {
+            assert_eq!(job_types, ["test.unlimited"]);
+            make_due();
+            let result = left.lock().unwrap().pop_front().expect("only once per start");
+            Box::pin(std::future::ready(result))
+        });
+        let claimed = done.clone();
+        jobs.expect_claim_next().returning(move |_| {
+            claim();
+            if results.lock().unwrap().is_empty() {
+                claimed.notify_one();
+            }
+            Box::pin(std::future::ready(Ok(None)))
+        });
+
+        let notify = Arc::new(Notify::new());
+        let server = JobWorkerSubsystem {
+            concurrency: 4,
+            job_service: service,
+            job_repo: Arc::new(jobs),
+            repository: Arc::new(make_mock_repo()),
+            retry_pause: Duration::from_millis(1),
+            notify: notify.clone(),
+        };
+        // Lets the workers look for jobs often.
+        let wake = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                notify.notify_waiters();
+            }
+        };
+        tokio::select! {
+            () = run_until(|s| { s.start(SubsystemBuilder::new("workers", server.into_subsystem())); }, done) => {}
+            () = wake => {}
+        }
+
+        let calls = calls.lock().unwrap().clone();
+        let logs = logs.0.lock().unwrap().extract_if(.., |(level, _)| *level < Level::DEBUG).collect();
+        (calls, logs)
+    }
+
+    fn trying_again(logs: &[(Level, String)]) -> Vec<(Level, &str)> {
+        let lines = logs.iter().map(|(level, line)| (*level, line.as_str()));
+        lines.filter(|(_, line)| line.contains("trying again")).collect()
+    }
+
+    #[tokio::test]
+    async fn waiting_jobs_are_made_due_once_before_the_workers_start() {
+        let (calls, logs) = start_server(job_service(), vec![Ok(3)]).await;
+
+        assert_eq!(calls[..3], ["reset", "make due", "claim"]);
+        assert_eq!(calls.iter().filter(|call| **call == "make due").count(), 1);
+        assert_eq!(trying_again(&logs), [(Level::INFO, "trying again to process stored messages count=3")]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_logged_at_start_if_no_job_was_waiting() {
+        let (calls, logs) = start_server(job_service(), vec![Ok(0)]).await;
+
+        assert_eq!(calls[..3], ["reset", "make due", "claim"]);
+        assert_eq!(trying_again(&logs), []);
+    }
+
+    #[tokio::test]
+    async fn without_a_job_type_that_has_no_limit_nothing_is_made_due() {
+        let mut service = crate::jobs::service::MockJobService::new();
+        service.expect_unlimited_job_types().return_const(vec![]);
+
+        let (calls, _) = start_server(Arc::new(service), vec![]).await;
+
+        assert_eq!(calls[..2], ["reset", "claim"]);
+        assert!(!calls.contains(&"make due"));
+    }
+
+    #[tokio::test]
+    async fn making_jobs_due_is_tried_again_while_the_workers_run() {
+        let locked = || Err(RepositoryError::Busy("locked".into()).into());
+        let (calls, logs) = start_server(job_service(), vec![locked(), locked(), Ok(3)]).await;
+
+        assert_eq!(calls[..3], ["reset", "make due", "claim"]);
+        assert_eq!(calls.iter().filter(|call| **call == "make due").count(), 3);
+        let paused = format!(
+            "DB unavailable in worker (make_failed_due), pausing 1ms: {}",
+            RepositoryError::Busy("locked".into())
+        );
+        let warnings: Vec<_> = logs.iter().filter(|(_, line)| line.starts_with("DB unavailable")).cloned().collect();
+        assert_eq!(warnings, [(Level::WARN, paused.clone()), (Level::WARN, paused)]);
+        assert_eq!(trying_again(&logs), [(Level::INFO, "trying again to process stored messages count=3")]);
     }
 
     // ─── The log line of a failed attempt ────────────────────────────────────

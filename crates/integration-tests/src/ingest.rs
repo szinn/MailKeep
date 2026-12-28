@@ -596,7 +596,16 @@ impl Mailbox {
     /// Starts the job worker until it has run the job, which must be due.
     async fn run_due_job(&self) -> FinishedRun {
         // Claiming the job and saving its result each raise the version.
-        let version = self.job().await.version + 2;
+        self.start_until_version(self.job().await.version + 2).await
+    }
+
+    /// Starts the job worker until it has run the job, which must be waiting
+    /// after a failure.
+    async fn run_waiting_job(&self) -> FinishedRun {
+        self.start_until_version(self.job().await.version + 3).await
+    }
+
+    async fn start_until_version(&self, version: i32) -> FinishedRun {
         let worker = run_core(&self.ctx);
         let finished = async {
             loop {
@@ -733,6 +742,34 @@ async fn a_message_appears_even_if_its_attempts_can_no_longer_be_counted() {
     let job = mailbox.run_job().await;
     assert_eq!((job.status.as_str(), job.attempt), ("Completed", i16::MAX), "{job:?}");
     mailbox.assert_recorded().await;
+}
+
+/// Each start is one more attempt, long before the next one is due.
+#[tokio::test]
+async fn a_waiting_message_is_tried_again_at_every_start() {
+    let mailbox = Mailbox::new().await;
+    let file = mailbox.ingest(SIMPLE_ATTACHMENT).await;
+    mailbox.execute("UPDATE jobs SET attempt = 11, version = version + 1").await;
+
+    set_mode(&file, 0o000);
+    let job = mailbox.run_due_job().await;
+    assert_eq!((job.status.as_str(), job.attempt, job.delay), ("Pending", 12, 86_400), "{job:?}");
+    for attempt in [13, 14] {
+        let job = mailbox.run_waiting_job().await;
+        assert_eq!((job.status.as_str(), job.attempt, job.delay), ("Pending", attempt, 86_400), "{job:?}");
+    }
+
+    set_mode(&file, 0o600);
+    let job = mailbox.run_waiting_job().await;
+    assert_eq!((job.status.as_str(), job.attempt), ("Completed", 15), "{job:?}");
+    mailbox.assert_recorded().await;
+}
+
+#[tokio::test]
+async fn only_stored_messages_have_no_attempt_limit() {
+    let ctx = setup_fs().await;
+    mk_core::register_handlers(&ctx.services);
+    assert_eq!(ctx.services.job_service.unlimited_job_types(), ["parse_message"]);
 }
 
 #[tokio::test]

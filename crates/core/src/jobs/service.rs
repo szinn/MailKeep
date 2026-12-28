@@ -68,6 +68,9 @@ pub trait JobService: Send + Sync {
     /// `None` if it sets none, or no handler is registered for the type. The
     /// limit stored with the job then applies.
     fn handler_max_attempts(&self, job_type: &str) -> Option<AttemptLimit>;
+
+    /// The registered job types that have no attempt limit, in any order.
+    fn unlimited_job_types(&self) -> Vec<String>;
 }
 
 /// Extension methods on [`JobService`] for typed enqueueing and registration.
@@ -206,6 +209,15 @@ impl JobService for JobServiceImpl {
     fn handler_max_attempts(&self, job_type: &str) -> Option<AttemptLimit> {
         let handlers = self.handlers.read().expect("handler lock poisoned");
         handlers.get(job_type).and_then(|h| h.max_attempts())
+    }
+
+    fn unlimited_job_types(&self) -> Vec<String> {
+        let handlers = self.handlers.read().expect("handler lock poisoned");
+        handlers
+            .iter()
+            .filter(|(_, handler)| handler.max_attempts() == Some(AttemptLimit::Unlimited))
+            .map(|(job_type, _)| job_type.clone())
+            .collect()
     }
 }
 
