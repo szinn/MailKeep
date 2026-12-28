@@ -54,7 +54,7 @@ html5ever = "0.40.1" # must be the version that ammonia uses
 tantivy = "0.27.0"
 
 # Memory management
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 
 # IMAP adapter
 async-imap = { version = "0.12.0", default-features = false, features = [
