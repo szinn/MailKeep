@@ -28,6 +28,14 @@ fn without_head(html: &str) -> Cow<'_, str> {
             done = pos;
             head = None;
         }
+        if !starts_markup(&html[tag..]) {
+            if let Some(start) = head.take() {
+                kept.push_str(&html[done..start]);
+                done = tag;
+            }
+            pos = tag + 1;
+            continue;
+        }
         let name = tag_name(&html[tag..]);
         let next = match &*name {
             _ if html[tag..].starts_with("<!--") => comment_end(html, tag),
@@ -77,10 +85,16 @@ fn has_text(between_tags: &str) -> bool {
     !between_tags.trim_ascii().is_empty()
 }
 
+/// Whether the `<` at the start is more than text. The same rule as in
+/// `mail-parser` and the HTML standard.
+fn starts_markup(html: &str) -> bool {
+    html[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+}
+
 /// The name in lowercase, with the `/` of a closing tag. Like `mail-parser`,
-/// allows spaces before it.
+/// allows spaces after the `/`.
 fn tag_name(tag: &str) -> String {
-    let inside = tag[1..].trim_ascii_start();
+    let inside = &tag[1..];
     let (slash, name) = inside.strip_prefix('/').map_or(("", inside), |name| ("/", name.trim_ascii_start()));
     let end = name
         .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '<' | '>'))
@@ -185,7 +199,11 @@ mod tests {
             ("a<head><!-- b", "a"),
             ("a<script>b", "a"),
             ("é<head>日本", "é日本"),
-            ("a<", "a"),
+            // Not a tag, so it is text.
+            ("a<", "a<"),
+            ("a<head>< b", "a< b"),
+            ("a < b = 'c<head>d", "a < b = 'cd"),
+            ("a< script >b</script>c", "a< script >bc"),
         ] {
             assert_eq!(html_to_text(html), expected, "{html}");
         }
