@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    iter,
     ops::Range,
     sync::{
         Arc, Mutex,
@@ -9,7 +10,10 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use mail_parser::{MessageParser, MessagePart, PartKind, decoders::html::html_to_text};
+use mail_parser::{
+    MessageParser, MessagePart, PartId, PartKind,
+    decoders::html::{html_to_text, text_to_html},
+};
 use mk_core::Error;
 
 use crate::{
@@ -26,8 +30,8 @@ pub struct RenderedBody {
     /// Sanitized HTML ready for the iframe srcdoc, when the message has a
     /// usable HTML body.
     pub html: Option<String>,
-    /// Plain-text body (already text, not derived from HTML), when there is no
-    /// usable HTML.
+    /// The body as text, when there is no usable HTML or it is too complex.
+    /// Made from the HTML where the message has no text version.
     pub text: Option<String>,
     /// True when the render stripped at least one remote resource because
     /// `load_remote` was false — drives the "Load remote content" affordance.
@@ -41,6 +45,8 @@ pub struct RenderedBody {
 }
 
 /// Re-parse the raw `.eml` and produce a display-ready body.
+///
+/// Every part of the body is shown, in order and each sanitized on its own.
 ///
 /// Total contract on content: sanitization never errors (ammonia can't). The
 /// only `Err` is an unparseable message. `load_remote=false` blocks remote
@@ -58,56 +64,247 @@ fn render_with_limits(raw: &[u8], load_remote: bool, max_image_bytes: usize, htm
         .parse(raw)
         .ok_or_else(|| Error::Validation("mail-parser could not parse message".into()))?;
 
-    // Prefer a genuine HTML body part. `mail-parser` back-fills `html_body`
-    // from the text part when a message has text but no HTML alternative
-    // (see `body_html`/`body_text` docs), so we must check the underlying
-    // part type rather than trust `body_html(0)` returning `Some` — otherwise
-    // a plain-text-only message would be misreported as having HTML.
-    let has_real_html = matches!(msg.html_body().next().map(|p| p.kind()), Some(PartKind::Html));
-    if !has_real_html {
-        let text = msg.body_text(0).map(Cow::into_owned);
+    let body = Body::new(&msg);
+    let mut text_versions = body.alternatives_without_html_text();
+    loop {
+        let parts = body.parts_with(&text_versions);
+        if !parts.iter().any(|part| is_html(&part.part)) {
+            return Ok(RenderedBody {
+                text: join_texts(parts.iter().map(|part| part.part)),
+                ..RenderedBody::default()
+            });
+        }
+        let Some(sources) = html_sources(&parts, html_limits) else {
+            return Ok(RenderedBody {
+                text: join_texts(body.parts_with(&body.alternatives_with_text()).iter().map(|part| part.part)),
+                only_text_shown: true,
+                ..RenderedBody::default()
+            });
+        };
+
+        let image_parts = image_parts(&msg);
+        let images = Arc::new(Mutex::new(InlineImages::new(&image_parts, max_image_bytes)));
+        let removed_remote = Arc::new(AtomicBool::new(false));
+        let cleaner = cleaner(load_remote, &images, &removed_remote);
+        let mut pieces = Vec::new();
+        let mut shown_alternatives = HashSet::new();
+        for (part, source) in parts.iter().zip(sources) {
+            let Some(source) = source else { continue };
+            let sanitized = sanitize_html(&cleaner, &source);
+            // Whitespace-only, for example if it was entirely script/style.
+            if !sanitized.trim().is_empty() {
+                pieces.push(sanitized);
+                shown_alternatives.extend(part.alternative);
+            }
+        }
+
+        // An alternative with nothing in its HTML is shown as text instead.
+        // That happens at most once, since the others stay as they are.
+        let mut only_in_text = body.alternatives_with_text();
+        only_in_text.retain(|alternative| !shown_alternatives.contains(alternative) && !text_versions.contains(alternative));
+        if !only_in_text.is_empty() {
+            text_versions.extend(only_in_text);
+            continue;
+        }
+        if pieces.is_empty() {
+            return Ok(RenderedBody {
+                text: join_texts(body.parts.iter().filter(|part| part.in_text).map(|part| part.part)),
+                ..RenderedBody::default()
+            });
+        }
+
+        let images = images.lock().expect("not poisoned");
         return Ok(RenderedBody {
-            text,
-            ..RenderedBody::default()
+            html: Some(build_page(pieces, &image_parts, &images.placed)),
+            text: None,
+            has_remote_content: removed_remote.load(Ordering::Relaxed),
+            images_left_out: images.left_out,
+            only_text_shown: false,
         });
     }
-    // Safe: `has_real_html` confirms `html_body[0]` resolves to an actual
-    // HTML part, so `body_html(0)` returns `Some`.
-    let html = msg.body_html(0).expect("checked has_real_html above");
-    if is_too_complex(&html, html_limits) {
-        // An empty text part next to the HTML is common.
-        let own_text = msg.body_text(0).filter(|text| !text.trim().is_empty());
-        return Ok(RenderedBody {
-            text: Some(own_text.map_or_else(|| html_to_text(&html), Cow::into_owned)),
-            only_text_shown: true,
-            ..RenderedBody::default()
-        });
+}
+
+/// The parts of the body in both versions, in order. A part outside of any
+/// `multipart/alternative` is in both. For each outermost alternative, the page
+/// shows one version, so it never has the HTML and the text of the same
+/// content.
+struct Body<'m> {
+    parts: Vec<BodyPart<'m>>,
+}
+
+struct BodyPart<'m> {
+    part: MessagePart<'m>,
+    /// The outermost `multipart/alternative` that this part is in.
+    alternative: Option<PartId>,
+    in_html: bool,
+    in_text: bool,
+}
+
+impl<'m> Body<'m> {
+    fn new(msg: &'m mail_parser::Message<'_>) -> Self {
+        let root = msg.root();
+        // `mail-parser` takes only the first part of a `multipart/related` for
+        // the body. If that is an image, the HTML is among the others.
+        let has_text = root.html_body().any(|part| part.is_text());
+        let mut related = HashSet::new();
+        let mut is_related_html = |part: &MessagePart<'_>| {
+            !has_text
+                && is_html(part)
+                && !part.content_disposition().is_some_and(|disposition| disposition.is_attachment())
+                && part
+                    .parent()
+                    .is_some_and(|parent| parent.is_content_type("multipart", "related") && related.insert(parent.id()))
+        };
+        let mut parts: Vec<_> = root
+            .parts()
+            .filter_map(|part| {
+                let in_html = part.in_html_body() || is_related_html(&part);
+                let in_text = part.in_text_body();
+                (in_html || in_text).then(|| BodyPart {
+                    part,
+                    alternative: outermost_alternative(&part),
+                    in_html,
+                    in_text,
+                })
+            })
+            .collect();
+
+        // `mail-parser` puts a lone version in both lists, even if it is itself
+        // in an alternative that has the other one.
+        let html = count_inside(parts.iter().filter(|part| part.in_html && is_html(&part.part)));
+        let text = count_inside(parts.iter().filter(|part| part.in_text && is_plain_text(&part.part)));
+        for part in &mut parts {
+            part.in_html &= !(is_plain_text(&part.part) && is_other_version(&part.part, &html));
+            part.in_text &= !(is_html(&part.part) && is_other_version(&part.part, &text));
+        }
+        Self { parts }
     }
 
-    let image_parts = image_parts(&msg);
-    let images = Arc::new(Mutex::new(InlineImages::new(&image_parts, max_image_bytes)));
-    let removed_remote = Arc::new(AtomicBool::new(false));
-    let sanitized = sanitize_html(&html, load_remote, &images, &removed_remote);
-    drop(html);
-
-    // Sanitizing to whitespace-only (e.g. HTML that was entirely script/style)
-    // is treated as "no HTML" — fall back to text/plain.
-    if sanitized.trim().is_empty() {
-        let text = msg.body_text(0).map(Cow::into_owned);
-        return Ok(RenderedBody {
-            text,
-            ..RenderedBody::default()
-        });
+    /// The parts to show, where these alternatives are shown as text and all
+    /// others as HTML.
+    fn parts_with(&self, text_versions: &HashSet<PartId>) -> Vec<&BodyPart<'m>> {
+        let is_text_version = |part: &BodyPart<'_>| part.alternative.is_some_and(|alternative| text_versions.contains(&alternative));
+        self.parts
+            .iter()
+            .filter(|part| if is_text_version(part) { part.in_text } else { part.in_html })
+            .collect()
     }
 
-    let images = images.lock().expect("not poisoned");
-    Ok(RenderedBody {
-        html: Some(insert_images(sanitized, &image_parts, &images.placed)),
-        text: None,
-        has_remote_content: removed_remote.load(Ordering::Relaxed),
-        images_left_out: images.left_out,
-        only_text_shown: false,
+    fn alternatives(&self, with: impl Fn(&BodyPart<'_>) -> bool) -> HashSet<PartId> {
+        self.parts.iter().filter(|part| with(part)).filter_map(|part| part.alternative).collect()
+    }
+
+    /// Alternatives whose HTML version has only images, unlike the other.
+    fn alternatives_without_html_text(&self) -> HashSet<PartId> {
+        let with_html_text = self.alternatives(|part| part.in_html && part.part.is_text());
+        let mut without = self.alternatives(|part| part.in_text && part.part.is_text());
+        without.retain(|alternative| !with_html_text.contains(alternative));
+        without
+    }
+
+    /// Alternatives with a text version that isn't blank. An empty text part
+    /// next to the HTML is common.
+    fn alternatives_with_text(&self) -> HashSet<PartId> {
+        self.alternatives(|part| part.in_text && !part.in_html && part.part.text().is_some_and(|text| !text.trim().is_empty()))
+    }
+}
+
+fn is_html(part: &MessagePart<'_>) -> bool {
+    matches!(part.kind(), PartKind::Html)
+}
+
+fn is_plain_text(part: &MessagePart<'_>) -> bool {
+    matches!(part.kind(), PartKind::Text)
+}
+
+fn is_alternative(part: &MessagePart<'_>) -> bool {
+    part.is_content_type("multipart", "alternative")
+}
+
+/// The multiparts that a part is in, from the inside out. `mail-parser` allows
+/// no more than 64.
+fn multiparts_around<'m>(part: &MessagePart<'m>) -> impl Iterator<Item = MessagePart<'m>> {
+    iter::successors(part.parent(), MessagePart::parent)
+}
+
+fn outermost_alternative(part: &MessagePart<'_>) -> Option<PartId> {
+    multiparts_around(part).filter(is_alternative).last().map(|alternative| alternative.id())
+}
+
+/// How many of these parts each multipart has inside.
+fn count_inside<'a, 'm: 'a>(parts: impl Iterator<Item = &'a BodyPart<'m>>) -> HashMap<PartId, usize> {
+    let mut counts = HashMap::new();
+    for multipart in parts.flat_map(|part| multiparts_around(&part.part)) {
+        *counts.entry(multipart.id()).or_default() += 1;
+    }
+    counts
+}
+
+/// Whether one of the counted parts is in another branch of an alternative that
+/// `part` is in.
+fn is_other_version(part: &MessagePart<'_>, counts: &HashMap<PartId, usize>) -> bool {
+    let count = |part: &MessagePart<'_>| counts.get(&part.id()).copied().unwrap_or_default();
+    let mut branch = *part;
+    multiparts_around(part).any(|multipart| {
+        let is_in_other_branch = is_alternative(&multipart) && count(&multipart) > count(&branch);
+        branch = multipart;
+        is_in_other_branch
     })
+}
+
+/// The text of all these parts that have one, each starting on a new line.
+fn join_texts<'m>(parts: impl Iterator<Item = MessagePart<'m>>) -> Option<String> {
+    let mut texts = parts.filter_map(|part| {
+        let text = part.text()?;
+        Some(if is_html(&part) { Cow::Owned(html_to_text(&text)) } else { text })
+    });
+    let mut joined = texts.next()?.into_owned();
+    for text in texts {
+        if !(text.is_empty() || joined.is_empty() || joined.ends_with('\n')) {
+            joined.push('\n');
+        }
+        joined.push_str(&text);
+    }
+    Some(joined)
+}
+
+/// The HTML of each of these parts, before it is sanitized. `None` if that is
+/// too complex.
+fn html_sources<'m>(parts: &[&BodyPart<'m>], mut limits: HtmlLimits) -> Option<Vec<Option<Cow<'m, str>>>> {
+    // The HTML of a text can be several times as long, so stop before making
+    // too much of it.
+    let mut room_for_text = limits.text;
+    let mut sources = Vec::with_capacity(parts.len());
+    for BodyPart { part, .. } in parts {
+        let text = part.text();
+        sources.push(if is_html(part) {
+            text
+        } else if let Some(text) = text {
+            room_for_text = room_for_text.checked_sub(text.len())?;
+            (!text.trim().is_empty()).then(|| Cow::Owned(text_to_html(&keep_spaces(&text))))
+        } else {
+            None
+        });
+    }
+    if parts.len() > 1 {
+        // `build_page` adds one for each part.
+        limits.elements = limits.elements.checked_sub(parts.len())?;
+    }
+    let is_too_complex = is_too_complex(sources.iter().flatten().map(|source| &**source), limits);
+    (!is_too_complex).then_some(sources)
+}
+
+/// Replace the spaces that a browser would leave out.
+fn keep_spaces(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut starts_line = true;
+    while let Some(c) = chars.next() {
+        let is_followed = matches!(chars.peek(), Some(' ' | '\t'));
+        kept.push(if c == ' ' && (starts_line || is_followed) { '\u{a0}' } else { c });
+        starts_line = c == '\n';
+    }
+    kept
 }
 
 /// Strip angle brackets and surrounding whitespace from a Content-ID / `cid:`
@@ -118,7 +315,11 @@ fn normalize_cid(id: &str) -> String {
 
 /// The parts an `<img>` can refer to, with their normalized Content-IDs.
 fn image_parts<'m>(msg: &'m mail_parser::Message<'_>) -> Vec<(String, MessagePart<'m>)> {
-    msg.attachments().filter_map(|part| Some((normalize_cid(part.content_id()?), part))).collect()
+    msg.root()
+        .parts()
+        .filter(|part| part.is_attachment() || part.content_type().is_some_and(|content_type| content_type.ctype() == "image"))
+        .filter_map(|part| Some((normalize_cid(part.content_id()?), part)))
+        .collect()
 }
 
 /// Encloses an index into `InlineImages::placed` where a `cid:` image goes once
@@ -230,28 +431,42 @@ fn escaped_len(value: &str) -> usize {
     value.chars().map(|c| escape(c).map_or(c.len_utf8(), str::len)).sum()
 }
 
-/// Put the images in place of their placeholders.
-fn insert_images(sanitized: String, parts: &[(String, MessagePart<'_>)], placed: &[InlineImage]) -> String {
-    if placed.is_empty() {
-        return sanitized;
+/// Join the sanitized parts, and put the images in place of their placeholders.
+/// If there are several parts, each gets its own `<div>`.
+fn build_page(mut pieces: Vec<String>, parts: &[(String, MessagePart<'_>)], placed: &[InlineImage]) -> String {
+    const START: &str = "<div>";
+    const END: &str = "</div>";
+
+    let is_alone = pieces.len() == 1;
+    if is_alone && placed.is_empty() {
+        return pieces.remove(0);
     }
-    let mut page = String::with_capacity(sanitized.len() + placed.iter().map(|image| image.len).sum::<usize>());
+    let len = pieces.iter().map(|piece| START.len() + piece.len() + END.len()).sum::<usize>() + placed.iter().map(|image| image.len).sum::<usize>();
+    let mut page = String::with_capacity(len);
     let mut written: HashMap<usize, Range<usize>> = HashMap::new();
-    // Text and indexes take turns.
-    for (n, piece) in sanitized.split(PLACEHOLDER).enumerate() {
-        if n % 2 == 0 {
-            page.push_str(piece);
-            continue;
+    for piece in pieces {
+        if !is_alone {
+            page.push_str(START);
         }
-        let Some(image) = piece.parse().ok().and_then(|index: usize| placed.get(index)) else {
-            continue;
-        };
-        if let Some(copy) = written.get(&image.part) {
-            page.extend_from_within(copy.clone());
-        } else {
-            let start = page.len();
-            push_data_uri(&mut page, &parts[image.part].1);
-            written.insert(image.part, start..page.len());
+        // Text and indexes take turns.
+        for (n, text) in piece.split(PLACEHOLDER).enumerate() {
+            if n % 2 == 0 {
+                page.push_str(text);
+                continue;
+            }
+            let Some(image) = text.parse().ok().and_then(|index: usize| placed.get(index)) else {
+                continue;
+            };
+            if let Some(copy) = written.get(&image.part) {
+                page.extend_from_within(copy.clone());
+            } else {
+                let start = page.len();
+                push_data_uri(&mut page, &parts[image.part].1);
+                written.insert(image.part, start..page.len());
+            }
+        }
+        if !is_alone {
+            page.push_str(END);
         }
     }
     page
@@ -305,9 +520,9 @@ fn rewrite_img_src<'a>(value: &'a str, load_remote: bool, images: &Mutex<InlineI
 /// `<style>`/`<script>` content, and rewrite `<img src>` via the attribute
 /// filter. The default ammonia allowlist already excludes `script`, `style`,
 /// `iframe`, `object`, `embed`, `form`, `input`, `svg`, `math` and the inline
-/// `style=` attribute, so we do not re-add them. `insert_images` completes the
+/// `style=` attribute, so we do not re-add them. `build_page` completes the
 /// result.
-fn sanitize_html(html: &str, load_remote: bool, images: &Arc<Mutex<InlineImages>>, removed_remote: &Arc<AtomicBool>) -> String {
+fn cleaner(load_remote: bool, images: &Arc<Mutex<InlineImages>>, removed_remote: &Arc<AtomicBool>) -> ammonia::Builder<'static> {
     let images = Arc::clone(images);
     let removed_remote = Arc::clone(removed_remote);
     // `data`/`cid` are included so the attribute filter can resolve inline
@@ -328,9 +543,13 @@ fn sanitize_html(html: &str, load_remote: bool, images: &Arc<Mutex<InlineImages>
             }
             Some(Cow::Borrowed(value))
         });
+    builder
+}
+
+fn sanitize_html(cleaner: &ammonia::Builder<'_>, html: &str) -> String {
     // `to_string` would hold the page twice.
     let mut sanitized = Vec::with_capacity(html.len());
-    builder.clean(html).write_to(&mut sanitized).expect("writing to memory can't fail");
+    cleaner.clean(html).write_to(&mut sanitized).expect("writing to memory can't fail");
     String::from_utf8(sanitized).expect("ammonia writes UTF-8")
 }
 
@@ -724,5 +943,240 @@ mod tests {
             let raw = related_message(html, &[]);
             assert_eq!(render_with_limits(&raw, false, 1000, limits).unwrap(), render(&raw, false), "{html}");
         }
+    }
+
+    fn part(content_type: &str, body: &str) -> String {
+        format!("Content-Type: {content_type}; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n{body}")
+    }
+
+    fn html(body: &str) -> String {
+        part("text/html", body)
+    }
+
+    fn text(body: &str) -> String {
+        part("text/plain", body)
+    }
+
+    /// A PNG, unless `headers` say otherwise, with "abc" as its content.
+    fn image(headers: &str) -> String {
+        let content_type = if headers.contains("Content-Type") { "" } else { "Content-Type: image/png\n" };
+        format!("{content_type}{headers}Content-Transfer-Encoding: base64\n\nYWJj")
+    }
+
+    /// The parts of a `multipart/` part. The parts can be multiparts too.
+    fn multipart(subtype: &str, parts: &[String]) -> String {
+        // Longer for the outer ones, so another one for each level.
+        let boundary = format!("b{:08}", parts.iter().map(String::len).sum::<usize>());
+        let parts = parts.iter().map(|part| format!("--{boundary}\n{part}\n")).collect::<Vec<_>>().concat();
+        format!("Content-Type: multipart/{subtype}; boundary=\"{boundary}\"\n\n{parts}--{boundary}--\n")
+    }
+
+    fn message(part: &str) -> Vec<u8> {
+        format!("From: alice@example.com\n{part}").into_bytes()
+    }
+
+    fn mixed_message(parts: &[String]) -> Vec<u8> {
+        message(&multipart("mixed", parts))
+    }
+
+    #[test]
+    fn all_parts_are_shown_in_order() {
+        let pdf = "Content-Type: application/pdf\n\nPDF".to_string();
+        let raw = mixed_message(&[html("<p>one</p>"), pdf, text("two <b onclick=1>\nthree"), html("<i>four</i>")]);
+        assert_eq!(
+            render(&raw, false),
+            RenderedBody {
+                html: Some("<div><p>one</p></div><div>two &lt;b onclick=1&gt;<br>three</div><div><i>four</i></div>".into()),
+                ..RenderedBody::default()
+            }
+        );
+    }
+
+    #[test]
+    fn texts_are_joined_and_stay_plain_text() {
+        let raw = mixed_message(&[text("one"), text("two\n"), text(""), text("  <three>  \n\n"), text("four")]);
+        assert_eq!(
+            render(&raw, false),
+            RenderedBody {
+                text: Some("one\ntwo\n  <three>  \n\nfour".into()),
+                ..RenderedBody::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_text_next_to_html_keeps_its_spaces() {
+        let raw = mixed_message(&[html("x"), text(" a  b   c d\r\n\r\n   e \u{a0} \tf")]);
+        assert_eq!(
+            render(&raw, false).html.unwrap(),
+            "<div>x</div><div>&nbsp;a&nbsp; b&nbsp;&nbsp; c d<br><br>&nbsp;&nbsp; e &nbsp;&nbsp;\tf</div>"
+        );
+    }
+
+    #[test]
+    fn parts_without_content_do_not_change_the_page() {
+        let alone = render(&message(&html("<p>one</p>")), false);
+        let raw = mixed_message(&[html("<script>x</script>"), text(" \n"), html("<p>one</p>"), text("")]);
+        assert_eq!(render(&raw, false), alone);
+    }
+
+    #[test]
+    fn html_and_text_versions_never_appear_together() {
+        let (h, t) = (|name: &str| html(&format!("<p>H{name}")), |name: &str| text(&format!("T{name}")));
+        let (mixed, related) = (|parts: &[_]| multipart("mixed", parts), |parts: &[_]| multipart("related", parts));
+        let alternative = |parts: &[_]| multipart("alternative", parts);
+        let empty = || html("<script>x</script>");
+        for (body, expected) in [
+            (alternative(&[t("1"), h("1")]), "H1"),
+            (alternative(&[h("1"), t("1")]), "H1"),
+            (mixed(&[t("a"), alternative(&[t("1"), h("1")]), t("b")]), "Ta H1 Tb"),
+            (mixed(&[alternative(&[t("1"), h("1")]), alternative(&[t("2"), h("2")])]), "H1 H2"),
+            (alternative(&[t("1"), related(&[h("1"), image("")])]), "H1"),
+            (related(&[alternative(&[t("1"), h("1")]), image("")]), "H1"),
+            (alternative(&[t("1"), mixed(&[h("1"), image(""), h("2")])]), "H1 H2"),
+            (alternative(&[mixed(&[t("1"), image(""), t("2")]), h("1")]), "H1"),
+            (alternative(&[t("1"), mixed(&[h("1"), alternative(&[t("2"), h("2")])])]), "H1 H2"),
+            (alternative(&[t("1"), alternative(&[t("2"), h("2")]), h("3")]), "H2 H3"),
+            // `mail-parser` puts a lone version in both lists.
+            (alternative(&[alternative(&[t("1")]), h("1")]), "H1"),
+            (alternative(&[mixed(&[alternative(&[t("1")])]), related(&[h("1"), image("")])]), "H1"),
+            (alternative(&[t("1"), alternative(&[h("1")])]), "H1"),
+            (alternative(&[t("1"), alternative(&[empty()])]), "T1"),
+            (alternative(&[t("1"), mixed(&[alternative(&[t("2")]), h("2")])]), "T2 H2"),
+            // Only one version has text.
+            (alternative(&[t("1"), related(&[image("")])]), "T1"),
+            (alternative(&[t("1"), "Content-Type: text/calendar\n\nx".into()]), "T1"),
+            (mixed(&[alternative(&[t("1"), related(&[image("")])]), h("2")]), "T1 H2"),
+            (alternative(&[t("1"), empty()]), "T1"),
+            (mixed(&[alternative(&[t("1"), empty()]), t("footer")]), "T1 Tfooter"),
+            (mixed(&[alternative(&[t("1"), empty()]), alternative(&[t("2"), h("2")])]), "T1 H2"),
+            (alternative(&[t("1"), mixed(&[empty(), h("2")])]), "H2"),
+            (alternative(&[t("1"), alternative(&[t("2"), empty()]), h("3")]), "H3"),
+        ] {
+            let out = render(&message(&body), false);
+            let shown = out.html.or(out.text).unwrap();
+            let shown: Vec<_> = shown
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|word| word.starts_with(['H', 'T']))
+                .collect();
+            assert_eq!(shown.join(" "), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn html_after_its_images_is_shown_if_there_is_no_other_text() {
+        let logo = || image("Content-ID: <logo>\n");
+        let related = || multipart("related", &[logo(), html("<img src=\"cid:logo\"><p>hello</p>")]);
+        let page = "<img src=\"data:image/png;base64,YWJj\"><p>hello</p>";
+        for body in [related(), multipart("alternative", &[text("own"), related()]), multipart("mixed", &[related()])] {
+            assert_eq!(render(&message(&body), false).html.as_deref(), Some(page), "{body}");
+        }
+        let attached = html("<p>hello</p>").replace("\n\n", "\nContent-Disposition: attachment\n\n");
+        let raw = message(&multipart("related", &[logo(), attached]));
+        assert!(!format!("{:?}", render(&raw, false)).contains("hello"));
+    }
+
+    #[test]
+    fn embedded_images_are_found_among_all_parts() {
+        for place in ["", "Content-Disposition: inline\n", "Content-Disposition: attachment\n"] {
+            let photo = image(&format!("Content-ID: <a>\n{place}"));
+            let raw = mixed_message(&[html("<img src=\"cid:a\" alt=\"A\">"), photo, html("<img src=\"cid:a\">")]);
+            let data = "data:image/png;base64,YWJj";
+            assert_eq!(
+                render(&raw, false).html.unwrap(),
+                format!("<div><img src=\"{data}\" alt=\"A\"></div><div><img src=\"{data}\"></div>")
+            );
+        }
+        // Only images, as before.
+        let raw = mixed_message(&[html("<img src=\"cid:t\">").replace("\n\n", "\nContent-ID: <t>\n\n")]);
+        assert_eq!(render(&raw, false).html.unwrap(), "<img>");
+    }
+
+    /// HTML that would swallow what follows it.
+    const UNCLOSED: [&str; 8] = [
+        "x<!--",
+        "x<textarea>",
+        "x<script>",
+        "x<table><tr><td>",
+        "<a href=\"https://x.example/\">x",
+        "x<plaintext>",
+        "<b><i><font size=7>x",
+        "x</div></div></body></html>",
+    ];
+
+    #[test]
+    fn an_unclosed_tag_does_not_change_the_next_part() {
+        for unclosed in UNCLOSED {
+            for load_remote in [false, true] {
+                let raw = mixed_message(&[html(unclosed), html("<p>next</p>"), text("<i>last")]);
+                let page = render(&raw, load_remote).html.unwrap();
+                let end = "</div><div><p>next</p></div><div>&lt;i&gt;last</div>";
+                assert!(page.ends_with(end), "{page}");
+                // The same after a browser has read it.
+                let read_again = ammonia::Builder::default().link_rel(None).clean(&page).to_string();
+                assert!(read_again.ends_with(end), "{read_again}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_part_is_cleaned_like_the_first() {
+        let raw = mixed_message(&[
+            html("<p>one</p>"),
+            html("<script>alert(1)</script><p onclick=\"x\" class=\"c\" style=\"s\">two</p><img src=\"https://x.example/i.png\">"),
+        ]);
+        let page = |img: &str| Some(format!("<div><p>one</p></div><div><p>two</p>{img}</div>"));
+        let blocked = render(&raw, false);
+        assert_eq!((blocked.html, blocked.has_remote_content), (page("<img>"), true));
+        let loaded = render(&raw, true);
+        assert_eq!((loaded.html, loaded.has_remote_content), (page("<img src=\"https://x.example/i.png\">"), false));
+    }
+
+    #[test]
+    fn all_parts_share_the_limit_for_images() {
+        let data = "data:image/png;base64,YWJj";
+        let img = "<img src=\"cid:a\">";
+        let raw = mixed_message(&[html(img), html(&format!("<img src=\"{data}\">")), html(img), image("Content-ID: <a>\n")]);
+        let (page, left_out) = page_with_room(&raw, 2 * data.len());
+        assert_eq!(page, format!("<div><img src=\"{data}\"></div><div><img src=\"{data}\"></div><div><img></div>"));
+        assert!(left_out);
+        assert!(!page_with_room(&raw, 3 * data.len()).1);
+    }
+
+    #[test]
+    fn if_the_parts_are_too_complex_together_the_text_of_all_is_shown() {
+        for (first, second) in [
+            (html(&"<br>".repeat(30)), html(&format!("{}hello", "<br>".repeat(30)))),
+            (html("one"), text(&format!("{}hello", "\n".repeat(60)))),
+            (html(&"x".repeat(600)), html(&format!("<p title='{}'>hello", "x".repeat(600)))),
+            (html("one"), text(&format!("{}hello", "x".repeat(2000)))),
+        ] {
+            for alone in [&first, &second] {
+                let out = render_with_limits(&message(alone), false, 1000, LOW).unwrap();
+                assert!(!out.only_text_shown || out.text.unwrap().contains("xxxhello"));
+            }
+            let last = multipart("alternative", &[text("own"), html("<p>other version")]);
+            let empty = multipart("alternative", &[text(" "), html("<p>only version")]);
+            let raw = mixed_message(&[first, second, last, empty]);
+            let out = render_with_limits(&raw, false, 1000, LOW).unwrap();
+            let shown = out.text.clone().unwrap();
+            assert!(shown.ends_with("hello\nown\nonly version"), "{shown:?}");
+            assert_eq!(
+                out,
+                RenderedBody {
+                    text: Some(shown),
+                    only_text_shown: true,
+                    ..RenderedBody::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn each_part_adds_an_element_to_a_page_of_several() {
+        let limits = |elements| HtmlLimits { elements, ..HtmlLimits::PAGE };
+        let raw = mixed_message(&[html("<p>one"), html("<p>two")]);
+        assert!(!render_with_limits(&raw, false, 1000, limits(4)).unwrap().only_text_shown);
+        assert!(render_with_limits(&raw, false, 1000, limits(3)).unwrap().only_text_shown);
     }
 }

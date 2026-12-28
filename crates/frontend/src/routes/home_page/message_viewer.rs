@@ -46,7 +46,7 @@ pub(crate) struct MessageViewDto {
     /// Sanitized HTML for the iframe srcdoc; `None` when there is no HTML body
     /// or the raw bytes are unavailable.
     pub body_html: Option<String>,
-    /// Plain-text body when there is no HTML.
+    /// The body as text when there is no HTML or it is too complex.
     pub body_text: Option<String>,
     pub has_remote_content: bool,
     pub images_left_out: bool,

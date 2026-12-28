@@ -8,6 +8,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     collections::HashSet,
+    mem,
     ops::Range,
     rc::{Rc, Weak},
 };
@@ -23,14 +24,15 @@ use crate::render::is_data_uri;
 
 /// The most a page's HTML may contain. A message at a limit is still shown
 /// with its formatting.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct HtmlLimits {
     /// Elements in the tree, with every repeated formatting element.
     pub elements: usize,
     /// Levels of nesting.
     pub depth: usize,
     /// Bytes of text, comments and attributes in the tree, without the `data:`
-    /// URIs of images. A single one of them is measured as written.
+    /// URIs of images. A single text, comment or tag may also not be longer
+    /// than this as written.
     pub text: usize,
 
     // The rest only stops input that is cheap to write but expensive to parse.
@@ -64,22 +66,46 @@ impl HtmlLimits {
         stack_steps: 160_000_000,
         escape_reads: 20_000_000_000,
     };
+
+    fn allow(&self, used: &Self) -> bool {
+        used.elements <= self.elements
+            && used.depth <= self.depth
+            && used.text <= self.text
+            && used.tags <= self.tags
+            && used.attributes <= self.attributes
+            && used.attributes_per_tag <= self.attributes_per_tag
+            && used.parse_errors <= self.parse_errors
+            && used.comparisons <= self.comparisons
+            && used.name_steps <= self.name_steps
+            && used.stack_steps <= self.stack_steps
+            && used.escape_reads <= self.escape_reads
+    }
 }
 
-pub(crate) fn is_too_complex(html: &str, limits: HtmlLimits) -> bool {
-    count(html, limits).is_err()
+/// Whether the parts of a page, which are sanitized one by one, are together
+/// over a limit.
+pub(crate) fn is_too_complex<'a>(parts: impl IntoIterator<Item = &'a str>, limits: HtmlLimits) -> bool {
+    let mut before = Before::default();
+    parts.into_iter().any(|html| {
+        let mut reader = Reader::new(html, limits, mem::take(&mut before));
+        let result = reader.read();
+        before = Before {
+            used: reader.used(),
+            long_names: reader.long_names,
+        };
+        result.is_err()
+    })
+}
+
+/// What is known from the parts before.
+#[derive(Default)]
+struct Before<'a> {
+    used: HtmlLimits,
+    long_names: HashSet<&'a str>,
 }
 
 #[derive(Debug)]
 struct TooComplex;
-
-fn count(html: &str, limits: HtmlLimits) -> Result<Counter, TooComplex> {
-    let mut reader = Reader::new(html, limits);
-    reader.read()?;
-    let counter = reader.tokenizer.sink.tree.sink;
-    counter.parse_errors.set(counter.parse_errors.get() + reader.skipped_errors);
-    Ok(counter)
-}
 
 /// Longest piece given to the parser at once.
 const PIECE: usize = 64 * 1024;
@@ -89,10 +115,12 @@ const PIECE: usize = 64 * 1024;
 struct Reader<'a> {
     rest: &'a str,
     limits: HtmlLimits,
+    /// What the parts before this one contain.
+    before: HtmlLimits,
     tokenizer: Tokenizer<Watch>,
     input: BufferQueue,
     attributes: usize,
-    /// All different names in tags so far, except short ones.
+    /// All different names in tags of the page so far, except short ones.
     long_names: HashSet<&'a str>,
     name_steps: usize,
     /// At least as many as in what the parser doesn't get.
@@ -101,7 +129,7 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(html: &'a str, limits: HtmlLimits) -> Self {
+    fn new(html: &'a str, limits: HtmlLimits, before: Before<'a>) -> Self {
         // As in ammonia's `make_parser` and html5ever's `parse_fragment`.
         let opts = ParseOpts::default();
         let sink = Counter::default();
@@ -124,6 +152,7 @@ impl<'a> Reader<'a> {
         Self {
             rest: html,
             limits,
+            before: before.used,
             tokenizer: Tokenizer::new(
                 watch,
                 TokenizerOpts {
@@ -133,8 +162,8 @@ impl<'a> Reader<'a> {
             ),
             input: BufferQueue::default(),
             attributes: 0,
-            long_names: HashSet::new(),
-            name_steps: 0,
+            long_names: before.long_names,
+            name_steps: before.used.name_steps,
             skipped_errors: 0,
             image_escape_reads: 0,
         }
@@ -298,21 +327,28 @@ impl<'a> Reader<'a> {
     }
 
     fn check(&self) -> Result<(), TooComplex> {
-        let limits = &self.limits;
+        if self.limits.allow(&self.used()) { Ok(()) } else { Err(TooComplex) }
+    }
+
+    /// What the page contains so far.
+    fn used(&self) -> HtmlLimits {
+        let before = &self.before;
         let watch = &self.tokenizer.sink;
         let counter = &watch.tree.sink;
-        let fits = counter.elements.get() <= limits.elements
-            && counter.depth.get() <= limits.depth
-            && counter.text.get() <= limits.text
-            && watch.tags.get() <= limits.tags
-            && counter.attributes.get() <= limits.attributes
-            && counter.root_attributes.borrow().len() <= limits.attributes_per_tag
-            && counter.parse_errors.get() + self.skipped_errors <= limits.parse_errors
-            && watch.comparisons.get() + counter.comparisons.get() <= limits.comparisons
-            && self.name_steps <= limits.name_steps
-            && watch.stack_steps.get() <= limits.stack_steps
-            && counter.escape_reads.get() + self.image_escape_reads <= limits.escape_reads;
-        if fits { Ok(()) } else { Err(TooComplex) }
+        HtmlLimits {
+            elements: before.elements + counter.elements.get(),
+            depth: before.depth.max(counter.depth.get()),
+            text: before.text + counter.text.get(),
+            tags: before.tags + watch.tags.get(),
+            // The parser doesn't get all attributes, and repeats others.
+            attributes: before.attributes + counter.attributes.get().max(self.attributes),
+            attributes_per_tag: before.attributes_per_tag.max(counter.root_attributes.borrow().len()),
+            parse_errors: before.parse_errors + counter.parse_errors.get() + self.skipped_errors,
+            comparisons: before.comparisons + watch.comparisons.get() + counter.comparisons.get(),
+            name_steps: self.name_steps,
+            stack_steps: before.stack_steps + watch.stack_steps.get(),
+            escape_reads: before.escape_reads + counter.escape_reads.get() + self.image_escape_reads,
+        }
     }
 }
 
@@ -785,7 +821,15 @@ mod tests {
     use super::*;
 
     fn counts(html: &str) -> Counter {
-        count(html, HtmlLimits::PAGE).unwrap()
+        let mut reader = Reader::new(html, HtmlLimits::PAGE, Before::default());
+        reader.read().unwrap();
+        let counter = reader.tokenizer.sink.tree.sink;
+        counter.parse_errors.set(counter.parse_errors.get() + reader.skipped_errors);
+        counter
+    }
+
+    fn is_too_complex(html: &str, limits: HtmlLimits) -> bool {
+        super::is_too_complex([html], limits)
     }
 
     #[test]
@@ -993,6 +1037,36 @@ mod tests {
         // elements that every parse starts with.
         tight("<div><div>a&lt;b</div></div>", |limits| &mut limits.stack_steps, (1 + 2) + 3 * 2 + 2 * (2 + 3));
         tight("<svg><g></foo>", |limits| &mut limits.stack_steps, 1 + 2 + 2 * 2);
+    }
+
+    #[test]
+    fn the_parts_of_a_page_share_the_limits() {
+        fn tight(parts: [&str; 3], limit: fn(&mut HtmlLimits) -> &mut usize, value: usize) {
+            let mut limits = HtmlLimits::PAGE;
+            *limit(&mut limits) = value;
+            assert!(!super::is_too_complex(parts, limits), "{parts:?}");
+            *limit(&mut limits) = value - 1;
+            assert!(super::is_too_complex(parts, limits), "{parts:?}");
+        }
+        tight(["<p>", "", "<p><b>"], |limits| &mut limits.elements, 3);
+        tight(["<p title=abc>", "é&amp;", "<!--xy-->"], |limits| &mut limits.text, 13);
+        tight(["</x>", "<!---->", "</x>"], |limits| &mut limits.tags, 3);
+        tight(["<p a b>", "</p c>", "<br d>"], |limits| &mut limits.attributes, 4);
+        // Written once and repeated, then only written.
+        tight(["<p><b a>1<p>2<p>3", "x", "</p a b>"], |limits| &mut limits.attributes, 5);
+        tight(["\0", "<img src='data:&'>", "\0"], |limits| &mut limits.parse_errors, 5);
+        tight(["a&b", "&&", "<img src='data:&&'>"], |limits| &mut limits.escape_reads, 2 + 3 + 3);
+        tight(["<b><b>", "<b>", "<b><b>"], |limits| &mut limits.comparisons, 2);
+        // A name counts once for the page.
+        tight(
+            ["<p data-one>", "<p data-one>", "<p data-two data-one>"],
+            |limits| &mut limits.name_steps,
+            1 + 1 + 2,
+        );
+        tight(["<div>", "<div><div>", "<div>"], |limits| &mut limits.stack_steps, 1 + (1 + 2) + 1);
+        // These two are for each part.
+        tight(["<div><div>", "<div>", "<div><div>"], |limits| &mut limits.depth, 2);
+        tight(["<p a b>", "<html a>", "<html b>"], |limits| &mut limits.attributes_per_tag, 2);
     }
 
     #[test]
