@@ -201,6 +201,13 @@ fn build_dto(message: &Message, attachments: &[mk_core::message::MessageAttachme
     }
 }
 
+/// Shrinks the images that the parser added between the texts to the width of
+/// the window.
+const PHOTO_RULE: &str = "img.mk-photo{max-width:100%}";
+
+/// Allows exactly `PHOTO_RULE` in the CSP. A test compares them.
+const PHOTO_RULE_HASH: &str = "sha256-o4K+Or7mWNzIlgmbrQ1jWD3cHpU+507QzQ2LEfJNK2A=";
+
 /// Assemble the iframe `srcdoc`: a minimal document wrapping the sanitized body
 /// with a strict CSP and a new-tab base target. `img-src` widens only when the
 /// user has opted into remote content.
@@ -214,16 +221,25 @@ fn build_dto(message: &Message, attachments: &[mk_core::message::MessageAttachme
 /// with the legacy `bgcolor`/`text` body attributes: these are presentational
 /// HTML hints, not CSS, so they take effect under the strict `default-src
 /// 'none'` CSP (which would otherwise block an injected `<style>`).
+///
+/// If the parser added images to the body, the page also gets `PHOTO_RULE`,
+/// the only style that the CSP allows.
 fn build_srcdoc(body_html: &str, load_remote: bool) -> String {
     let img_src = if load_remote {
         "img-src 'self' data: https: http:"
     } else {
         "img-src 'self' data:"
     };
+    // A sender can't write this: the sanitizer removes classes and escapes `<`.
+    let (style_src, style) = if body_html.contains("<img class=\"mk-photo\"") {
+        (format!("; style-src '{PHOTO_RULE_HASH}'"), format!("<style>{PHOTO_RULE}</style>"))
+    } else {
+        Default::default()
+    };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; \
-         {img_src}; font-src 'self'\"><base target=\"_blank\"><meta name=\"color-scheme\" content=\"light\"></head><body bgcolor=\"#ffffff\" \
-         text=\"#111827\">{body_html}</body></html>"
+         {img_src}; font-src 'self'{style_src}\"><base target=\"_blank\"><meta name=\"color-scheme\" content=\"light\">{style}</head><body \
+         bgcolor=\"#ffffff\" text=\"#111827\">{body_html}</body></html>"
     )
 }
 
@@ -443,6 +459,7 @@ mod tests {
         time::Duration,
     };
 
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
     use mk_core::{
         message::{MessageAttachment, MessageAttachmentToken, MessageBuilder, NamedAddress},
         storage::MockRawStorageService,
@@ -610,10 +627,60 @@ mod tests {
         assert!(blocked.contains("bgcolor=\"#ffffff\""), "email frame must have an opaque light background");
         assert!(blocked.contains("text=\"#111827\""), "email frame must set a dark default text color");
         assert!(!blocked.contains("<style"), "no injected <style>: it would be blocked by the strict CSP");
+        assert!(!blocked.contains("style-src"));
 
         // Opt-in mode widens img-src to remote schemes.
         let allowed = build_srcdoc("<p>x</p>", true);
         assert!(allowed.contains("img-src 'self' data: https: http:"));
+    }
+
+    /// The page that `parts` of a message give, made of what the parser
+    /// returns.
+    fn page_of(parts: &[&str], load_remote: bool) -> String {
+        let parts = parts.iter().map(|part| format!("--b\n{part}\n")).collect::<Vec<_>>().concat();
+        let raw = format!("From: a@x.com\nContent-Type: multipart/mixed; boundary=b\n\n{parts}--b--\n");
+        let body = render_message_for_display(raw.as_bytes(), load_remote).unwrap();
+        build_srcdoc(&body.html.unwrap(), load_remote)
+    }
+
+    const PHOTO: &str = "Content-Type: image/png\nContent-Transfer-Encoding: base64\n\nYWJj";
+
+    #[test]
+    fn added_images_are_fitted_to_the_window_by_one_allowed_rule() {
+        for (load_remote, img_src) in [(false, "img-src 'self' data:"), (true, "img-src 'self' data: https: http:")] {
+            let page = page_of(&["Content-Type: text/plain\n\nhello", PHOTO], load_remote);
+            let (head, body) = page.split_once("</head>").unwrap();
+            // The class in the rule is the one that the parser gives them.
+            assert!(body.contains("<img class=\"mk-photo\" src="), "{page}");
+
+            let (before, rest) = head.split_once("<style>").unwrap();
+            let (rule, after) = rest.split_once("</style>").unwrap();
+            assert_eq!(rule, "img.mk-photo{max-width:100%}");
+            assert!(!after.contains("<style") && !body.contains("<style"));
+
+            // Browsers hash the exact text of the element.
+            let hash = BASE64.encode(ContentHash::compute(rule.as_bytes()).as_bytes());
+            let policy = before.split_once("Content-Security-Policy\" content=\"").unwrap().1.split_once('"').unwrap().0;
+            assert_eq!(
+                policy,
+                format!("default-src 'none'; base-uri 'none'; {img_src}; font-src 'self'; style-src 'sha256-{hash}'")
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_without_added_images_has_no_rule() {
+        // The sender's own class and styles are removed.
+        let html = "Content-Type: text/html\n\n<style>img{width:9px}</style><p class=\"mk-photo\" style=\"color:red\">a</p><img class=\"mk-photo\" \
+                    style=\"width:9px\" src=\"pic.png\" alt='<img class=\"mk-photo\"'>";
+        let text = "Content-Type: text/plain\n\n<style>x</style><img class=\"mk-photo\">";
+        assert_eq!(
+            page_of(&[html, text], false),
+            "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; \
+             img-src 'self' data:; font-src 'self'\"><base target=\"_blank\"><meta name=\"color-scheme\" content=\"light\"></head><body bgcolor=\"#ffffff\" \
+             text=\"#111827\"><div><p>a</p><img src=\"pic.png\" alt=\"&lt;img class=&quot;mk-photo&quot;\"></div><div>&lt;style&gt;x&lt;/style&gt;&lt;img \
+             class=\"mk-photo\"&gt;</div></body></html>"
+        );
     }
 
     #[test]

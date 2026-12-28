@@ -37,6 +37,7 @@ openidconnect = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
 mk-core = { workspace = true, features = ["test-support"] }
 tower = { workspace = true, features = ["util"] }
 
