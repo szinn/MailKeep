@@ -5,6 +5,109 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.16](https://github.com/szinn/MailKeep/compare/v0.1.15..v0.1.16) - 2026-12-28
+
+### Features
+
+- _(cli)_ Add the leftovers command - ([9cf5e08](https://github.com/szinn/MailKeep/commit/9cf5e08025e2d5499de1afcf484b126c6b71d78e))
+- _(core)_ Don't start if the known mail isn't in storage - ([9be66d0](https://github.com/szinn/MailKeep/commit/9be66d0bf49f1164f40ba974daac2f5bb8091a10))
+- _(core)_ Try waiting messages at once when the server starts - ([85bd803](https://github.com/szinn/MailKeep/commit/85bd803cc9cf17680202abf8e415890a33d2a5c0))
+- _(core)_ Let a job type decide which errors to retry - ([d2355df](https://github.com/szinn/MailKeep/commit/d2355df7662c7e82612c8445bfbf77b488f06569))
+- _(core)_ Sort leftover mail and queue its cleanup - ([3c93145](https://github.com/szinn/MailKeep/commit/3c93145c3f19d4cdb310fb4bd9e30e78937f2a82))
+- _(core)_ Add an account cleanup job - ([7263e75](https://github.com/szinn/MailKeep/commit/7263e75e4f7d79836e41a7bf8a65f5e75531eaba))
+- _(core)_ Let a job type choose its retry policy - ([733382c](https://github.com/szinn/MailKeep/commit/733382c2952f67567e1f3f675a9f0f5716b82dd7))
+- _(core)_ Delete a user's sessions with a user update - ([2873733](https://github.com/szinn/MailKeep/commit/2873733faabf147f992614b931dc955bffac155d))
+- _(core)_ Resolve SSO logins by issuer and subject - ([13f9386](https://github.com/szinn/MailKeep/commit/13f938667733f4fea5b60f299a5cbef7a7a20ae1))
+- _(database)_ Open an existing database without changing it - ([8c8fa7c](https://github.com/szinn/MailKeep/commit/8c8fa7c444e65a492b6be507cbcb2562e99451e8))
+- _(database)_ Store SSO identity and session owner - ([36cb348](https://github.com/szinn/MailKeep/commit/36cb348f4ccfca5d6d6b9f93649b4745b4c4990e))
+- _(frontend)_ Show how many messages couldn't be downloaded - ([611128b](https://github.com/szinn/MailKeep/commit/611128b05676591d65bdca3574217587aaeb20ab))
+- _(frontend)_ Let admins clear an SSO link and end its sessions - ([48925d6](https://github.com/szinn/MailKeep/commit/48925d634be010e8b4179586062e2e8b6f2007d0))
+- _(imap)_ Fetch mail skipped by earlier versions - ([565f797](https://github.com/szinn/MailKeep/commit/565f79747fc2c035ded22f23a05970b5831aee8a))
+- _(storage)_ Scan storage for account folders - ([e46c709](https://github.com/szinn/MailKeep/commit/e46c709af6288924be40c72411c1ac796fed63f6))
+
+### Bug Fixes
+
+- _(cli)_ Keep session IDs out of the log at every setting - ([5593b4d](https://github.com/szinn/MailKeep/commit/5593b4d6d6bda229fa5454b68880b74e7bb1bafe))
+- _(cli)_ Don't let a stalled name lookup delay shutdown - ([bbe78aa](https://github.com/szinn/MailKeep/commit/bbe78aacb3bed9726cfb2a98119647e4d12e1599))
+- _(core)_ Keep trying to delete a deleted account's files - ([ad7bf91](https://github.com/szinn/MailKeep/commit/ad7bf9128773eb6577009e6c53218b0193ffe355))
+- _(core)_ Keep trying to process a message until it works - ([30327b4](https://github.com/szinn/MailKeep/commit/30327b475ef4bd3413ba36fb8906441a6029c3f7))
+- _(core)_ Log a job failure that will be retried as a warning - ([f846787](https://github.com/szinn/MailKeep/commit/f8467875f4d184ca5e0513076d76a6181285491c))
+- _(core)_ Count a crash in a job as a failed attempt - ([e706495](https://github.com/szinn/MailKeep/commit/e7064957a4bf2dc15fd677e036f25b870414c177))
+- _(core)_ Keep the server running after a database error in the job worker - ([b1a59b5](https://github.com/szinn/MailKeep/commit/b1a59b5c696e02a2099153caef88f290a08d4288))
+- _(core)_ Keep trying to save a job's result - ([0e2ad9c](https://github.com/szinn/MailKeep/commit/0e2ad9c4b9ffcec7f1558610e71ff922738cffc4))
+- _(core)_ Don't queue mail for an account that is gone - ([1f780be](https://github.com/szinn/MailKeep/commit/1f780be5ddeba9c04a34ec67d14a734848792892))
+- _(core)_ Show when an account can't start - ([78153d7](https://github.com/szinn/MailKeep/commit/78153d77038ca4c7c191588d13dd4e20cef9ee92))
+- _(core)_ Update an account's error text when it changes - ([54f6c54](https://github.com/szinn/MailKeep/commit/54f6c545f73a1137537344770c295d9ec8f6fdc1))
+- _(core)_ Stop an Admin acting on another Admin - ([1a194bd](https://github.com/szinn/MailKeep/commit/1a194bd14e6fba351f384d196780be93cfa9b4f7))
+- _(core)_ Clean up stored mail when a user or account is deleted - ([ea4471e](https://github.com/szinn/MailKeep/commit/ea4471e4295b6e0d3afe73276d784fded3473dbd))
+- _(database)_ Try messages again that failed to be processed - ([dbe7217](https://github.com/szinn/MailKeep/commit/dbe721762e376a10afcc00a660d3eb1a03ad55ad))
+- _(database)_ Wait while another program writes to the database - ([59c61e8](https://github.com/szinn/MailKeep/commit/59c61e88f6d6088eb4174351b77b2dbaca235748))
+- _(database)_ Raise the message version when its index flag changes - ([3c312ba](https://github.com/szinn/MailKeep/commit/3c312bae86ccaf6f01010066836cf9f689471609))
+- _(database)_ Count only enabled folders' unreadable messages - ([aea832d](https://github.com/szinn/MailKeep/commit/aea832ddd87c8f47b54bb217068ba3cefb001b84))
+- _(frontend)_ Fit added images to the window - ([64aab13](https://github.com/szinn/MailKeep/commit/64aab133cbe40152986a26b9e6bb0f61be5d0374))
+- _(frontend)_ Say when a message isn't shown completely - ([402f206](https://github.com/szinn/MailKeep/commit/402f20616615c97623d549fc3e69346dfffb6259))
+- _(frontend)_ Explain a refused user deletion - ([33280e8](https://github.com/szinn/MailKeep/commit/33280e807c0dae007fbdf79a2f086df310590296))
+- _(frontend)_ Say when the mail server can't be reached - ([98909b0](https://github.com/szinn/MailKeep/commit/98909b0f636740e2d6b83b66bc240e23c6387f51))
+- _(frontend)_ Mark the session cookie Secure over HTTPS - ([744df03](https://github.com/szinn/MailKeep/commit/744df035d0777bd55758efeb2a82fea910d99170))
+- _(frontend)_ Renew the session after a password change - ([f8abc5f](https://github.com/szinn/MailKeep/commit/f8abc5f9f6a62c43b546b9e075e5fa324cfa5fa3))
+- _(frontend)_ Show which users an Admin can't change - ([fcef4c1](https://github.com/szinn/MailKeep/commit/fcef4c148ea8e3296c990ccc434fffd7c2d85b58))
+- _(frontend)_ Time out stalled OIDC requests - ([c9e0d9c](https://github.com/szinn/MailKeep/commit/c9e0d9ce449bd89b9959a5762bd4ce5658c44b02))
+- _(frontend)_ Retry OIDC discovery with the issuer slash toggled - ([76cf824](https://github.com/szinn/MailKeep/commit/76cf824e5bb3a9d8176fd6892eb4b83414f9541d))
+- _(frontend)_ Tidy up password change errors - ([5951e01](https://github.com/szinn/MailKeep/commit/5951e0165ba6ff674de15a2cc3c75dd502595eeb))
+- _(frontend)_ Require the temporary password for a forced change - ([effba95](https://github.com/szinn/MailKeep/commit/effba95a05949f8a7b8d27d6689b4d23a2eef565))
+- _(frontend)_ End sessions when a password changes - ([4d3a372](https://github.com/szinn/MailKeep/commit/4d3a372efada56a44b1a36844b282e60044f1ee5))
+- _(frontend)_ Log failed user lookups - ([4e4e135](https://github.com/szinn/MailKeep/commit/4e4e1355745f0a59a35ed5ae39b49963f93979ab))
+- _(frontend)_ End a user's sessions when they are deleted - ([5c6b5d2](https://github.com/szinn/MailKeep/commit/5c6b5d23371752de96320cb230eeae4623728ad3))
+- _(frontend)_ Check user permissions on every request - ([d6db753](https://github.com/szinn/MailKeep/commit/d6db75381c7dc2a0af50e3e86725c98582bef3c3))
+- _(frontend)_ Close gaps in SSO link clearing - ([f03eb0f](https://github.com/szinn/MailKeep/commit/f03eb0f65f710a2db39ee91d0a4d561ee046549e))
+- _(frontend)_ Identify SSO users by issuer and subject - ([a088616](https://github.com/szinn/MailKeep/commit/a088616698be7ad1129b683e56ed0ee8c8cdf722))
+- _(imap)_ Archive a message whose server date can't be read - ([42fd14d](https://github.com/szinn/MailKeep/commit/42fd14db54091ac1585f52b4815bd844698250ed))
+- _(imap)_ Treat an answer that crashes the parser as unreadable - ([29b7f69](https://github.com/szinn/MailKeep/commit/29b7f693bfdff7392b6c68a20007a7ce386b1630))
+- _(imap)_ Recover when a sync task crashes - ([2c1f0ee](https://github.com/szinn/MailKeep/commit/2c1f0ee5612b2ebac3c043e4a1c272004dd608c9))
+- _(imap)_ Time out signed-in connections that go silent - ([1b1a1b7](https://github.com/szinn/MailKeep/commit/1b1a1b788d38a5ed59d98db4f4053aeaa46d68c0))
+- _(imap)_ Time out connecting, signing in and folder listing - ([5ac2aeb](https://github.com/szinn/MailKeep/commit/5ac2aebd7033ed97cf56937d9cdee96df61f4ce5))
+- _(imap)_ Stop a sync promptly when cancelled - ([bf8e44f](https://github.com/szinn/MailKeep/commit/bf8e44f9de4bd835c65df6c93f5c3c9747fab58e))
+- _(imap)_ Recover faster from limited connections - ([e498179](https://github.com/szinn/MailKeep/commit/e498179c7b62a4b85b5eccf8140a5da9098a167e))
+- _(imap)_ Keep showing an error until the failing sync recovers - ([6a4999f](https://github.com/szinn/MailKeep/commit/6a4999f0657dc04b2fae58ba4661d5f3e95c8cdf))
+- _(imap)_ Continue from the saved position between passes - ([1699430](https://github.com/szinn/MailKeep/commit/16994308ad41563fe7b285a882ae2c781f7db159))
+- _(imap)_ Record unreadable messages and retry them - ([70a9661](https://github.com/szinn/MailKeep/commit/70a96611393686b0cb4212aaf5cafa1d07071237))
+- _(imap)_ Never move past mail the server didn't send - ([1d4a22c](https://github.com/szinn/MailKeep/commit/1d4a22ca4b860b3ecd573bf6de76a8e954eae43d))
+- _(parser)_ Find the text of HTML without a closing head tag - ([8e7ac25](https://github.com/szinn/MailKeep/commit/8e7ac25bb5b9fd0bd46e5571795ae4837baf7a71))
+- _(parser)_ Use all text for the preview and list all images - ([aba6514](https://github.com/szinn/MailKeep/commit/aba651430ab0529654f9294b9cc800e7eb6b6313))
+- _(parser)_ Show images between the text - ([a4b499a](https://github.com/szinn/MailKeep/commit/a4b499ae37f196d083cf52eb4f83351f832ead97))
+- _(parser)_ Show all text parts of a message - ([b4d23b8](https://github.com/szinn/MailKeep/commit/b4d23b80eb9a9b5f0c0f016c6fd09937b7897b51))
+- _(parser)_ Show only the text of overly complex HTML - ([00b6b0d](https://github.com/szinn/MailKeep/commit/00b6b0dab52f2afc2f82c7f89a9c0aafd629da59))
+- _(parser)_ Limit the inline images in a message page - ([38a2358](https://github.com/szinn/MailKeep/commit/38a2358b14af641287485a6c6d2b6cc53715330c))
+- _(parser)_ Open messages with non-Latin image names - ([66a9789](https://github.com/szinn/MailKeep/commit/66a97898e04ce7e3e780d98b95347e08833bbf34))
+- _(parser)_ Stop processing mail of a deleted account - ([5076952](https://github.com/szinn/MailKeep/commit/5076952164218c2213313cda9b53a4c7d6960a86))
+- _(parser)_ Retry a message after a storage or database error - ([9f17a30](https://github.com/szinn/MailKeep/commit/9f17a309f93d3c7e27f8fd1077bb3e32a16752ba))
+- _(search)_ Search all text parts of a message - ([5b31603](https://github.com/szinn/MailKeep/commit/5b316039c21e655130dd1a5e788e226190bb08a9))
+- _(search)_ Extract text in one pass - ([8affe53](https://github.com/szinn/MailKeep/commit/8affe535c0538f080bbe10465b5b1b99a14285fa))
+- _(search)_ Keep trying to rebuild the index after an upgrade - ([2a7004e](https://github.com/szinn/MailKeep/commit/2a7004e58021e42f788ba7ee2d13d1495d291215))
+- _(search)_ Keep the index writable after a crash - ([d84ddbf](https://github.com/szinn/MailKeep/commit/d84ddbf06aba610923966a4dc41b969c87215078))
+- _(search)_ Recover the index writer after a failed write - ([5412ddd](https://github.com/szinn/MailKeep/commit/5412ddd55e482fc24ae95b4b34d56575ced88615))
+- _(search)_ Keep indexing past messages that can't be read - ([5fbd8b7](https://github.com/szinn/MailKeep/commit/5fbd8b7c7f14b0152fabebd636a7476955b31678))
+- _(search)_ Rebuild the index to drop deleted users' mail - ([920a3e9](https://github.com/szinn/MailKeep/commit/920a3e908363bd497bb22c1dab151f531d8eba59))
+- _(storage)_ Don't create the storage folders again while running - ([3c15540](https://github.com/szinn/MailKeep/commit/3c155401d7517f6e6bf1bb891055ce888edf5990))
+- _(storage)_ Replace a stored file that was cut off - ([3a12236](https://github.com/szinn/MailKeep/commit/3a12236c24e689156e544e9b51df104e36615633))
+- _(storage)_ Give each write its own temporary file - ([ce0bb7e](https://github.com/szinn/MailKeep/commit/ce0bb7ea5b63d1d4d20b8ce84c44f6ed317b05d9))
+- _(storage)_ Report a write that fails at the end - ([6df9f73](https://github.com/szinn/MailKeep/commit/6df9f730c217d969cbdc580394178cb72c0d975f))
+- _(storage)_ Count everything in an account's folder - ([043a587](https://github.com/szinn/MailKeep/commit/043a58770000e6576432a36e9e5472dea28d39d0))
+- _(storage)_ Report missing storage when removing an account's files - ([4c6712c](https://github.com/szinn/MailKeep/commit/4c6712c1625fd35ca3bd4be2db309778ca990735))
+
+### Refactor
+
+- _(imap)_ Move the batch logic into its own module - ([2273305](https://github.com/szinn/MailKeep/commit/227330514db6e06ed735c3b4e9986f151d4f4bf4))
+
+### Documentation
+
+- _(cli)_ Explain how to restore a database safely - ([2a4b59b](https://github.com/szinn/MailKeep/commit/2a4b59bd813791f561bab22cf526026029e1619c))
+- _(database)_ Allow raw SQL in tests - ([12087d9](https://github.com/szinn/MailKeep/commit/12087d9527e69fb15236e095b27b4db16f5acb4a))
+
+### Testing
+
+- _(core)_ Wait for the shutdown request in the drain test - ([fe4cc13](https://github.com/szinn/MailKeep/commit/fe4cc13a5a8320e17ef101162613d658f304dbed))
+
 ## [0.1.15](https://github.com/szinn/MailKeep/compare/v0.1.14..v0.1.15) - 2026-12-18
 
 ### Features

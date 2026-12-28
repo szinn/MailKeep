@@ -3850,7 +3850,7 @@ dependencies = [
 
 [[package]]
 name = "integration-tests"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -4410,7 +4410,7 @@ dependencies = [
 
 [[package]]
 name = "mailkeep"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4650,7 +4650,7 @@ dependencies = [
 
 [[package]]
 name = "mk-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "alderkit-token",
  "argon2",
@@ -4675,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "mk-database"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4693,7 +4693,7 @@ dependencies = [
 
 [[package]]
 name = "mk-frontend"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4724,7 +4724,7 @@ dependencies = [
 
 [[package]]
 name = "mk-imap"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -4744,7 +4744,7 @@ dependencies = [
 
 [[package]]
 name = "mk-parser"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "ammonia",
  "async-trait",
@@ -4760,7 +4760,7 @@ dependencies = [
 
 [[package]]
 name = "mk-search"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4778,7 +4778,7 @@ dependencies = [
 
 [[package]]
 name = "mk-storage"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "async-trait",
  "mk-core",
