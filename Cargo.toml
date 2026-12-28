@@ -32,7 +32,7 @@ mockall = "0.15.0"
 
 # Error handling
 anyhow = "1.0.105"
-thiserror = "2.0.21"
+thiserror = "2.0.27"
 
 # Crypto
 argon2 = "0.6.0"
@@ -43,7 +43,7 @@ secrecy = "0.10.3"
 sha2 = "0.11.3"
 
 bytes = "1.12.2"
-mail-parser = "1.0.6"
+mail-parser = "1.1.2"
 
 # HTML email rendering
 ammonia = "4.2.6"
@@ -54,7 +54,7 @@ html5ever = "0.40.1" # must be the version that ammonia uses
 tantivy = "0.27.0"
 
 # Memory management
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 
 # IMAP adapter
 async-imap = { version = "0.12.0", default-features = false, features = [
@@ -76,7 +76,7 @@ webpki-roots = "1.0.12"
 
 # Async
 async-trait = "0.1.92"
-tokio = { version = "1.54.2", default-features = false, features = ["full"] }
+tokio = { version = "1.55.1", default-features = false, features = ["full"] }
 tokio-graceful-shutdown = "0.20.0"
 tokio-util = "0.7.20"
 
@@ -149,8 +149,8 @@ sqlx = "0.9.1"
 
 # CLI
 clap = { version = "4.6.10", features = ["cargo", "derive", "env"] }
-rpassword = "7.5.5"
-rustix = { version = "1.1.6", features = ["termios"] }
+rpassword = "8.0.0"
+rustix = { version = "1.1.7", features = ["termios"] }
 
 # Testing
 insta = { version = "1.49.0", features = ["filters"] }
