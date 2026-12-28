@@ -97,14 +97,19 @@ fn build_cid_map(msg: &mail_parser::Message<'_>) -> HashMap<String, String> {
     map
 }
 
+/// `str::strip_prefix`, ignoring ASCII case.
+fn strip_prefix_any_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let (start, rest) = value.split_at_checked(prefix.len())?;
+    start.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
 /// Rewrite an `<img src>` value: resolve `cid:` to a `data:` URI; block or keep
 /// remote URLs per `load_remote`; pass everything else through.
 fn rewrite_img_src(value: &str, load_remote: bool, cid_map: &HashMap<String, String>, removed_remote: &Arc<AtomicBool>) -> Option<String> {
     let trimmed = value.trim();
     // The `cid` URI scheme is case-insensitive (RFC 2392), so match the prefix
     // case-insensitively while preserving the original substring after it.
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("cid:") {
-        let cid = &trimmed[4..];
+    if let Some(cid) = strip_prefix_any_case(trimmed, "cid:") {
         // Unknown cid -> None drops the src (neutral broken-image placeholder).
         return cid_map.get(&normalize_cid(cid)).cloned();
     }
@@ -260,5 +265,34 @@ mod tests {
         assert!(out.html.is_none(), "empty sanitized html falls back to none");
         assert!(out.text.as_deref().unwrap().contains("fallback plain text"), "text/plain body surfaced");
         assert!(!out.has_remote_content);
+    }
+
+    /// A message with only an HTML part.
+    fn html_message(html: &str) -> Vec<u8> {
+        format!("From: alice@example.com\nContent-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n{html}\n").into_bytes()
+    }
+
+    #[test]
+    fn non_latin_image_names_are_kept() {
+        for name in ["é", "日", "🙂"] {
+            for before in 0..=5 {
+                for after in ["", ".png"] {
+                    let img = format!("<img src=\"{}{name}{after}\">", &"image"[..before]);
+                    let html = render(&html_message(&img), false).html.unwrap();
+                    assert_eq!(html.trim(), img);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cid_prefix_matches_in_any_case() {
+        let raw = include_str!("../fixtures/render_html_cid.eml");
+        for prefix in ["cid:", "CID:", "Cid:"] {
+            let html = render(raw.replace("cid:", prefix).as_bytes(), false).html.unwrap();
+            assert!(html.contains("data:image/png;base64,"), "{prefix}");
+        }
+        let html = render(&html_message("<img src=\"CID:日本\" alt=\"x\">"), false).html.unwrap();
+        assert_eq!(html.trim(), "<img alt=\"x\">");
     }
 }
