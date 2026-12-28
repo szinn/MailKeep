@@ -42,6 +42,13 @@ pub(crate) fn is_shard_name(name: &str) -> bool {
     name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The error if `root`, which is `raw/` or `attachments/`, is missing. Names it
+/// without the server's own path, because account owners see this.
+pub(crate) fn missing_root(root: &Path) -> Error {
+    let name = root.file_name().unwrap_or_default().display();
+    Error::StorageUnavailable(format!("the folder {name} is missing. Check that the mail storage is mounted."))
+}
+
 /// Remove everything under `<root>/<account_id>`.
 ///
 /// An account with nothing stored is a success, but only while `root` itself
@@ -52,7 +59,7 @@ pub(crate) async fn remove_account_root(root: &Path, account_id: AccountId) -> R
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::try_exists(root).await {
             Ok(true) => Ok(()),
-            Ok(false) => Err(Error::StorageUnavailable(format!("storage directory {} is missing", root.display()))),
+            Ok(false) => Err(missing_root(root)),
             Err(e) => Err(Error::StorageUnavailable(format!("checking storage directory {}: {e}", root.display()))),
         },
         Err(e) => Err(Error::Infrastructure(e.to_string())),

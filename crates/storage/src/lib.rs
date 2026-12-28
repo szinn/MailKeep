@@ -374,7 +374,7 @@ mod tests {
         let err = storage.raw_storage_service.delete_account(ACCOUNT_A).await.unwrap_err();
 
         assert!(matches!(err, Error::StorageUnavailable(_)), "{err}");
-        assert!(err.to_string().contains(&root.display().to_string()), "{err}");
+        assert!(!err.to_string().contains(&*dir.path().to_string_lossy()), "{err}");
         assert!(!root.exists(), "the root must not be recreated");
     }
 
@@ -388,7 +388,7 @@ mod tests {
         let err = storage.attachment_storage_service.delete_account(ACCOUNT_A).await.unwrap_err();
 
         assert!(matches!(err, Error::StorageUnavailable(_)), "{err}");
-        assert!(err.to_string().contains(&root.display().to_string()), "{err}");
+        assert!(!err.to_string().contains(&*dir.path().to_string_lossy()), "{err}");
         assert!(!root.exists(), "the root must not be recreated");
     }
 

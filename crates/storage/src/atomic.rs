@@ -7,9 +7,12 @@ use std::{
 use mk_core::{Error, crypto::Ciphertext};
 use tokio::task;
 
-/// Atomic durable write protocol:
+use crate::path::missing_root;
+
+/// Atomic durable write protocol, for a `path` below `root`:
 ///
-/// 1. create `.<name>.<random hex>.tmp` next to `path`, write all bytes
+/// 1. create the missing folders below `root`, then `.<name>.<random hex>.tmp`
+///    next to `path`, and write all bytes
 /// 2. `sync_all()` the tmp file (contents durable)
 /// 3. atomic `rename(tmp, path)`
 /// 4. `sync_all()` the parent dir (dirent durable)
@@ -23,9 +26,11 @@ use tokio::task;
 /// The write also runs to its end if the caller is dropped. Only one that still
 /// waits for a thread when the runtime stops never starts.
 ///
-/// Returns `Error::Infrastructure(_)` on any io failure.
-pub(crate) async fn atomic_write_all(path: PathBuf, content: Ciphertext) -> Result<(), Error> {
-    write_in_background(DiskSteps, path, content).await
+/// `root` itself is never created: without it, the storage isn't mounted, and
+/// this returns `Error::StorageUnavailable(_)`. Any other io failure is an
+/// `Error::Infrastructure(_)`.
+pub(crate) async fn atomic_write_all(root: PathBuf, path: PathBuf, content: Ciphertext) -> Result<(), Error> {
+    write_in_background(DiskSteps, root, path, content).await
 }
 
 /// How many hex digits [`tmp_name`] adds.
@@ -59,15 +64,15 @@ struct DiskSteps;
 
 impl Steps for DiskSteps {}
 
-async fn write_in_background(steps: impl Steps, path: PathBuf, content: Ciphertext) -> Result<(), Error> {
+async fn write_in_background(steps: impl Steps, root: PathBuf, path: PathBuf, content: Ciphertext) -> Result<(), Error> {
     // Not tokio's `fs::File`: its `write_all` returns before the last part is
     // written, and its `sync_all` hides that part's error.
-    task::spawn_blocking(move || write(&steps, &path, content.as_bytes()))
+    task::spawn_blocking(move || write(&steps, &root, &path, content.as_bytes()))
         .await
         .map_err(|e| Error::Infrastructure(format!("file write stopped: {e}")))?
 }
 
-fn write(steps: &impl Steps, path: &Path, bytes: &[u8]) -> Result<(), Error> {
+fn write(steps: &impl Steps, root: &Path, path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::Infrastructure(format!("path has no parent: {}", path.display())))?;
@@ -76,11 +81,34 @@ fn write(steps: &impl Steps, path: &Path, bytes: &[u8]) -> Result<(), Error> {
         .ok_or_else(|| Error::Infrastructure(format!("path has no file name: {}", path.display())))?;
     let tmp = parent.join(tmp_name(&file_name.to_string_lossy()));
 
-    write_via(steps, &tmp, path, parent, bytes).map_err(|e| Error::Infrastructure(e.to_string()))
+    create_folders(root, parent)
+        .and_then(|()| write_via(steps, &tmp, path, parent, bytes))
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound if matches!(root.try_exists(), Ok(false)) => missing_root(root),
+            _ => Error::Infrastructure(e.to_string()),
+        })
+}
+
+/// Creates `folder` and those above it, up to but not including `root`.
+///
+/// One at a time from the top, so that this fails if `root` disappears
+/// meanwhile. `create_dir_all` would create that too.
+fn create_folders(root: &Path, folder: &Path) -> io::Result<()> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    let mut path = root.to_path_buf();
+    for name in folder.strip_prefix(root).map_err(io::Error::other)? {
+        path.push(name);
+        match fs::create_dir(&path) {
+            Err(e) if !path.is_dir() => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn write_via(steps: &impl Steps, tmp: &Path, path: &Path, parent: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(parent)?;
     // If this fails because `tmp` exists, it belongs to another writer.
     let mut file = File::create_new(tmp)?;
     let written = steps.write(&mut file, bytes).and_then(|()| steps.sync(&file));
@@ -175,7 +203,7 @@ mod tests {
         ] {
             let dir = TempDir::new().unwrap();
 
-            let result = write_in_background(step, dir.path().join("a.bin"), content()).await;
+            let result = write_in_background(step, dir.path().into(), dir.path().join("a.bin"), content()).await;
 
             assert!(matches!(&result, Err(Error::Infrastructure(e)) if e == message), "{step:?}: {result:?}");
             assert!(names(&dir).is_empty(), "{step:?}: {:?}", names(&dir));
@@ -183,7 +211,7 @@ mod tests {
             let path = dir.path().join("a.bin");
             fs::write(&path, "cut off").unwrap();
 
-            write_in_background(step, path.clone(), content()).await.unwrap_err();
+            write_in_background(step, dir.path().into(), path.clone(), content()).await.unwrap_err();
 
             assert_eq!(names(&dir), ["a.bin"], "{step:?}");
             assert_eq!(fs::read(path).unwrap(), b"cut off", "{step:?}");
@@ -195,11 +223,50 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("a.bin");
 
-        let result = write_in_background(FailAt::SyncDir, path.clone(), content()).await;
+        let result = write_in_background(FailAt::SyncDir, dir.path().into(), path.clone(), content()).await;
 
         assert!(matches!(&result, Err(Error::Infrastructure(e)) if e == "folder sync failed"), "{result:?}");
         assert_eq!(names(&dir), ["a.bin"]);
         assert_eq!(fs::read(path).unwrap(), CONTENT);
+    }
+
+    /// The storage is unmounted after the write, which leaves an empty folder.
+    struct Disappears(PathBuf);
+
+    impl Steps for Disappears {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            fs::remove_dir_all(&self.0)?;
+            fs::create_dir(&self.0)?;
+            fs::rename(from, to)
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_that_disappears_during_a_write_is_reported_and_not_filled() {
+        let dir = TempDir::new().unwrap();
+        let (steps, root) = (Disappears(dir.path().into()), dir.path().join("raw"));
+        fs::create_dir(&root).unwrap();
+
+        let result = write_in_background(steps, root.clone(), root.join("7/2c/f2/a.bin"), content()).await;
+
+        assert!(matches!(result, Err(Error::StorageUnavailable(_))), "{result:?}");
+        assert_eq!(names(&dir), [""; 0]);
+    }
+
+    #[test]
+    fn only_folders_below_the_root_are_created() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("raw");
+        let folder = root.join("7/2c/f2");
+
+        assert_eq!(create_folders(&root, &folder).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(names(&dir), [""; 0]);
+
+        fs::create_dir_all(root.join("7")).unwrap();
+        for _ in 0..2 {
+            create_folders(&root, &folder).unwrap();
+            assert!(folder.is_dir());
+        }
     }
 
     struct Panics;
@@ -215,7 +282,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("a.bin");
 
-        let result = write_in_background(Panics, path.clone(), content()).await;
+        let result = write_in_background(Panics, dir.path().into(), path.clone(), content()).await;
 
         assert!(matches!(result, Err(Error::Infrastructure(_))), "{result:?}");
         assert!(!path.exists());
@@ -249,12 +316,14 @@ mod tests {
         // As with encryption: the same content, but other bytes.
         let other = vec![b'x'; CONTENT.len()];
 
-        let slow = runtime.spawn(write_in_background(Halfway { reached, released }, path.clone(), content()));
+        let slow = runtime.spawn(write_in_background(Halfway { reached, released }, dir.path().into(), path.clone(), content()));
         halfway.recv().unwrap();
         let tmp = names(&dir);
         assert!(tmp.len() == 1 && is_partly_written("2c", "f2", &tmp[0]), "{tmp:?}");
 
-        runtime.block_on(atomic_write_all(path.clone(), Ciphertext::from_raw(other.clone()))).unwrap();
+        runtime
+            .block_on(atomic_write_all(dir.path().into(), path.clone(), Ciphertext::from_raw(other.clone())))
+            .unwrap();
         assert_eq!(fs::read(&path).unwrap(), other);
         let mut open = File::open(&path).unwrap();
 
@@ -310,7 +379,7 @@ mod tests {
         let (reached, halfway) = mpsc::channel();
         let (release, released) = mpsc::channel();
 
-        let call = runtime.spawn(write_in_background(Halfway { reached, released }, path.clone(), content()));
+        let call = runtime.spawn(write_in_background(Halfway { reached, released }, dir.path().into(), path.clone(), content()));
         halfway.recv().unwrap();
         call.abort();
         assert!(runtime.block_on(call).unwrap_err().is_cancelled());
@@ -332,7 +401,7 @@ mod tests {
             let runtime = Runtime::new().unwrap();
 
             runtime.block_on(async {
-                let _ = tokio::time::timeout(Duration::from_micros(round * 100), atomic_write_all(path.clone(), content)).await;
+                let _ = tokio::time::timeout(Duration::from_micros(round * 100), atomic_write_all(dir.path().into(), path.clone(), content)).await;
             });
             // Waits for a write that has started.
             drop(runtime);

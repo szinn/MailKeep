@@ -20,13 +20,13 @@ use mailkeep::{
     leftovers::{Console, Input, run_in},
 };
 use mk_core::{
-    CoreServices,
+    CoreServices, Error,
     account::{AccountId, AccountToken, CleanupAccountJob, CreateAccountParams},
     auth::NewSession,
     create_core_subsystem,
     folder::NewFolderRequest,
     imap::{ImapPort, ImapServerConfig, MockImapPort, TlsMode},
-    ingest::ParseMessageJob,
+    ingest::{IngestRequest, ParseMessageJob},
     jobs::{Enqueueable, JobRepositoryExt},
     message::{Message, MessageFlags, ParsedMessage},
     repository::{RepositoryService, transaction},
@@ -546,6 +546,50 @@ async fn files_are_removed_after_a_long_storage_outage() {
     assert_eq!(stack.has_files(gone), (false, false));
     assert_eq!(stack.indexed(), 1);
     stack.assert_mail_intact(alice, kept, "ostrich").await;
+}
+
+/// New mail must not bring back the folders, or the cleanup would find nothing
+/// to remove and count as finished.
+#[tokio::test]
+async fn new_mail_during_a_storage_outage_does_not_finish_a_cleanup() {
+    let stack = setup().await;
+    let alice = stack.add_user("alice").await;
+    let gone = stack.add_account(alice, "walrus").await;
+    let kept = stack.add_account(alice, "ostrich").await;
+    stack.services.account_service.delete_account(alice, gone).await.unwrap();
+    let (storage, away) = (["raw", "attachments"], stack.dir.path().join("away"));
+    std::fs::create_dir(&away).unwrap();
+    for name in storage {
+        std::fs::rename(stack.dir.path().join(name), away.join(name)).unwrap();
+    }
+
+    let message = IngestRequest {
+        account_id: kept,
+        folder_id: 1,
+        uid: 2,
+        uidvalidity: 1000,
+        internal_date: Utc::now(),
+        flags: MessageFlags::default(),
+        raw_bytes: "Subject: new\r\n\r\nbody\r\n".into(),
+    };
+    for attempt in 1..=2 {
+        let error = stack.services.ingest_service.ingest_raw(message.clone()).await.unwrap_err();
+        assert!(matches!(error, Error::StorageUnavailable(_)), "{error}");
+        let error = stack.services.attachment_storage_service.put_if_absent(kept, b"new").await.unwrap_err();
+        assert!(matches!(error, Error::StorageUnavailable(_)), "{error}");
+        assert!(storage.iter().all(|name| !stack.dir.path().join(name).exists()));
+
+        stack.run_worker_until(&format!("attempt = {attempt} AND status = 'Pending'"), 1).await;
+        stack.cleanup_jobs().await[0].assert_waits_after(attempt);
+    }
+    assert_eq!(stack.count_jobs("job_type = 'parse_message'").await, 0);
+
+    for name in storage {
+        std::fs::rename(away.join(name), stack.dir.path().join(name)).unwrap();
+    }
+    stack.services.ingest_service.ingest_raw(message).await.unwrap();
+    stack.run_worker_until("job_type = 'cleanup_account' AND status = 'Completed'", 1).await;
+    assert_eq!((stack.has_files(gone), stack.has_files(kept)), ((false, false), (true, true)));
 }
 
 /// Without the accounts table, the check that the account is gone fails.

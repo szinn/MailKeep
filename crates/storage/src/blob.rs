@@ -54,7 +54,7 @@ pub(crate) async fn put_if_absent(root: &Path, cipher: &dyn CipherService, accou
         Stored::Nothing => false,
     };
     let ct = cipher.encrypt(account_id, plaintext);
-    atomic_write_all(path, ct).await?;
+    atomic_write_all(root.to_path_buf(), path, ct).await?;
     if replaces {
         tracing::warn!(account_id, content_hash = %hash, "replaced a damaged file in storage");
     }
@@ -354,6 +354,81 @@ mod tests {
                 assert_eq!(storage.entries(), 1);
                 assert_eq!(storage.logs.take(), [""; 0]);
             }
+        }
+    }
+
+    fn missing(kind: &str) -> String {
+        format!("Storage unavailable: the folder {kind} is missing. Check that the mail storage is mounted.")
+    }
+
+    impl Storage {
+        async fn delete_account(&self) -> Result<(), Error> {
+            if self.kind == RAW_DIR {
+                self.services.raw_storage_service.delete_account(ACCOUNT).await
+            } else {
+                self.services.attachment_storage_service.delete_account(ACCOUNT).await
+            }
+        }
+
+        async fn assert_unavailable(&self) {
+            for error in [self.put().await.unwrap_err(), self.delete_account().await.unwrap_err()] {
+                assert_eq!(error.to_string(), missing(self.kind));
+                assert!(error.is_transient(), "{error:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_main_folder_is_not_created() {
+        for kind in KINDS {
+            let storage = Storage::new(kind).await;
+            storage.put().await.unwrap();
+            let (root, away) = (storage.dir.path().join(kind), storage.dir.path().join("away"));
+            fs::rename(&root, &away).unwrap();
+
+            storage.assert_unavailable().await;
+            storage.assert_unavailable().await;
+            assert!(!root.exists(), "{kind}");
+
+            fs::rename(&away, &root).unwrap();
+            storage.put().await.unwrap();
+            assert_eq!(storage.get().await.unwrap(), CONTENT);
+            storage.delete_account().await.unwrap();
+            storage.put().await.unwrap();
+            assert_eq!(storage.get().await.unwrap(), CONTENT);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_storage_folder_is_not_created() {
+        for kind in KINDS {
+            let storage = Storage::new(kind).await;
+            fs::remove_dir_all(storage.dir.path()).unwrap();
+
+            storage.assert_unavailable().await;
+
+            assert!(!storage.dir.path().exists(), "{kind}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn main_folder_can_be_a_link() {
+        for kind in KINDS {
+            let storage = Storage::new(kind).await;
+            let elsewhere = TempDir::new().unwrap();
+            let (root, target) = (storage.dir.path().join(kind), elsewhere.path().join("disk"));
+            fs::remove_dir(&root).unwrap();
+            std::os::unix::fs::symlink(&target, &root).unwrap();
+
+            storage.assert_unavailable().await;
+            assert!(!target.exists(), "{kind}");
+
+            fs::create_dir(&target).unwrap();
+            storage.put().await.unwrap();
+            assert_eq!(storage.get().await.unwrap(), CONTENT);
+            assert!(fs::symlink_metadata(&root).unwrap().is_symlink());
+            assert!(target.join(ACCOUNT.to_string()).is_dir());
         }
     }
 
