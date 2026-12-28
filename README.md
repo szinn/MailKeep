@@ -13,6 +13,19 @@ If MailKeep is behind an HTTPS proxy, set this to the HTTPS address, for example
 HTTP, so signing in works only over HTTPS. If you open MailKeep over plain HTTP instead,
 the login form comes back without an error.
 
+## Health checks
+
+These addresses need no sign-in. Each returns status 200 if all is well.
+
+| Address    | Fails with status 503 if                                                          | Use it for            |
+| ---------- | --------------------------------------------------------------------------------- | --------------------- |
+| `/healthz` | Never: it answers as long as the server runs                                      | Restarting MailKeep   |
+| `/readyz`  | The database can't be read, so no page works                                      | Holding back requests |
+| `/statusz` | The database or the mail storage doesn't work, for example because a disk is full | Alerts                |
+
+A problem shows after it has lasted about 2 minutes. The log has the details. Don't use
+`/statusz` to restart MailKeep, because a restart doesn't fix these problems.
+
 ## If MailKeep doesn't find its mail
 
 At every start, MailKeep looks for some of the messages that it has stored. If it finds none,

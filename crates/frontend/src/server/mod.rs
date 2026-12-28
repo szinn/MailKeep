@@ -28,6 +28,7 @@ pub(crate) use session_pool::{AuthSession, BackendSessionPool, change_password_a
 
 pub(crate) mod auth_user;
 pub(crate) mod events;
+pub(crate) mod health;
 
 pub(crate) use auth_user::AuthUser;
 
@@ -99,11 +100,7 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
             .layer(Extension(frontend_config))
             .layer(middleware);
 
-        let health_handler = || async { axum::http::StatusCode::OK };
-        let router = axum::Router::new()
-            .route("/healthz", axum::routing::get(health_handler))
-            .route("/readyz", axum::routing::get(health_handler))
-            .merge(app_router);
+        let router = health::with_health_routes(app_router, self.core_services.health_service.clone());
 
         let ip = std::env::var("IP").ok().unwrap_or_else(|| self.config.listen_ip.clone());
         let port: u16 = std::env::var("PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(self.config.listen_port);
