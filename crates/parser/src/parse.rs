@@ -1,10 +1,14 @@
+use std::{borrow::Cow, iter};
+
 use chrono::{DateTime, Utc};
-use mail_parser::MessageParser;
+use mail_parser::{MessageParser, MessagePart};
 use mk_core::{
     Error,
     message::NamedAddress,
     types::{ContentHash, EmailAddress},
 };
+
+use crate::body::{Body, plain_text};
 
 /// Sentinel address used when a message has no parseable `From:` header.
 pub const SENTINEL_FROM: &str = "unknown@mailkeep.invalid";
@@ -54,7 +58,7 @@ pub struct ParsedEml {
     pub in_reply_to: Option<String>,
     /// `References` header values.
     pub references: Vec<String>,
-    /// Whitespace-collapsed, tag-stripped snippet ≤ 200 chars.
+    /// Whitespace-collapsed start of the text of all parts, ≤ 200 chars.
     pub snippet: String,
     /// Size of the raw bytes.
     pub size_bytes: i64,
@@ -91,8 +95,13 @@ pub fn parse_eml(content_hash: ContentHash, raw: &[u8]) -> Result<ParsedEml, Err
 
     let snippet = build_snippet(&msg);
 
+    // Also the images, audio and video of the body, so that they can be
+    // downloaded.
+    let is_listed = |part: &MessagePart<'_>| part.is_attachment() || (!part.is_text() && (part.in_text_body() || part.in_html_body()));
     let attachments = msg
-        .attachments()
+        .root()
+        .parts()
+        .filter(is_listed)
         .map(|part| ExtractedAttachment {
             bytes: part.decoded().into_owned(),
             filename: part.attachment_name().map(str::to_string),
@@ -144,7 +153,7 @@ fn address_list(addr: Option<mail_parser::AddressList<'_>>) -> Vec<NamedAddress>
         .collect()
 }
 
-pub(crate) fn content_type_string(part: &mail_parser::MessagePart<'_>) -> String {
+pub(crate) fn content_type_string(part: &MessagePart<'_>) -> String {
     part.content_type().map_or_else(
         || "application/octet-stream".to_string(),
         |ct| match ct.subtype() {
@@ -165,25 +174,19 @@ fn mail_dt_to_chrono(dt: &mail_parser::DateTime) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(dt.to_timestamp(), 0)
 }
 
-/// Snippet: prefer text/plain body, else tag-stripped HTML; collapse whitespace
-/// and take the first 200 chars on a char boundary.
+/// The start of the body's text. Later parts are not even decoded.
 fn build_snippet(msg: &mail_parser::Message<'_>) -> String {
-    if let Some(text) = msg.body_text(0) {
-        return normalize_snippet(text.chars());
-    }
-    msg.body_html(0).map(|html| normalize_snippet(without_tags(&html))).unwrap_or_default()
+    let body = Body::new(msg);
+    let texts = body.preview_parts().filter_map(|part| plain_text(&part));
+    normalize_snippet(texts.flat_map(|text| chars_of(text).chain(['\n'])))
 }
 
-/// Minimal HTML-to-text: drop tags. Snippet-only fidelity, no entity table.
-fn without_tags(html: &str) -> impl Iterator<Item = char> {
-    let mut in_tag = false;
-    html.chars().filter(move |c| {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ => return !in_tag,
-        }
-        false
+fn chars_of(text: Cow<'_, str>) -> impl Iterator<Item = char> {
+    let mut start = 0;
+    iter::from_fn(move || {
+        let c = text[start..].chars().next()?;
+        start += c.len_utf8();
+        Some(c)
     })
 }
 
@@ -243,10 +246,91 @@ mod tests {
         assert_eq!(normalize_snippet(endless_text).chars().count(), 200);
     }
 
+    const PHOTO: &str = "Content-Type: image/png; name=a.png\nContent-Transfer-Encoding: base64\n\nYWJj";
+    const TEXT: &str = "Content-Type: text/plain\n\n";
+    const HTML: &str = "Content-Type: text/html\n\n";
+
+    fn multipart(subtype: &str, parts: &[String]) -> String {
+        // Different for each multipart in the tests below.
+        let boundary = format!("{subtype}{}", parts.concat().len());
+        let parts = parts.join(&format!("\n--{boundary}\n"));
+        format!("Content-Type: multipart/{subtype}; boundary={boundary}\n\n--{boundary}\n{parts}\n--{boundary}--\n")
+    }
+
+    fn parse(body: &str) -> ParsedEml {
+        parse_eml(hash(), format!("From: a@example.com\n{body}").as_bytes()).unwrap()
+    }
+
     #[test]
-    fn tags_are_dropped() {
-        let text = |html| without_tags(html).collect::<String>();
-        assert_eq!(text("a<b>é</b> > <<i>c>d<e"), "aé  cd");
+    fn snippet_has_the_text_of_all_parts_in_one_version() {
+        let text = |text: &str| format!("{TEXT}{text}");
+        let html = |text: &str| format!("{HTML}<p>{text}</p>");
+        let photo = || PHOTO.to_string();
+        let mixed = |parts: &[String]| multipart("mixed", parts);
+        let alternative = |parts: &[String]| multipart("alternative", parts);
+        for (body, expected) in [
+            (mixed(&[photo(), text("a")]), "a"),
+            (mixed(&[text(" \n"), text("a")]), "a"),
+            (mixed(&[text("a"), photo(), html("b"), text("c")]), "a b c"),
+            (
+                mixed(&[text(&"é".repeat(150)), text(&"b".repeat(150))]),
+                &format!("{} {}", "é".repeat(150), "b".repeat(49)),
+            ),
+            (alternative(&[text("a"), html("b")]), "a"),
+            (alternative(&[text(" "), html("b")]), "b"),
+            (alternative(&[text("a"), mixed(&[html("b"), text("c")])]), "a"),
+            (
+                mixed(&[alternative(&[text("a"), html("b")]), alternative(&[text(""), html("c")]), text("d")]),
+                "a c d",
+            ),
+            (photo(), ""),
+        ] {
+            assert_eq!(parse(&body).snippet, expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn images_audio_and_video_of_the_body_are_attachments() {
+        let named = |headers: &str| format!("{headers}\nContent-Transfer-Encoding: base64\n\nYWJj");
+        let body = multipart(
+            "mixed",
+            &[
+                PHOTO.into(),
+                format!("{TEXT}a"),
+                named("Content-Type: video/mp4\nContent-Disposition: inline; filename=b.mp4\nContent-ID: <b>"),
+                named("Content-Type: application/pdf; name=c.pdf"),
+                // In only one version, where `mail-parser` lists it by itself.
+                multipart(
+                    "alternative",
+                    &[
+                        format!("{TEXT}b"),
+                        multipart("related", &[format!("{HTML}b"), named("Content-Type: image/gif")]),
+                    ],
+                ),
+                multipart("alternative", &[format!("{TEXT}b"), named("Content-Type: image/webp")]),
+                named("Content-Type: audio/mpeg"),
+            ],
+        );
+
+        let attachments = parse(&body).attachments;
+
+        assert!(attachments.iter().all(|attachment| attachment.bytes == b"abc"));
+        let listed: Vec<_> = attachments
+            .iter()
+            .map(|a| (a.content_type.as_str(), a.filename.as_deref(), a.content_id.as_deref(), a.is_inline))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("image/png", Some("a.png"), None, false),
+                ("video/mp4", Some("b.mp4"), Some("b"), true),
+                ("application/pdf", Some("c.pdf"), None, false),
+                ("image/gif", None, None, false),
+                ("image/webp", None, None, false),
+                ("audio/mpeg", None, None, false),
+            ]
+        );
+        assert_eq!(parse(PHOTO).attachments.len(), 1);
     }
 
     #[test]

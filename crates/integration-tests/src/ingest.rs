@@ -437,6 +437,57 @@ async fn idempotent_reingest() {
     let _ = handle.await;
 }
 
+/// A photo between the text of a message is stored like any attachment, and
+/// only once if the message is processed again.
+#[tokio::test]
+async fn photo_of_the_body_is_recorded_once() {
+    const RAW: &[u8] = b"From: a@example.com\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nbefore\r\n\
+        --b\r\nContent-Type: image/png; name=a.png\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nafter\r\n--b--\r\n";
+    let ctx = setup_fs().await;
+    let user = make_user(&ctx).await;
+    let account_id = make_account(&ctx, user.id).await;
+    let folder = make_folder(&ctx, account_id, "INBOX", Some(SpecialUse::Inbox)).await;
+    let handle = run_core(&ctx);
+
+    for uid in [1, 2] {
+        ctx.services
+            .ingest_service
+            .ingest_raw(IngestRequest {
+                account_id,
+                folder_id: folder.id,
+                uid,
+                uidvalidity: 1000,
+                internal_date: Utc::now(),
+                flags: MessageFlags::default(),
+                raw_bytes: Bytes::from_static(RAW),
+            })
+            .await
+            .unwrap();
+        wait_for_jobs_drained(&ctx.repos).await;
+    }
+
+    let messages = list_messages(&ctx.repos, account_id).await;
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].has_attachments);
+    assert_eq!(messages[0].attachment_count, 1);
+    assert_eq!(messages[0].snippet, "before after");
+    let attachments = list_attachments(&ctx.repos, messages[0].id).await;
+    assert_eq!(attachments.len(), 1);
+    assert_eq!((attachments[0].size_bytes, attachments[0].content_hash), (3, ContentHash::compute(b"abc")));
+    let bytes = ctx
+        .services
+        .attachment_storage_service
+        .get(account_id, &attachments[0].content_hash)
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"abc");
+
+    handle.abort();
+    let _ = handle.await;
+}
+
 /// A message with no `From:` header is recorded with the sentinel address.
 #[tokio::test]
 async fn missing_from_uses_sentinel() {
