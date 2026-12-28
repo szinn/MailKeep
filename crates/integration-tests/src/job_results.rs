@@ -247,10 +247,6 @@ impl Repository for TestRepository {
     async fn close(&self) -> Result<(), Error> {
         self.inner.close().await
     }
-
-    async fn ping(&self) -> Result<(), Error> {
-        self.inner.ping().await
-    }
 }
 
 #[async_trait::async_trait]

@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod error;
 pub mod event;
 pub mod folder;
+pub mod health;
 pub mod imap;
 pub mod ingest;
 pub mod jobs;

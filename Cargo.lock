@@ -4680,6 +4680,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "mk-core",
+ "rand 0.10.5",
  "sea-orm",
  "sea-orm-migration",
  "serde",

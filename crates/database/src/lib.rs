@@ -33,9 +33,11 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 pub mod error;
 
 pub use error::*;
+pub use health::create_database_health_service;
 
 mod adapters;
 mod entities;
+mod health;
 mod migrations;
 mod repository;
 mod transaction;
