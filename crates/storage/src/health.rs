@@ -30,6 +30,7 @@ impl StorageHealthService for FilesystemStorageHealth {
 
     async fn check(&self) -> Result<(), Error> {
         let roots = [self.data_dir.join(RAW_DIR), self.data_dir.join(ATTACHMENTS_DIR)];
+        // On NFS this can hang for ever.
         task::spawn_blocking(move || roots.iter().try_for_each(|root| check_root(root)))
             .await
             .map_err(|e| Error::Infrastructure(e.to_string()))?

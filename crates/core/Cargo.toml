@@ -36,7 +36,7 @@ tracing.workspace = true
 [dev-dependencies]
 insta = { workspace = true, features = ["yaml"] }
 mockall = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

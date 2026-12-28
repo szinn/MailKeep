@@ -31,6 +31,7 @@ use crate::{
     crypto::CipherService,
     event::{EventService, create_event_service},
     folder::{FolderService, FolderServiceImpl},
+    health::{DatabaseHealthService, HealthService, HealthServiceImpl, HealthSubsystem, StorageHealthService},
     imap::{ImapAccountService, ImapPortFactory, create_imap_account_service},
     ingest::{IngestService, create_ingest_service},
     jobs::{JobService, JobServiceExt, create_job_service, create_job_worker_subsystem},
@@ -57,6 +58,8 @@ pub struct ExternalServices {
     pub(crate) cipher_service: Arc<dyn CipherService>,
     pub(crate) raw_storage_service: Arc<dyn RawStorageService>,
     pub(crate) attachment_storage_service: Arc<dyn AttachmentStorageService>,
+    pub(crate) database_health_service: Arc<dyn DatabaseHealthService>,
+    pub(crate) storage_health_service: Arc<dyn StorageHealthService>,
     pub(crate) search_service: Arc<dyn SearchService>,
     pub(crate) job_concurrency: usize,
     pub(crate) imap_port_factory: ImapPortFactory,
@@ -79,8 +82,11 @@ pub struct CoreServices {
     pub job_service: Arc<dyn JobService>,
     pub stats_service: Arc<dyn StatsService>,
     pub unreadable_message_service: Arc<dyn UnreadableMessageService>,
+    pub health_service: Arc<dyn HealthService>,
     pub repository_service: Arc<RepositoryService>,
     pub job_concurrency: usize,
+    /// The same as `health_service`, for [`CoreSubsystem`].
+    pub(crate) monitored_health: Arc<HealthServiceImpl>,
     pub(crate) wake_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -91,6 +97,8 @@ impl CoreServices {
             cipher_service,
             raw_storage_service,
             attachment_storage_service,
+            database_health_service,
+            storage_health_service,
             search_service,
             job_concurrency,
             imap_port_factory,
@@ -98,6 +106,7 @@ impl CoreServices {
 
         let event_service = create_event_service();
         let (job_service, wake_notify) = create_job_service(repository_service.clone());
+        let monitored_health = Arc::new(HealthServiceImpl::new(database_health_service, storage_health_service));
 
         let folder_service: Arc<dyn FolderService> = Arc::new(FolderServiceImpl::new(repository_service.clone()));
         let message_service: Arc<dyn MessageService> = Arc::new(MessageServiceImpl::new(repository_service.clone()));
@@ -136,8 +145,10 @@ impl CoreServices {
             job_service,
             stats_service,
             unreadable_message_service,
+            health_service: monitored_health.clone(),
             repository_service,
             job_concurrency,
+            monitored_health,
             wake_notify,
         }
     }
@@ -179,8 +190,10 @@ impl IntoSubsystem<Error> for CoreSubsystem {
         tracing::info!("CoreSubsystem starting...");
 
         let jobs = create_job_worker_subsystem(&self.core, self.job_retry_pause);
+        let health = HealthSubsystem::new(self.core.monitored_health.clone());
 
         subsys.start(SubsystemBuilder::new("Jobs", jobs.into_subsystem()));
+        subsys.start(SubsystemBuilder::new("Health", health.into_subsystem()));
 
         tracing::info!("CoreSubsystem started");
 

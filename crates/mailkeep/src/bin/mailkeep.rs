@@ -53,7 +53,7 @@ async fn cmd_server(config: mailkeep::config::Config) -> anyhow::Result<()> {
     use anyhow::Context;
     use mailkeep::{config::database_url, storage::open_storage};
     use mk_core::{ExternalServicesBuilder, create_core_subsystem, create_services};
-    use mk_database::{create_repository_service, open_database};
+    use mk_database::{create_database_health_service, create_repository_service, open_database};
     use mk_frontend::server::create_frontend_subsystem;
     use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle, Toplevel};
 
@@ -64,6 +64,7 @@ async fn cmd_server(config: mailkeep::config::Config) -> anyhow::Result<()> {
     let database = open_database(&database_url(&config.metadata_path))
         .await
         .context("Couldn't create database connection")?;
+    let database_health_service = create_database_health_service(&database).await.context("Couldn't create database connection")?;
     let repository_service = create_repository_service(database).await.context("Couldn't create database connection")?;
 
     let cipher_service = mk_core::crypto::create_cipher_service(&config.encryption_secret);
@@ -80,6 +81,8 @@ async fn cmd_server(config: mailkeep::config::Config) -> anyhow::Result<()> {
         .cipher_service(cipher_service)
         .raw_storage_service(storage_service.raw_storage_service)
         .attachment_storage_service(storage_service.attachment_storage_service)
+        .database_health_service(database_health_service)
+        .storage_health_service(storage_service.storage_health_service)
         .search_service(search_service)
         .imap_port_factory(mk_imap::create_imap_port_factory(Duration::from_secs(config.imap_poll_interval_secs)))
         .job_concurrency(config.job_concurrency)

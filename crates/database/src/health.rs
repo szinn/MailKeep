@@ -83,6 +83,7 @@ impl DatabaseHealthService for DatabaseHealth {
         let Some(folder) = self.folder.clone() else {
             return Ok(());
         };
+        // On NFS this can hang for ever.
         task::spawn_blocking(move || write_test_file(&folder, write_synced).map_err(|e| Error::Infrastructure(format!("{}: {e}", folder.display()))))
             .await
             .map_err(|e| Error::Infrastructure(e.to_string()))?

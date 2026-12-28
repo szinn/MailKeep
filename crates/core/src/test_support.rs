@@ -7,6 +7,7 @@ use crate::{
     account::AccountId,
     crypto::{CipherService, create_cipher_service},
     folder::FolderService,
+    health::{DatabaseHealthService, StorageHealthService},
     imap::{ImapConnectionParams, ImapCredentials, ImapPort, ImapServerConfig, RemoteFolder, SyncStatus},
     ingest::IngestService,
     message::MessageService,
@@ -80,6 +81,39 @@ impl SearchService for NopSearchService {
     }
 }
 
+/// Nop health checks: everything works.
+struct NopHealth;
+
+#[async_trait]
+impl DatabaseHealthService for NopHealth {
+    fn location(&self) -> Option<String> {
+        None
+    }
+
+    async fn check_read(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn check_write(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn check_folder(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StorageHealthService for NopHealth {
+    fn location(&self) -> String {
+        String::new()
+    }
+
+    async fn check(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 /// Nop `ImapPort` — every method returns `Error::Unimplemented`. For tests that
 /// construct `CoreServices` but never exercise IMAP.
 struct NopImapPort;
@@ -125,6 +159,8 @@ pub fn default_external_services_builder() -> ExternalServicesBuilder {
         .cipher_service(test_cipher_service())
         .raw_storage_service(Arc::new(NopRawStorage) as Arc<dyn RawStorageService>)
         .attachment_storage_service(Arc::new(NopAttachmentStorage) as Arc<dyn AttachmentStorageService>)
+        .database_health_service(Arc::new(NopHealth) as Arc<dyn DatabaseHealthService>)
+        .storage_health_service(Arc::new(NopHealth) as Arc<dyn StorageHealthService>)
         .search_service(Arc::new(NopSearchService) as Arc<dyn SearchService>)
         .job_concurrency(1)
         .imap_port_factory(Box::new(

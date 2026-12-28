@@ -145,6 +145,7 @@ mod tests {
     use crate::{
         CoreServices, ExternalServicesBuilder, RepositoryError,
         account::{repository::MockAccountRepository, testing::recorded_job},
+        health::{MockDatabaseHealthService, MockStorageHealthService},
         imap::{ImapCredentials, ImapPort, ImapServerConfig, MockImapPort, RemoteFolder, SyncStatus},
         jobs::repository::MockJobRepository,
         repository::testing::{MockTransaction, default_repository_service_builder},
@@ -510,6 +511,8 @@ mod tests {
             .cipher_service(crate::crypto::create_cipher_service("cleanup-test-secret"))
             .raw_storage_service(Arc::new(raw))
             .attachment_storage_service(Arc::new(attachments))
+            .database_health_service(Arc::new(MockDatabaseHealthService::new()))
+            .storage_health_service(Arc::new(MockStorageHealthService::new()))
             .search_service(Arc::new(search))
             .job_concurrency(1)
             .imap_port_factory(Box::new(move |_, _, _, _| Arc::new(port) as Arc<dyn ImapPort>))
