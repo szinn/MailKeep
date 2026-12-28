@@ -20,8 +20,9 @@ use tantivy::{
 ///
 /// Version 2 has the same layout as version 1. It was raised to rebuild once on
 /// upgrade, dropping the entries that earlier releases left behind for deleted
-/// users.
-pub const SCHEMA_VERSION: u32 = 2;
+/// users. Version 3 has the same layout too, and was raised to index the text
+/// parts that earlier releases left out.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Name of the registered English-stemming analyzer used by the stemmed TEXT
 /// fields. The same name must be registered on the index's tokenizer manager

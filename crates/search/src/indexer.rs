@@ -33,10 +33,16 @@
 //! [`SearchIndex::write`], which is fully synchronous: no lock is held across
 //! an `.await`, and a failed write leaves a working writer or none.
 
-use std::{borrow::Cow, collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    iter,
+    sync::Arc,
+    time::Duration,
+};
 
 use chrono::Utc;
-use mail_parser::MessageParser;
+use mail_parser::{MessageParser, MessagePart, PartKind, PartRole, decoders::html::html_to_text};
 use mk_core::{
     Error,
     message::{Message, MessageId},
@@ -427,8 +433,9 @@ impl IntoSubsystem<Error> for SearchSubsystem {
     }
 }
 
-/// Extract the searchable text body from raw `.eml` bytes: prefer `text/plain`,
-/// fall back to tag-stripped `text/html`.
+/// Extract the searchable text from raw `.eml` bytes: all text parts of the
+/// body, and the HTML where there is no other text version of it. A text that
+/// is in both can be found twice, but none is missing.
 ///
 /// Returns `Some(body)` when the message parses — the body is an empty string
 /// when it parses but has no text part, which is a valid (searchable) document.
@@ -436,50 +443,67 @@ impl IntoSubsystem<Error> for SearchSubsystem {
 /// the caller marks as indexed without a document.
 fn extract_body(raw: &[u8]) -> Option<String> {
     let msg = MessageParser::default().parse(raw)?;
-    Some(
-        msg.body_text(0)
-            .map(Cow::into_owned)
-            .or_else(|| msg.body_html(0).map(|h| html_to_text(&h)))
-            .unwrap_or_default(),
-    )
-}
+    let mut body = String::new();
+    let mut add = |part: &MessagePart<'_>| {
+        let Some(text) = part.text() else { return false };
+        let text = if is_html(part) { Cow::Owned(html_to_text(&text)) } else { text };
+        let has_text = !text.trim().is_empty();
+        if has_text {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(&text);
+        }
+        has_text
+    };
 
-/// Minimal HTML-to-text for the searchable body: drop tags, and drop the
-/// *content* of `<script>` and `<style>` elements so JS/CSS text never pollutes
-/// the index. Snippet-level fidelity only — no HTML entity decoding, matching
-/// the parser crate's snippet path.
-fn html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
-        let tag = &rest[lt..];
-        // A script or style element is skipped up to its closing tag. Any other
-        // tag is dropped alone, keeping the text around it.
-        let last_tag = if starts_with_any_case(tag, "<script") {
-            find_any_case(tag, "</script")
-        } else if starts_with_any_case(tag, "<style") {
-            find_any_case(tag, "</style")
-        } else {
-            Some(0)
-        };
-        let Some(end) = last_tag.and_then(|start| Some(start + tag[start..].find('>')?)) else {
-            return out; // unterminated: drop the remainder
-        };
-        rest = &tag[end + 1..];
+    let mut only_html = Vec::new();
+    // How many plain texts there are inside of each multipart.
+    let mut texts_inside = HashMap::<_, usize>::new();
+    for part in msg.root().parts().filter(MessagePart::is_text) {
+        if part.in_text_body() {
+            if add(&part) && !is_html(&part) {
+                for multipart in multiparts_around(&part) {
+                    *texts_inside.entry(multipart.id()).or_default() += 1;
+                }
+            }
+        } else if part.in_html_body() {
+            only_html.push(part);
+        } else if part.role() == PartRole::Dropped || is_html_after_images(&part) {
+            add(&part);
+        }
     }
-    out.push_str(rest);
-    out
+    let texts = |part: MessagePart<'_>| texts_inside.get(&part.id()).copied().unwrap_or_default();
+    for part in only_html {
+        let branches = iter::once(part).chain(multiparts_around(&part));
+        let has_text_version = multiparts_around(&part)
+            .zip(branches)
+            .any(|(multipart, branch)| multipart.is_content_type("multipart", "alternative") && texts(multipart) > texts(branch));
+        if !has_text_version {
+            add(&part);
+        }
+    }
+    Some(body)
 }
 
-/// `str::starts_with`, ignoring ASCII case.
-fn starts_with_any_case(text: &str, start: &str) -> bool {
-    text.as_bytes().get(..start.len()).is_some_and(|s| s.eq_ignore_ascii_case(start.as_bytes()))
+fn is_html(part: &MessagePart<'_>) -> bool {
+    matches!(part.kind(), PartKind::Html)
 }
 
-/// `str::find`, ignoring ASCII case.
-fn find_any_case(text: &str, wanted: &str) -> Option<usize> {
-    text.as_bytes().windows(wanted.len()).position(|s| s.eq_ignore_ascii_case(wanted.as_bytes()))
+/// The multiparts that a part is in, from the inside out.
+fn multiparts_around<'m>(part: &MessagePart<'m>) -> impl Iterator<Item = MessagePart<'m>> + use<'m> {
+    iter::successors(part.parent(), MessagePart::parent)
+}
+
+/// Whether this is HTML that comes after its images in a `multipart/related`,
+/// of which `mail-parser` takes only the first part for the body.
+fn is_html_after_images(part: &MessagePart<'_>) -> bool {
+    let is_attached = part.content_disposition().is_some_and(|disposition| disposition.is_attachment());
+    let first = part
+        .parent()
+        .filter(|parent| parent.is_content_type("multipart", "related"))
+        .and_then(|parent| parent.children().next());
+    is_html(part) && !is_attached && first.is_some_and(|first| !first.is_text())
 }
 
 /// Map an index-management failure to a core error.
@@ -490,7 +514,7 @@ fn index_error(e: &crate::SearchIndexError) -> Error {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{BTreeMap, HashMap},
+        collections::BTreeMap,
         fmt::Write as _,
         sync::{
             Mutex,
@@ -958,45 +982,90 @@ mod tests {
         assert_eq!(count_body_hits(&fx.index, fields.body, "widget"), total, "all {total} docs are searchable");
     }
 
-    #[test]
-    fn html_to_text_drops_tags_and_script_style_content() {
-        let out = html_to_text("<style>.a{color:crimson}</style><p>Visible body</p><script>var secrettoken = 1;</script>");
-        assert!(out.contains("Visible body"), "visible text is kept: {out:?}");
-        assert!(!out.contains("secrettoken"), "script content must be dropped: {out:?}");
-        assert!(!out.contains("crimson"), "style content must be dropped: {out:?}");
+    fn part(content_type: &str, content: &str) -> String {
+        format!("Content-Type: {content_type}\n\n{content}")
+    }
+
+    fn multipart(subtype: &str, parts: &[String]) -> String {
+        // Different for each multipart in the tests below.
+        let boundary = format!("{subtype}{}", parts.concat().len());
+        let parts = parts.join(&format!("\n--{boundary}\n"));
+        format!("Content-Type: multipart/{subtype}; boundary={boundary}\n\n--{boundary}\n{parts}\n--{boundary}--\n")
+    }
+
+    fn body_of(message: &str) -> String {
+        extract_body(format!("From: a@example.com\n{message}").as_bytes()).unwrap()
     }
 
     #[test]
-    fn html_to_text_of_unusual_html() {
-        for (html, expected) in [
-            ("", ""),
-            ("a > b", "a > b"),
-            ("é<b\u{130}>日本</B>語", "é日本語"),
-            ("a<b", "a"),
-            ("a<", "a"),
-            ("a<b <i>c</i>d", "acd"),
-            ("a<ScRiPt x='>'>b<b>c</b></sCrIpT >d", "ad"),
-            ("a<STYLE>é</style\n>b<style/>c</style>d", "abd"),
-            ("a<script>b</style>c", "a"),
-            ("a<script>b</script", "a"),
-            ("a<scripted>b</script>c", "ac"),
-            ("a<styl>b</style>c", "abc"),
-            ("a< script>b</script>c", "abc"),
+    fn body_has_the_text_of_all_parts() {
+        let text = |text: &str| part("text/plain", text);
+        let html = |text: &str| part("text/html", &format!("<p>{text}</p><script>code</script>"));
+        let image = || part("image/png", "png");
+        let mixed = |parts: &[String]| multipart("mixed", parts);
+        let alternative = |parts: &[String]| multipart("alternative", parts);
+        let related = |parts: &[String]| multipart("related", parts);
+        let attached = |part: String| part.replacen('\n', "\nContent-Disposition: attachment\n", 1);
+        for (message, expected) in [
+            (text("a"), "a"),
+            (html("a"), "a"),
+            (html("a</p><p>b &amp; c"), "a b & c"),
+            (image(), ""),
+            (mixed(&[text("a"), image(), text("b"), html("c"), text("d")]), "a b c d"),
+            (mixed(&[image(), text("a")]), "a"),
+            (mixed(&[text(" "), text("a")]), "a"),
+            (mixed(&[text("a"), attached(text("b")), attached(html("c"))]), "a"),
+            // The HTML only if there is no text.
+            (alternative(&[text("a"), html("b")]), "a"),
+            (alternative(&[text("a"), mixed(&[html("b"), image(), html("c")])]), "a"),
+            (alternative(&[text(" "), html("a")]), "a"),
+            (mixed(&[alternative(&[text(""), html("b")]), text("a")]), "a b"),
+            (alternative(&[text("a"), image()]), "a"),
+            // "b" is next to the text, not another version of it.
+            (alternative(&[mixed(&[mixed(&[text("a")]), html("b")])]), "a b"),
+            // `mail-parser` leaves these out of both lists.
+            (alternative(&[text("a"), mixed(&[html("b"), text("c")])]), "a c"),
+            (alternative(&[text("a"), mixed(&[text("b"), html("c")])]), "a b c"),
+            // It takes only the first part of these.
+            (mixed(&[related(&[image(), html("a")]), text("b")]), "a b"),
+            (related(&[image(), attached(html("a"))]), ""),
+            (related(&[html("a"), html("b")]), "a"),
         ] {
-            assert_eq!(html_to_text(html), expected, "{html}");
+            let body = body_of(&message);
+            assert_eq!(body.split_whitespace().collect::<Vec<_>>().join(" "), expected, "{message}");
         }
     }
 
-    /// Takes minutes if each tag makes it go through the rest of the text.
     #[test]
-    fn html_to_text_is_fast_with_many_tags() {
-        for (part, text) in [("<b>x", "x"), ("<script>y</script>x", "x"), ("<x", "")] {
-            let count = 4 * 1024 * 1024 / part.len();
-            let html = part.repeat(count);
-            let started = std::time::Instant::now();
-            assert!(html_to_text(&html) == text.repeat(count), "{part}");
-            assert!(started.elapsed() < Duration::from_secs(5), "{part}: {:?}", started.elapsed());
+    fn body_of_very_many_parts_is_complete() {
+        for version in ["text/plain", "text/html"] {
+            let parts: Vec<_> = (0..9_000).map(|i| part(version, &format!("word{i}"))).collect();
+            let body = body_of(&multipart("mixed", &parts));
+            assert_eq!(body.split_whitespace().count(), parts.len());
+            assert!(body.trim_end().ends_with("word8999"));
         }
+    }
+
+    #[tokio::test]
+    async fn last_part_and_text_after_an_image_are_searchable() {
+        let fx = fixture().await;
+        let user = make_user(&fx.repo, "alice", "alice@example.com").await;
+        let account = make_account(&fx.repo, user, "Primary").await;
+        let body = multipart(
+            "mixed",
+            &[
+                part("image/png", "png"),
+                part("text/plain", "walrus"),
+                part("image/png", "png"),
+                part("text/plain", "ostrich"),
+            ],
+        );
+        let raw = format!("From: alice@example.com\n{body}").into_bytes();
+        fx.storage.put(account, &raw);
+        seed_message(&fx.repo, account, "photos", &raw).await;
+
+        assert_eq!(fx.subsystem.drain_once().await.unwrap(), 1);
+        assert_eq!((hits(&fx, "walrus"), hits(&fx, "ostrich")), (1, 1));
     }
 
     #[tokio::test]

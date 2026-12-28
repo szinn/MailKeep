@@ -478,8 +478,8 @@ async fn upgrading_rebuilds_the_index_without_deleted_users_mail() {
     stack.services.user_service.delete_user(stack.admin, alice).await.unwrap();
     assert_eq!(stack.indexed(), 3);
 
-    // Version 1 is what earlier releases wrote.
-    std::fs::write(stack.dir.path().join("index").join("schema_version"), "1").unwrap();
+    // Version 2 is what earlier releases wrote.
+    std::fs::write(stack.dir.path().join("index").join("schema_version"), "2").unwrap();
     stack.indexer.reindex_to_idle().await.unwrap();
 
     assert_eq!(stack.indexed(), 2, "only Bob's messages are left in the index");
