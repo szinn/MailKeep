@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 
 use crate::{
     Route,
-    routes::landing_page::{LoginOutcome, get_sso_config, perform_login},
+    routes::landing_page::{LoginOutcome, SsoConfig, get_sso_config, perform_login},
 };
 
 /// The credentials of a user who must change their password, kept to prove the
@@ -28,8 +28,8 @@ pub(crate) fn LoginForm(on_must_change: EventHandler<TemporaryCredentials>, #[pr
         });
     });
 
-    let sso_button_label: Option<String> = match sso_config() {
-        Some(Ok(label)) => label,
+    let sso_button: Option<SsoConfig> = match sso_config() {
+        Some(Ok(config)) => config,
         _ => None,
     };
 
@@ -125,10 +125,10 @@ pub(crate) fn LoginForm(on_must_change: EventHandler<TemporaryCredentials>, #[pr
                     disabled: loading,
                     if loading() { "Signing in…" } else { "Login" }
                 }
-                if let Some(label) = sso_button_label {
+                if let Some(SsoConfig { label, start_url }) = sso_button {
                     div { class: "mt-3 pt-3 border-t border-gray-200 dark:border-slate-700",
                         a {
-                            href: "/auth/oidc/start",
+                            href: start_url,
                             class: "block w-full py-2 px-4 text-center border border-gray-300 dark:border-slate-600 text-gray-700 dark:text-slate-300 font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-slate-700 transition-colors",
                             "{label}"
                         }

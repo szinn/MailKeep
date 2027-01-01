@@ -20,21 +20,32 @@ use crate::{
 /// Refusal for credentials that don't work, whatever the reason.
 const INVALID_LOGIN: &str = "Invalid username or password";
 
-/// Returns the SSO sign-in button label, or `None` if SSO is not configured
-/// or is currently unavailable (e.g. the IdP is unreachable). Attempts OIDC
-/// discovery on demand via [`OidcClientCell::ensure_client`] if it hasn't
-/// succeeded yet, so a recovered IdP is picked up on the next login-page
-/// load without restarting the server.
+/// What the login form needs to show the SSO button.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SsoConfig {
+    pub(crate) label: String,
+    /// The button's address.
+    pub(crate) start_url: String,
+}
+
+/// Returns the SSO sign-in button's label and address, or `None` if SSO is not
+/// configured or is currently unavailable (e.g. the IdP is unreachable).
+/// Attempts OIDC discovery on demand via [`OidcClientCell::ensure_client`] if
+/// it hasn't succeeded yet, so a recovered IdP is picked up on the next
+/// login-page load without restarting the server.
 #[get(
     "/api/v1/sso/config",
     oidc_cell: Option<axum::Extension<Arc<OidcClientCell>>>,
 )]
-pub(crate) async fn get_sso_config() -> Result<Option<String>, ServerFnError> {
+pub(crate) async fn get_sso_config() -> Result<Option<SsoConfig>, ServerFnError> {
     let Some(axum::Extension(cell)) = oidc_cell else {
         return Ok(None);
     };
     if cell.ensure_client().await.is_some() {
-        Ok(Some(cell.config().button_label().to_owned()))
+        Ok(Some(SsoConfig {
+            label: cell.config().button_label().to_owned(),
+            start_url: cell.start_url(),
+        }))
     } else {
         Ok(None)
     }
@@ -276,6 +287,39 @@ fn ChangeInitialPasswordForm(credentials: TemporaryCredentials, on_done: EventHa
                 },
                 if saving() { "Saving…" } else { "Set password" }
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::http::Method;
+    use serde_json::json;
+
+    use crate::server::{
+        fake_provider::FakeProvider,
+        test_app::{FakeDb, TestApp, body_text},
+    };
+
+    async fn get(app: &TestApp, path: &str) -> String {
+        body_text(app.request(Method::GET, path, None, json!({})).await.into_body()).await
+    }
+
+    #[tokio::test]
+    async fn sso_button_links_to_the_base_url() {
+        let provider = FakeProvider::healthy("").await;
+
+        for base_url in ["https://mailkeep.example.com", "https://mailkeep.example.com/"] {
+            let app = TestApp::start_with_sso(&Arc::new(FakeDb::default()), base_url, &provider).await;
+
+            let config: serde_json::Value = serde_json::from_str(&get(&app, "/api/v1/sso/config").await).unwrap();
+            let page = get(&app, "/login").await;
+
+            let start_url = "https://mailkeep.example.com/auth/oidc/start";
+            assert_eq!(config, json!({ "label": "Sign in with SSO", "start_url": start_url }), "{base_url}");
+            assert!(page.contains(&format!("href=\"{start_url}\"")), "{base_url}: {page}");
         }
     }
 }

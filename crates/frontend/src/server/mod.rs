@@ -20,8 +20,14 @@ use tower_http::{
 
 use crate::{FrontendConfig, MailKeepFrontend, OidcConfig};
 
+#[cfg(test)]
+pub(crate) mod captured_log;
+#[cfg(test)]
+pub(crate) mod fake_provider;
 pub(crate) mod oidc;
 pub(crate) mod session_pool;
+#[cfg(test)]
+pub(crate) mod test_app;
 
 pub(crate) use oidc::OidcClientCell;
 pub(crate) use session_pool::{AuthSession, BackendSessionPool, change_password_and_end_sessions, clear_sso_and_end_sessions, delete_user_and_end_sessions};

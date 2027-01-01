@@ -8,9 +8,14 @@
 //! The OIDC flow needs to round-trip three values across the IdP redirect:
 //! the CSRF state, the nonce, and the PKCE verifier. We store these in an
 //! in-memory map keyed by the CSRF state value (which is also the value the
-//! IdP echoes back in the callback URL). This avoids any dependency on the
-//! axum session cookie surviving the third-party IdP redirect — cookie
-//! behavior across redirects is browser-dependent and proxy-fragile.
+//! IdP echoes back in the callback URL).
+//!
+//! Each entry also holds the ID of the session that started the sign-in, and
+//! only that session can finish it. Otherwise anyone could sign another person
+//! in to their own account by sending them a callback link. So the session
+//! cookie must come back with the callback: it is `SameSite=Lax`, which allows
+//! that, but it belongs to one host name. The IdP always returns to the base
+//! URL, so the sign-in must start there too, and the SSO button links to it.
 //!
 //! Entries expire after `STATE_ENTRY_TTL` and are cleaned up opportunistically
 //! when new entries are inserted.
@@ -127,8 +132,10 @@ type DiscoveredCoreClient = CoreClient<
 >;
 
 /// In-flight OIDC state stored server-side and looked up by CSRF state value.
-#[derive(Debug)]
+/// No `Debug`, so that the session ID can't be logged.
 struct StateEntry {
+    /// The session that started the sign-in.
+    session_id: String,
     nonce: String,
     pkce_verifier: String,
     created_at: Instant,
@@ -201,13 +208,14 @@ impl OidcClient {
 
     /// Stores the in-flight state for an OIDC flow keyed by the CSRF state
     /// value. Also opportunistically purges expired entries.
-    fn store_state(&self, state: String, nonce: String, pkce_verifier: String) {
+    fn store_state(&self, state: String, session_id: String, nonce: String, pkce_verifier: String) {
         let now = Instant::now();
         let mut store = self.state_store.lock().expect("state_store mutex poisoned");
         store.retain(|_, entry| now.duration_since(entry.created_at) < STATE_ENTRY_TTL);
         store.insert(
             state,
             StateEntry {
+                session_id,
                 nonce,
                 pkce_verifier,
                 created_at: now,
@@ -311,6 +319,12 @@ impl OidcClientCell {
         &self.config
     }
 
+    /// Where a sign-in starts. Always at the base URL, because the IdP returns
+    /// there and the session cookie belongs to one host name.
+    pub(crate) fn start_url(&self) -> String {
+        format!("{}/auth/oidc/start", self.base_url.trim_end_matches('/'))
+    }
+
     /// Returns the cached client, or attempts discovery if there is none yet
     /// (or the last attempt failed and the cooldown has elapsed). Holding
     /// the lock across the discovery `.await` serializes concurrent callers
@@ -349,12 +363,13 @@ pub(crate) fn oidc_router() -> Router {
 }
 
 /// Initiates the OIDC authorization code flow. Generates state, nonce, and a
-/// PKCE verifier, stores them in the server-side state store keyed by the
-/// state value, and redirects to the IdP authorization endpoint.
-async fn start_handler(Extension(cell): Extension<Arc<OidcClientCell>>) -> axum::response::Response {
+/// PKCE verifier, stores them with the session ID in the server-side state
+/// store keyed by the state value, and redirects to the IdP authorization
+/// endpoint.
+async fn start_handler(Extension(cell): Extension<Arc<OidcClientCell>>, auth_session: super::AuthSession) -> axum::response::Response {
     tracing::info!("OIDC start: handler entered");
     let Some(client) = cell.ensure_client().await else {
-        return failure_redirect();
+        return failure_redirect(&auth_session);
     };
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
 
@@ -370,16 +385,22 @@ async fn start_handler(Extension(cell): Extension<Arc<OidcClientCell>>) -> axum:
         .set_pkce_challenge(pkce_challenge)
         .url();
 
-    client.store_state(csrf_token.secret().clone(), nonce.secret().clone(), pkce_verifier.secret().clone());
+    client.store_state(
+        csrf_token.secret().clone(),
+        auth_session.session.get_session_id(),
+        nonce.secret().clone(),
+        pkce_verifier.secret().clone(),
+    );
 
     Redirect::to(auth_url.as_str()).into_response()
 }
 
 /// Handles the OIDC callback. Validates state via lookup in the in-flight
-/// state store, exchanges code for tokens, validates the ID token, matches
-/// the `(iss, sub)` identity against a MailKeep user (linking an unlinked
-/// account by email on first SSO login), and creates a session on success.
-/// All failures redirect to `/?login_failed=1` after logging the cause.
+/// state store, checks that this session started the sign-in, exchanges code
+/// for tokens, validates the ID token, matches the `(iss, sub)` identity
+/// against a MailKeep user (linking an unlinked account by email on first SSO
+/// login), and creates a session on success. All failures end in
+/// [`failure_redirect`] after logging the cause.
 #[allow(
     clippy::too_many_lines,
     reason = "OIDC validation flow is sequential — splitting hides the security-sensitive ordering"
@@ -394,20 +415,29 @@ async fn callback_handler(
 
     let Some(client) = cell.ensure_client().await else {
         tracing::error!("OIDC callback: client unavailable");
-        return failure_redirect();
+        return failure_redirect(&auth_session);
     };
 
-    // ── Extract state and look up the in-flight entry ─────────────────────
-    // The lookup IS the CSRF defense: only state values we generated and
-    // stored will succeed. Take-and-remove also prevents replay.
+    // ── Check the state and the session ───────────────────────────────────
+    // The state must be one we created, and this browser's session must be the
+    // one that started the sign-in. Without the second check, someone could
+    // sign another person in to their own account. Taking the entry also
+    // prevents replay.
     let Some(state) = query.state.as_deref() else {
         tracing::error!("OIDC callback: missing state parameter");
-        return failure_redirect();
+        return failure_redirect(&auth_session);
     };
     let Some(entry) = client.take_state(state) else {
         tracing::error!("OIDC callback: state not found in store (expired, replayed, or CSRF attempt)");
-        return failure_redirect();
+        return failure_redirect(&auth_session);
     };
+    if entry.session_id != auth_session.session.get_session_id() {
+        tracing::error!(
+            base_url = %cell.base_url,
+            "OIDC callback: the sign-in was started in another session — check that MailKeep is opened at its base URL"
+        );
+        return failure_redirect(&auth_session);
+    }
     tracing::info!("OIDC callback: state validated");
 
     // ── Handle IdP-side error response ────────────────────────────────────
@@ -417,13 +447,13 @@ async fn callback_handler(
             error_description = query.error_description.as_deref().unwrap_or("(none)"),
             "OIDC callback: IdP returned error"
         );
-        return failure_redirect();
+        return failure_redirect(&auth_session);
     }
 
     // ── Validate code presence ────────────────────────────────────────────
     let Some(code) = query.code.as_deref() else {
         tracing::error!("OIDC callback: missing code parameter");
-        return failure_redirect();
+        return failure_redirect(&auth_session);
     };
 
     // ── Build HTTP client for token exchange ──────────────────────────────
@@ -431,7 +461,7 @@ async fn callback_handler(
         Ok(c) => c,
         Err(e) => {
             tracing::error!(error = %e, "OIDC callback: failed to build HTTP client");
-            return failure_redirect();
+            return failure_redirect(&auth_session);
         }
     };
 
@@ -444,14 +474,14 @@ async fn callback_handler(
         Ok(req) => req,
         Err(e) => {
             tracing::error!(error = %e, "OIDC callback: token endpoint not configured");
-            return failure_redirect();
+            return failure_redirect(&auth_session);
         }
     };
     let token_response = match token_request.set_pkce_verifier(pkce_verifier).request_async(&http_client).await {
         Ok(resp) => resp,
         Err(e) => {
             tracing::error!(error = %error_chain(&e), "OIDC callback: code exchange failed");
-            return failure_redirect();
+            return failure_redirect(&auth_session);
         }
     };
     tracing::info!("OIDC callback: token exchange succeeded");
@@ -463,7 +493,7 @@ async fn callback_handler(
     // nonce.
     let Some(id_token) = token_response.id_token() else {
         tracing::error!("OIDC callback: ID token missing from token response");
-        return failure_redirect();
+        return failure_redirect(&auth_session);
     };
 
     let id_token_verifier = client.client.id_token_verifier();
@@ -472,7 +502,7 @@ async fn callback_handler(
         Ok(c) => c,
         Err(e) => {
             tracing::error!(error = %error_chain(&e), "OIDC callback: ID token validation failed");
-            return failure_redirect();
+            return failure_redirect(&auth_session);
         }
     };
     tracing::info!(
@@ -500,7 +530,7 @@ async fn callback_handler(
 
     let result = core_services.auth_service.resolve_oidc_login(identity.clone(), email.clone()).await;
     let Some(user) = user_for_outcome(result, &identity, email.as_ref()) else {
-        return failure_redirect();
+        return failure_redirect(&auth_session);
     };
 
     // ── Create session ────────────────────────────────────────────────────
@@ -558,87 +588,31 @@ fn user_for_outcome(result: Result<OidcLoginOutcome, Error>, identity: &OidcIden
     }
 }
 
-fn failure_redirect() -> axum::response::Response {
-    Redirect::to("/?login_failed=1").into_response()
+/// Sends the visitor to the sign-in page, which says that the sign-in failed,
+/// or to the home page if they are signed in already.
+fn failure_redirect(auth_session: &super::AuthSession) -> axum::response::Response {
+    let address = if auth_session.is_authenticated() { "/" } else { "/login?login_failed=1" };
+    Redirect::to(address).into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::{Json, http::StatusCode, routing::MethodRouter};
+    use axum::http::StatusCode;
 
     use super::*;
-
-    /// A discovery endpoint and key set served on its own local port.
-    struct FakeProvider {
-        /// `http://127.0.0.1:<port>`, without a trailing slash.
-        base: String,
-        discovery_requests: Arc<AtomicUsize>,
-        key_requests: Arc<AtomicUsize>,
-    }
+    use crate::server::{
+        captured_log::Logs,
+        fake_provider::{FakeProvider, config_for},
+        test_app::{BOB, DAVE, FakeDb, TestApp},
+    };
 
     impl FakeProvider {
-        /// `issuer_path` is appended to the base URL to form the issuer in the
-        /// discovery document. The statuses are those of the two endpoints.
-        async fn start(issuer_path: &str, discovery_status: StatusCode, keys_status: StatusCode) -> Self {
-            let keys = get(move || async move { (keys_status, Json(serde_json::json!({ "keys": [] }))) });
-            Self::start_with_keys(issuer_path, discovery_status, keys).await
-        }
-
-        async fn start_with_keys(issuer_path: &str, discovery_status: StatusCode, keys: MethodRouter) -> Self {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
-            let base = format!("http://{}", listener.local_addr().expect("test server address"));
-            let document = serde_json::json!({
-                "issuer": format!("{base}{issuer_path}"),
-                "authorization_endpoint": format!("{base}/authorize"),
-                "jwks_uri": format!("{base}/keys"),
-                "response_types_supported": ["code"],
-                "subject_types_supported": ["public"],
-                "id_token_signing_alg_values_supported": ["RS256"],
-            });
-            let discovery_requests = Arc::new(AtomicUsize::new(0));
-            let counter = discovery_requests.clone();
-            let key_requests = Arc::new(AtomicUsize::new(0));
-            let key_counter = key_requests.clone();
-            let keys = keys.layer(axum::middleware::map_request(move |request: axum::extract::Request| {
-                key_counter.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(request)
-            }));
-            let router = Router::new()
-                .route(
-                    "/.well-known/openid-configuration",
-                    get(move || async move {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                        (discovery_status, Json(document))
-                    }),
-                )
-                .route("/keys", keys);
-            tokio::spawn(async move { axum::serve(listener, router).await.expect("serve test provider") });
-
-            Self {
-                base,
-                discovery_requests,
-                key_requests,
-            }
-        }
-
-        async fn healthy(issuer_path: &str) -> Self {
-            Self::start(issuer_path, StatusCode::OK, StatusCode::OK).await
-        }
-
         async fn discover(&self, configured_path: &str) -> Result<CoreProviderMetadata, OidcInitError> {
             let issuer = IssuerUrl::new(format!("{}{configured_path}", self.base)).expect("issuer URL");
             let http_client = oidc_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT).expect("HTTP client");
             discover_provider(issuer, &http_client).await
-        }
-
-        fn discovery_requests(&self) -> usize {
-            self.discovery_requests.load(Ordering::SeqCst)
-        }
-
-        fn key_requests(&self) -> usize {
-            self.key_requests.load(Ordering::SeqCst)
         }
     }
 
@@ -682,15 +656,6 @@ mod tests {
 
     /// A limit for requests that are expected to stall.
     const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
-
-    fn config_for(provider_base: &str) -> OidcConfig {
-        OidcConfig {
-            discovery_url: Some(format!("{provider_base}/.well-known/openid-configuration")),
-            client_id: Some("mailkeep".to_string()),
-            client_secret: Some("secret".to_string()),
-            button_label: None,
-        }
-    }
 
     /// Fails the test, rather than hanging it, if `future` never finishes.
     async fn finishes<F: Future>(future: F) -> F::Output {
@@ -881,6 +846,195 @@ mod tests {
         let cell = OidcClientCell::new(config, "http://localhost:8080".to_string());
 
         assert!(cell.ensure_client().await.is_none());
+    }
+
+    // ─── Signing in ──────────────────────────────────────────────────────────
+    // These run through the real session layers, because they decide which
+    // session ID a request has.
+
+    const BASE_URL: &str = "http://localhost:8080";
+    const START: &str = "/auth/oidc/start";
+    const LOGIN_FAILED: &str = "/login?login_failed=1";
+    const SESSION_MISMATCH: &str = "OIDC callback: the sign-in was started in another session — check that MailKeep is opened at its base URL";
+
+    /// Asserts that the log holds neither the IDs in `cookies` nor any value in
+    /// the query of `callback`.
+    fn assert_no_secrets_logged(logs: &[String], cookies: &[&str], callback: &str) {
+        let ids = cookies.iter().map(|cookie| cookie.strip_prefix("session=").unwrap());
+        let (_, query) = callback.split_once('?').unwrap();
+        let values = query.split('&').map(|pair| pair.split_once('=').unwrap().1);
+        for secret in ids.chain(values) {
+            assert!(!logs.iter().any(|line| line.contains(secret)), "the log holds a secret");
+        }
+    }
+
+    /// Follows a callback in a browser that didn't start the sign-in, and
+    /// asserts that it is refused and logged. `starter` is the cookie of the
+    /// browser that did. Returns where the other browser is sent, and its
+    /// cookie.
+    async fn assert_refused_as_another_session(app: &TestApp, provider: &FakeProvider, callback: &str, starter: &str, other: Option<&str>) -> (String, String) {
+        let logs = Logs::default();
+        let guard = tracing::subscriber::set_default(logs.clone());
+        let (location, cookie) = app.redirect(callback, other).await;
+        drop(guard);
+
+        assert_eq!(provider.token_requests(), 0);
+        let logs = logs.0.lock().unwrap();
+        let errors: Vec<_> = logs.iter().filter(|line| line.starts_with("ERROR")).collect();
+        assert_eq!(errors, [&format!("ERROR message={SESSION_MISMATCH} base_url={BASE_URL}")]);
+        assert_no_secrets_logged(&logs, &[starter, &cookie], callback);
+        (location, cookie)
+    }
+
+    #[tokio::test]
+    async fn sso_signs_in_the_browser_that_started_under_a_new_session_id() {
+        let provider = FakeProvider::healthy("").await;
+        let app = TestApp::start_with_sso(&Arc::new(FakeDb::default()), BASE_URL, &provider).await;
+        let (before, user) = app.send("/whoami", None).await;
+        assert_eq!(user, "anonymous");
+        let logs = Logs::default();
+        let guard = tracing::subscriber::set_default(logs.clone());
+
+        let (authorize_url, started) = app.redirect(START, Some(&before)).await;
+        let callback = provider.authorize(&authorize_url, "bob");
+        let (location, after) = app.redirect(&callback, Some(&started)).await;
+        drop(guard);
+
+        assert_eq!(location, "/");
+        assert_eq!(started, before);
+        assert!(after != before, "signing in must change the session ID");
+        assert_eq!(app.whoami(&after).await, "bob");
+        assert_eq!(app.whoami(&before).await, "anonymous");
+        assert_eq!(provider.token_requests(), 1);
+        assert_no_secrets_logged(&logs.0.lock().unwrap(), &[&before, &after], &callback);
+    }
+
+    #[tokio::test]
+    async fn sso_can_start_without_a_cookie() {
+        let provider = FakeProvider::healthy("").await;
+        let app = TestApp::start_with_sso(&Arc::new(FakeDb::default()), BASE_URL, &provider).await;
+
+        let (authorize_url, cookie) = app.redirect(START, None).await;
+        let (location, cookie) = app.redirect(&provider.authorize(&authorize_url, "bob"), Some(&cookie)).await;
+
+        assert_eq!(location, "/");
+        assert_eq!(app.whoami(&cookie).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn sso_can_start_with_an_expired_session() {
+        let provider = FakeProvider::healthy("").await;
+        let db = Arc::new(FakeDb::default());
+        let expired = TestApp::start(&db).await.sign_in(BOB).await;
+        // A second server, so that the session isn't in memory.
+        let app = TestApp::start_with_sso(&db, BASE_URL, &provider).await;
+        db.expire_sessions();
+
+        let (authorize_url, started) = app.redirect(START, Some(&expired)).await;
+        assert_eq!(app.whoami(&started).await, "anonymous");
+        let (location, after) = app.redirect(&provider.authorize(&authorize_url, "bob"), Some(&started)).await;
+
+        assert_eq!(location, "/");
+        assert!(after != expired, "signing in must change the session ID");
+        assert_eq!(app.whoami(&after).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn callback_in_another_browser_is_refused() {
+        let provider = FakeProvider::healthy("").await;
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start_with_sso(&db, BASE_URL, &provider).await;
+        let (visitor, _) = app.send("/whoami", None).await;
+
+        for other in [Some(visitor.as_str()), None] {
+            let (authorize_url, dave) = app.redirect(START, None).await;
+            let callback = provider.authorize(&authorize_url, "dave");
+
+            let (location, cookie) = assert_refused_as_another_session(&app, &provider, &callback, &dave, other).await;
+
+            assert_eq!(location, LOGIN_FAILED);
+            assert_eq!(app.whoami(&cookie).await, "anonymous");
+            assert_eq!(db.session_ids(DAVE), Vec::<String>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_from_another_browser_leaves_a_signed_in_user_as_themselves() {
+        let provider = FakeProvider::healthy("").await;
+        let app = TestApp::start_with_sso(&Arc::new(FakeDb::default()), BASE_URL, &provider).await;
+        let bob = app.sign_in(BOB).await;
+        let (authorize_url, dave) = app.redirect(START, None).await;
+        let callback = provider.authorize(&authorize_url, "dave");
+
+        let (location, cookie) = assert_refused_as_another_session(&app, &provider, &callback, &dave, Some(&bob)).await;
+
+        assert_eq!(location, "/");
+        assert_eq!(cookie, bob);
+        assert_eq!(app.whoami(&bob).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn refused_callback_uses_up_the_sign_in() {
+        let provider = FakeProvider::healthy("").await;
+        let app = TestApp::start_with_sso(&Arc::new(FakeDb::default()), BASE_URL, &provider).await;
+        let (authorize_url, bob) = app.redirect(START, None).await;
+        let callback = provider.authorize(&authorize_url, "bob");
+        assert_refused_as_another_session(&app, &provider, &callback, &bob, None).await;
+
+        let (location, cookie) = app.redirect(&callback, Some(&bob)).await;
+
+        assert_eq!(location, LOGIN_FAILED);
+        assert_eq!(provider.token_requests(), 0);
+        assert_eq!(app.whoami(&cookie).await, "anonymous");
+    }
+
+    /// The session is checked before the provider's answer is looked at.
+    #[tokio::test]
+    async fn provider_error_in_another_browser_is_refused_as_another_session() {
+        let provider = FakeProvider::healthy("").await;
+        let app = TestApp::start_with_sso(&Arc::new(FakeDb::default()), BASE_URL, &provider).await;
+        let (authorize_url, starter) = app.redirect(START, None).await;
+
+        assert_refused_as_another_session(&app, &provider, &provider.deny(&authorize_url), &starter, None).await;
+    }
+
+    // ─── Failed sign-ins ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn failed_start_goes_to_the_sign_in_page_unless_signed_in() {
+        let provider = FakeProvider::start("", StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK).await;
+        let app = TestApp::start_with_sso(&Arc::new(FakeDb::default()), BASE_URL, &provider).await;
+        let bob = app.sign_in(BOB).await;
+
+        assert_eq!(app.redirect(START, None).await.0, LOGIN_FAILED);
+        assert_eq!(app.redirect(START, Some(&bob)).await.0, "/");
+    }
+
+    #[tokio::test]
+    async fn failed_callback_goes_to_the_sign_in_page_unless_signed_in() {
+        let provider = FakeProvider::healthy("").await;
+        let app = TestApp::start_with_sso(&Arc::new(FakeDb::default()), BASE_URL, &provider).await;
+        let bob = app.sign_in(BOB).await;
+
+        for (cookie, expected) in [(None, LOGIN_FAILED), (Some(bob.as_str()), "/")] {
+            let (authorize_url, cookie) = app.redirect(START, cookie).await;
+            let (location, _) = app.redirect(&provider.deny(&authorize_url), Some(&cookie)).await;
+
+            assert_eq!(location, expected);
+        }
+        assert_eq!(app.whoami(&bob).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn sign_in_page_shows_the_message_after_a_failure() {
+        const MESSAGE: &str = "Sign-in failed. Please try again.";
+        let app = TestApp::start(&Arc::new(FakeDb::default())).await;
+
+        let (_, page) = app.send(LOGIN_FAILED, None).await;
+        assert!(page.contains(MESSAGE), "{page}");
+
+        let (_, page) = app.send("/login", None).await;
+        assert!(!page.contains(MESSAGE), "{page}");
     }
 
     // ─── user_for_outcome ────────────────────────────────────────────────────
