@@ -27,14 +27,13 @@ pub(crate) fn parse_account_dir(name: &OsStr) -> Option<AccountId> {
     valid.then_some(id)
 }
 
-/// Whether [`blob_path`] could have named a file `name` in the folder
-/// `<ab>/<cd>`.
-pub(crate) fn is_blob_name(ab: &str, cd: &str, name: &str) -> bool {
-    let Some(hex) = name.strip_suffix(".bin") else {
-        return false;
-    };
+/// The hash for which [`blob_path`] names a file `name` in the folder
+/// `<ab>/<cd>`, if there is one.
+pub(crate) fn parse_blob_name(ab: &str, cd: &str, name: &str) -> Option<ContentHash> {
+    let hex = name.strip_suffix(".bin")?;
+    let hash = ContentHash::from_hex(hex).ok()?;
     // Parsing also accepts uppercase, which storage never writes.
-    ContentHash::from_hex(hex).is_ok_and(|hash| hash.as_hex() == hex && hash.shard_dirs() == (ab.to_owned(), cd.to_owned()))
+    (hash.as_hex() == hex && hash.shard_dirs() == (ab.to_owned(), cd.to_owned())).then_some(hash)
 }
 
 /// Whether this can be the `<ab>` or `<cd>` of a [`blob_path`].
@@ -125,17 +124,18 @@ mod tests {
 
     #[test]
     fn blob_name_is_accepted_only_as_storage_writes_it() {
-        let path = blob_path(Path::new("raw"), 7, &ContentHash::compute(b"hello"));
+        let hash = ContentHash::compute(b"hello");
+        let path = blob_path(Path::new("raw"), 7, &hash);
         let name = path.file_name().unwrap().to_str().unwrap();
-        assert!(is_blob_name("2c", "f2", name));
+        assert_eq!(parse_blob_name("2c", "f2", name), Some(hash));
 
-        assert!(!is_blob_name("2c", "f3", name), "wrong folder");
-        assert!(!is_blob_name("2d", "f2", name), "wrong folder");
-        assert!(!is_blob_name("2c", "f2", &name.to_uppercase()));
-        assert!(!is_blob_name("2c", "f2", &name.replace("2cf", "2CF")));
-        assert!(!is_blob_name("2c", "f2", name.trim_end_matches(".bin")));
-        assert!(!is_blob_name("2c", "f2", &format!("{name}.bak")));
-        assert!(!is_blob_name("2c", "f2", &format!(".{name}.tmp")));
-        assert!(!is_blob_name("2c", "f2", "2cf2.bin"));
+        assert_eq!(parse_blob_name("2c", "f3", name), None, "wrong folder");
+        assert_eq!(parse_blob_name("2d", "f2", name), None, "wrong folder");
+        assert_eq!(parse_blob_name("2c", "f2", &name.to_uppercase()), None);
+        assert_eq!(parse_blob_name("2c", "f2", &name.replace("2cf", "2CF")), None);
+        assert_eq!(parse_blob_name("2c", "f2", name.trim_end_matches(".bin")), None);
+        assert_eq!(parse_blob_name("2c", "f2", &format!("{name}.bak")), None);
+        assert_eq!(parse_blob_name("2c", "f2", &format!(".{name}.tmp")), None);
+        assert_eq!(parse_blob_name("2c", "f2", "2cf2.bin"), None);
     }
 }

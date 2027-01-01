@@ -4,14 +4,12 @@ use chrono::{DateTime, Utc};
 use mail_parser::{MessageParser, MessagePart};
 use mk_core::{
     Error,
-    message::NamedAddress,
+    message::{NamedAddress, SENTINEL_FROM},
     types::{ContentHash, EmailAddress},
 };
 
 use crate::body::{Body, plain_text};
 
-/// Sentinel address used when a message has no parseable `From:` header.
-pub const SENTINEL_FROM: &str = "unknown@mailkeep.invalid";
 const SNIPPET_MAX_CHARS: usize = 200;
 
 /// One extracted attachment: decoded bytes + metadata. The handler writes the

@@ -12,3 +12,6 @@ pub use repository::{
 };
 pub use service::MessageService;
 pub(crate) use service::MessageServiceImpl;
+
+/// Recorded as the sender of a message that has no `From` address.
+pub const SENTINEL_FROM: &str = "unknown@mailkeep.invalid";

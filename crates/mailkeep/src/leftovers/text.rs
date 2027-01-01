@@ -10,6 +10,8 @@ use mk_core::{
     storage::{AccountFiles, UnexpectedItem},
 };
 
+use crate::text::{MAX_SHOWN, count, printable, size};
+
 pub(super) const QUESTION: &str = "\nIt can't be undone. Delete? [y/N] ";
 
 pub(super) const QUEUED: &str = "
@@ -22,10 +24,6 @@ pub(super) const DECLINED: &str = "\nNothing was changed.\n";
 const NO_RECORD: &str = "    This database has no record of this account. The database may be an older
     copy, or the storage may belong to another MailKeep.
 ";
-
-/// Most characters shown of a job's error or a file's name. Either can be as
-/// long as it likes.
-const MAX_SHOWN: usize = 200;
 
 /// Everything that was found.
 pub(super) fn list(leftovers: &Leftovers) -> String {
@@ -166,66 +164,6 @@ fn os_error_number(text: &str) -> Option<(usize, usize)> {
         let digits = number.bytes().take_while(u8::is_ascii_digit).count();
         (digits > 0 && number[digits..].starts_with(')')).then_some((start, start + START.len() + digits + 1))
     })
-}
-
-/// `text` on one line of at most about `limit` characters, with everything
-/// escaped that could garble a terminal: control and invisible characters, line
-/// breaks and marks that change the direction of text.
-///
-/// Leaves `\` alone, so text that is escaped already stays as it is.
-pub(super) fn printable(text: &str, limit: usize) -> String {
-    let mut shown = String::new();
-    let mut length = 0;
-    for c in text.chars() {
-        let escaped = match c {
-            '\\' | '\'' | '"' => c.to_string(),
-            _ => c.escape_debug().to_string(),
-        };
-        length += escaped.chars().count();
-        if length > limit {
-            shown.push('…');
-            break;
-        }
-        shown += &escaped;
-    }
-    shown
-}
-
-/// `1 message` or `12,408 messages`.
-fn count(number: u64, noun: &str) -> String {
-    let plural = if number == 1 { "" } else { "s" };
-    format!("{} {noun}{plural}", thousands(number))
-}
-
-fn thousands(number: u64) -> String {
-    let digits = number.to_string();
-    let mut text = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            text.push(',');
-        }
-        text.push(digit);
-    }
-    text
-}
-
-/// In the units that the web pages use: 1 KB is 1,000 bytes.
-fn size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1000 {
-        return format!("{bytes} B");
-    }
-    // In tenths, rounded, so that 999,999 bytes are 1.0 MB and not 1000.0 KB.
-    let mut unit_size = 1000_u128;
-    let mut tenths = 0;
-    for unit in UNITS {
-        tenths = (u128::from(bytes) * 10 + unit_size / 2) / unit_size;
-        if tenths < 10_000 {
-            return format!("{}.{} {unit}", tenths / 10, tenths % 10);
-        }
-        unit_size *= 1000;
-    }
-    format!("{}.{} TB", tenths / 10, tenths % 10)
 }
 
 #[cfg(test)]

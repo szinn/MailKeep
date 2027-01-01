@@ -23,6 +23,7 @@ use mk_core::{
     message::{MessageAttachmentRepository, MessageLocationRepository, MessageRepository},
     repository::{Repository, RepositoryService, RepositoryServiceBuilder},
     stats::StatsRepository,
+    storage::ExpectedFileRepository,
     unreadable::UnreadableMessageRepository,
     user::{UserRepository, UserSettingRepository},
 };
@@ -44,9 +45,9 @@ mod transaction;
 
 use crate::{
     adapters::{
-        account::AccountRepositoryAdapter, folder::FolderRepositoryAdapter, jobs::JobRepositoryAdapter, message::MessageRepositoryAdapter,
-        message_attachment::MessageAttachmentRepositoryAdapter, message_location::MessageLocationRepositoryAdapter, session::SessionRepositoryAdapter,
-        stats::StatsRepositoryAdapter, unreadable_message::UnreadableMessageRepositoryAdapter, user::UserRepositoryAdapter,
+        account::AccountRepositoryAdapter, expected_file::ExpectedFileRepositoryAdapter, folder::FolderRepositoryAdapter, jobs::JobRepositoryAdapter,
+        message::MessageRepositoryAdapter, message_attachment::MessageAttachmentRepositoryAdapter, message_location::MessageLocationRepositoryAdapter,
+        session::SessionRepositoryAdapter, stats::StatsRepositoryAdapter, unreadable_message::UnreadableMessageRepositoryAdapter, user::UserRepositoryAdapter,
         user_settings::UserSettingRepositoryAdapter,
     },
     migrations::Migrator,
@@ -191,6 +192,7 @@ fn repository_service(database: DatabaseConnection) -> Result<Arc<RepositoryServ
         .message_attachment_repository(Arc::new(MessageAttachmentRepositoryAdapter::new()) as Arc<dyn MessageAttachmentRepository>)
         .stats_repository(Arc::new(StatsRepositoryAdapter::new()) as Arc<dyn StatsRepository>)
         .unreadable_message_repository(Arc::new(UnreadableMessageRepositoryAdapter::new()) as Arc<dyn UnreadableMessageRepository>)
+        .expected_file_repository(Arc::new(ExpectedFileRepositoryAdapter::new()) as Arc<dyn ExpectedFileRepository>)
         .build()
         .map_err(|e| Error::Infrastructure(e.to_string()))?;
 

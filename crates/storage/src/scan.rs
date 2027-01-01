@@ -10,13 +10,14 @@ use async_trait::async_trait;
 use mk_core::{
     Error,
     storage::{AccountFiles, StorageScan, StorageScanService, UnexpectedItem},
+    types::ContentHash,
 };
 use tokio::{fs, task};
 
 use crate::{
     ATTACHMENTS_DIR, RAW_DIR, StorageOpenError, WRITE_TEST_FILE,
     atomic::TMP_RANDOM_LEN,
-    path::{is_blob_name, is_shard_name, parse_account_dir},
+    path::{is_shard_name, parse_account_dir, parse_blob_name},
 };
 
 /// Open existing storage at `data_dir` to list what it holds.
@@ -24,6 +25,14 @@ use crate::{
 /// Needs no key and creates nothing, so storage that isn't mounted is
 /// `StorageOpenError::NotFound`.
 pub async fn open_filesystem_storage_scan(data_dir: &Path) -> Result<Arc<dyn StorageScanService>, StorageOpenError> {
+    ensure_storage(data_dir).await?;
+    Ok(Arc::new(FilesystemStorageScan {
+        data_dir: data_dir.to_path_buf(),
+    }))
+}
+
+/// Fails unless `data_dir` has the two main folders. Creates nothing.
+pub(crate) async fn ensure_storage(data_dir: &Path) -> Result<(), StorageOpenError> {
     for name in [RAW_DIR, ATTACHMENTS_DIR] {
         let path = data_dir.join(name);
         let found = match fs::metadata(&path).await {
@@ -35,9 +44,7 @@ pub async fn open_filesystem_storage_scan(data_dir: &Path) -> Result<Arc<dyn Sto
             return Err(StorageOpenError::NotFound { path: data_dir.to_path_buf() });
         }
     }
-    Ok(Arc::new(FilesystemStorageScan {
-        data_dir: data_dir.to_path_buf(),
-    }))
+    Ok(())
 }
 
 struct FilesystemStorageScan {
@@ -67,10 +74,7 @@ type Counter = fn(&mut AccountFiles) -> &mut u64;
 
 /// Add what is under `<data_dir>/<root_name>` to `scan`.
 fn scan_root(data_dir: &Path, root_name: &str, counter: Counter, scan: &mut StorageScan) -> Result<(), Error> {
-    let root = Folder {
-        path: data_dir.join(root_name),
-        depth: 0,
-    };
+    let root = Folder::root(data_dir.join(root_name));
     root.read(|entry, file_type| {
         let name = entry.file_name();
         let account_id = parse_account_dir(&name);
@@ -79,7 +83,7 @@ fn scan_root(data_dir: &Path, root_name: &str, counter: Counter, scan: &mut Stor
         {
             // Kept only if the folder is still there after reading it.
             let mut files = scan.accounts.get(&account_id).cloned().unwrap_or_default();
-            if count_files(&root.child(&name), &mut Vec::new(), counter, &mut files)? {
+            if count_files(&root.child(&name), counter, &mut files)? {
                 scan.accounts.insert(account_id, files);
             }
         } else if name != WRITE_TEST_FILE || !file_type.is_file() {
@@ -94,34 +98,81 @@ fn scan_root(data_dir: &Path, root_name: &str, counter: Counter, scan: &mut Stor
     Ok(())
 }
 
-/// Add the content of an account's folder, or of the shard folder at `shards`
-/// inside it, to `files`. Returns `false` if the folder is gone.
-fn count_files(folder: &Folder, shards: &mut Vec<String>, counter: Counter, files: &mut AccountFiles) -> Result<bool, Error> {
-    folder.read(|entry, file_type| {
-        let name = entry.file_name();
-        let name = name.to_str().unwrap_or_default();
-        match shards.as_slice() {
-            [] | [_] if file_type.is_dir() && is_shard_name(name) => {
-                shards.push(name.to_owned());
-                count_files(&folder.child(&entry.file_name()), shards, counter, files)?;
-                shards.pop();
-            }
-            _ if file_type.is_dir() => count_other_folder(folder.child(&entry.file_name()), files)?,
-            [ab, cd] if file_type.is_file() && is_blob_name(ab, cd, name) => match entry.metadata().and_then(|m| Ok((m.len(), m.modified()?))) {
+/// Add the content of an account's folder to `files`. Returns `false` if the
+/// folder is gone.
+fn count_files(account: &Folder, counter: Counter, files: &mut AccountFiles) -> Result<bool, Error> {
+    walk_account(account, |folder, found| {
+        let (entry, item) = found.map_err(|e| folder.unreadable(&e))?;
+        match item {
+            AccountItem::Blob(_) => match entry.metadata().and_then(|m| Ok((m.len(), m.modified()?))) {
                 Ok((bytes, saved_at)) => {
                     *counter(files) += 1;
                     files.add_file(bytes, saved_at);
                 }
                 Err(e) => folder.unless_entry_gone(&e)?,
             },
-            [ab, cd] if file_type.is_file() && is_partly_written(ab, cd, name) => {
+            AccountItem::PartlyWritten(file_type) => {
                 if let Some(bytes) = folder.size(entry, file_type)? {
                     files.add_bytes(bytes);
                 }
             }
-            _ => count_other_item(folder, entry, file_type, files)?,
+            AccountItem::OtherFolder => count_other_folder(folder.child(&entry.file_name()), files)?,
+            AccountItem::Other(file_type) => count_other_item(folder, entry, file_type, files)?,
         }
         Ok(())
+    })
+}
+
+/// Something in an account's folder, other than the shard folders.
+pub(crate) enum AccountItem {
+    /// A message or attachment, by its name and place.
+    Blob(ContentHash),
+    PartlyWritten(FileType),
+    /// A folder that MailKeep didn't make. The walk doesn't enter it.
+    OtherFolder,
+    /// Anything else that MailKeep didn't put there, such as a link.
+    Other(FileType),
+}
+
+/// Call `visit` for each item in an account's folder and its shard folders,
+/// with the folder that it's in. Returns `false` if the account's folder is
+/// gone.
+///
+/// A folder that can't be read, or not completely, is an error for `visit`. The
+/// walk goes on unless `visit` fails.
+pub(crate) fn walk_account(account: &Folder, mut visit: impl FnMut(&Folder, io::Result<(&DirEntry, AccountItem)>) -> Result<(), Error>) -> Result<bool, Error> {
+    walk_shards(account, &mut Vec::new(), &mut visit)
+}
+
+/// The same for the folder at `shards` inside the account's folder.
+fn walk_shards(
+    folder: &Folder,
+    shards: &mut Vec<String>,
+    visit: &mut impl FnMut(&Folder, io::Result<(&DirEntry, AccountItem)>) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    folder.try_read(|found| {
+        let (entry, file_type) = match found {
+            Ok(found) => found,
+            Err(e) => return visit(folder, Err(e)),
+        };
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        let item = match shards.as_slice() {
+            [] | [_] if file_type.is_dir() && is_shard_name(name) => {
+                shards.push(name.to_owned());
+                walk_shards(&folder.child(&entry.file_name()), shards, visit)?;
+                shards.pop();
+                return Ok(());
+            }
+            _ if file_type.is_dir() => AccountItem::OtherFolder,
+            [ab, cd] if file_type.is_file() => match parse_blob_name(ab, cd, name) {
+                Some(hash) => AccountItem::Blob(hash),
+                None if is_partly_written(ab, cd, name) => AccountItem::PartlyWritten(file_type),
+                None => AccountItem::Other(file_type),
+            },
+            _ => AccountItem::Other(file_type),
+        };
+        visit(folder, Ok((entry, item)))
     })
 }
 
@@ -183,7 +234,7 @@ pub(crate) fn is_partly_written(ab: &str, cd: &str, name: &str) -> bool {
             Some((blob_name, random)) if is_tmp_random(random) => blob_name,
             _ => name,
         };
-        is_blob_name(ab, cd, blob_name)
+        parse_blob_name(ab, cd, blob_name).is_some()
     })
 }
 
@@ -192,15 +243,20 @@ fn is_tmp_random(text: &str) -> bool {
 }
 
 /// A folder to read: `raw/` or `attachments/`, or one at any depth below.
-struct Folder {
-    path: PathBuf,
+pub(crate) struct Folder {
+    pub(crate) path: PathBuf,
     /// How far below `raw/` or `attachments/` it is. Those two have 0, must
     /// exist and may be links.
     depth: usize,
 }
 
 impl Folder {
-    fn child(&self, name: &OsStr) -> Self {
+    /// `raw/` or `attachments/`.
+    pub(crate) fn root(path: PathBuf) -> Self {
+        Self { path, depth: 0 }
+    }
+
+    pub(crate) fn child(&self, name: &OsStr) -> Self {
         Self {
             path: self.path.join(name),
             depth: self.depth + 1,
@@ -225,25 +281,39 @@ impl Folder {
         }
     }
 
-    /// Call `visit` for each item. Returns `false` if the folder is gone.
+    /// Call `visit` for each item. Returns `false` if the folder is gone. Fails
+    /// if something can't be read.
+    pub(crate) fn read(&self, mut visit: impl FnMut(&DirEntry, FileType) -> Result<(), Error>) -> Result<bool, Error> {
+        self.try_read(|found| {
+            let (entry, file_type) = found.map_err(|e| self.unreadable(&e))?;
+            visit(entry, file_type)
+        })
+    }
+
+    /// The same, but what can't be read is an error for `visit`, which decides
+    /// whether to go on.
     ///
     /// The standard library can't open a folder without following a link, so
     /// this checks for links before opening it and again after reading it. A
-    /// folder that was swapped for a link fails the scan.
-    fn read(&self, mut visit: impl FnMut(&DirEntry, FileType) -> Result<(), Error>) -> Result<bool, Error> {
+    /// folder that was swapped for a link can't be read.
+    fn try_read(&self, mut visit: impl FnMut(io::Result<(&DirEntry, FileType)>) -> Result<(), Error>) -> Result<bool, Error> {
         let entries = match self.check_no_links().and_then(|()| self.path.read_dir()) {
             Ok(entries) => entries,
-            Err(e) => return self.unless_gone(&e).map(|()| false),
+            Err(e) if self.is_gone(&e) => return Ok(false),
+            Err(e) => return visit(Err(e)).map(|()| true),
         };
         for entry in entries {
             match entry.and_then(|entry| Ok((entry.file_type()?, entry))) {
-                Ok((file_type, entry)) => visit(&entry, file_type)?,
-                Err(e) => self.unless_entry_gone(&e)?,
+                Ok((file_type, entry)) => visit(Ok((&entry, file_type)))?,
+                // Whether the folder itself is gone is checked below.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => visit(Err(e))?,
             }
         }
         match self.check_no_links() {
             Ok(()) => Ok(true),
-            Err(e) => self.unless_gone(&e).map(|()| false),
+            Err(e) if self.is_gone(&e) => Ok(false),
+            Err(e) => visit(Err(e)).map(|()| true),
         }
     }
 
@@ -268,17 +338,14 @@ impl Folder {
         Err(self.unreadable(e))
     }
 
-    /// An error that names this folder, unless `e` says that it has
-    /// disappeared. `raw/` and `attachments/` themselves never may: that would
-    /// make every account look gone.
-    fn unless_gone(&self, e: &io::Error) -> Result<(), Error> {
-        if e.kind() == io::ErrorKind::NotFound && self.depth > 0 {
-            return Ok(());
-        }
-        Err(self.unreadable(e))
+    /// Whether `e` says that this folder has disappeared. `raw/` and
+    /// `attachments/` themselves never may: that would make every account look
+    /// gone.
+    fn is_gone(&self, e: &io::Error) -> bool {
+        e.kind() == io::ErrorKind::NotFound && self.depth > 0
     }
 
-    fn unreadable(&self, e: &io::Error) -> Error {
+    pub(crate) fn unreadable(&self, e: &io::Error) -> Error {
         Error::StorageUnavailable(format!("reading {}: {e}", self.path.display()))
     }
 }
@@ -308,7 +375,7 @@ mod tests {
         time::{Duration, Instant, UNIX_EPOCH},
     };
 
-    use mk_core::{storage::ACCEPT_FILE, types::ContentHash};
+    use mk_core::storage::ACCEPT_FILE;
     use tempfile::TempDir;
 
     use super::*;
@@ -779,10 +846,7 @@ mod tests {
 
     /// `raw/` in this storage.
     fn raw_folder(dir: &TempDir) -> Folder {
-        Folder {
-            path: dir.path().join("raw"),
-            depth: 0,
-        }
+        Folder::root(dir.path().join("raw"))
     }
 
     fn child(folder: &Folder, name: &str) -> Folder {

@@ -10,11 +10,23 @@
 //! `StorageSetupService` is what it needs from the adapter for that.
 //!
 //! `StorageScanService` only reports what is stored, and needs no key.
+//! `StorageCheckService` finds damaged and missing files. Neither can change
+//! anything. `ExpectedFileRepository` tells which files the database expects.
 
+mod check;
+mod expected;
 mod scan;
 mod service;
 mod startup;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use check::MockStorageCheckService;
+pub use check::{FileCheck, StorageCheckService, StoredFile, StoredFileKind, StoredFiles, UnreadableFolder};
+#[cfg(any(test, feature = "test-support"))]
+pub use expected::MockExpectedFileRepository;
+pub use expected::{
+    AttachmentDetails, ExpectedAccount, ExpectedAccounts, ExpectedFileRepository, HashPage, HashPosition, MessageDetails, QueuedMessage, QueuedPage,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use scan::MockStorageScanService;
 pub use scan::{AccountFiles, StorageScan, StorageScanService, UnexpectedItem};

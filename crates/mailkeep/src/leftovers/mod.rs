@@ -20,13 +20,15 @@ use mk_core::{
     Error, RepositoryError,
     account::{LeftoverService, create_leftover_service},
 };
-use mk_database::{DatabaseOpenError, open_existing_database};
-use mk_storage::{StorageOpenError, open_filesystem_storage_scan};
+use mk_database::open_existing_database;
+use mk_storage::open_filesystem_storage_scan;
 use rustix::termios::{QueueSelector, tcflush};
 
 use crate::{
     commands::LeftoversArgs,
     config::{DataPaths, database_url},
+    opening::{READ_ONLY, database_error, storage_error},
+    runtime::exit_code,
 };
 
 /// Where the answer to the question comes from.
@@ -84,15 +86,6 @@ impl Console<'_> {
         let answer = answer.strip_suffix(b"\r").unwrap_or(answer);
         Ok([&b"y"[..], b"yes"].iter().any(|yes| answer.eq_ignore_ascii_case(yes)))
     }
-
-    /// The exit code for `result`. Reports the error if it is one.
-    fn exit_code(&mut self, result: anyhow::Result<ExitCode>) -> ExitCode {
-        result.unwrap_or_else(|error| {
-            // If this can't be written either, only the exit code is left.
-            let _ = writeln!(self.errors, "Error: {}", text::printable(&format!("{error:#}"), usize::MAX));
-            ExitCode::FAILURE
-        })
-    }
 }
 
 pub async fn run(args: LeftoversArgs) -> ExitCode {
@@ -106,14 +99,14 @@ pub async fn run(args: LeftoversArgs) -> ExitCode {
     };
     match DataPaths::load().context("Cannot load configuration") {
         Ok(paths) => run_in(&args, &paths, &mut console).await,
-        Err(e) => console.exit_code(Err(e)),
+        Err(e) => exit_code(Err(e), console.errors),
     }
 }
 
 /// [`run`] with the given folders and console.
 pub async fn run_in(args: &LeftoversArgs, paths: &DataPaths, console: &mut Console<'_>) -> ExitCode {
     let result = list_or_delete(args, paths, console).await;
-    console.exit_code(result)
+    exit_code(result, console.errors)
 }
 
 async fn list_or_delete(args: &LeftoversArgs, paths: &DataPaths, console: &mut Console<'_>) -> anyhow::Result<ExitCode> {
@@ -172,30 +165,8 @@ fn queue_error(error: &Error) -> anyhow::Error {
     }
 }
 
-const READ_ONLY: &str = "The database is read-only. Run this as the same user as the server.";
-
-/// The adapters don't know what their settings are called.
-fn storage_error(error: &StorageOpenError) -> anyhow::Error {
-    match error {
-        StorageOpenError::NotFound { .. } => anyhow!("{error}. Check MAILKEEP__STORAGE_PATH and that it's mounted."),
-        StorageOpenError::Unreadable { .. } => anyhow!("Storage unavailable: {error}"),
-    }
-}
-
-fn database_error(error: &DatabaseOpenError) -> anyhow::Error {
-    match error {
-        DatabaseOpenError::NotFound { .. } | DatabaseOpenError::Empty { .. } | DatabaseOpenError::NotADatabase { .. } => {
-            anyhow!("{error}. Check MAILKEEP__METADATA_PATH.")
-        }
-        DatabaseOpenError::Unusable(RepositoryError::ReadOnly) => anyhow!("Couldn't open the database: {READ_ONLY}"),
-        DatabaseOpenError::DifferentVersion | DatabaseOpenError::Unusable(_) => anyhow!("{error}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use mk_core::{LeftoverRefusal, account::AccountToken};
 
     use super::{
@@ -305,7 +276,7 @@ mod tests {
             };
 
             let result = answer(&self.service, &args, &mut console).await;
-            let code = console.exit_code(result);
+            let code = exit_code(result, console.errors);
 
             Outcome {
                 code,
@@ -608,55 +579,5 @@ if it isn't running. Run \"mailkeep leftovers\" again to check.
 
         assert_eq!((outcome.code, outcome.errors.as_str()), (ExitCode::SUCCESS, ""));
         assert_eq!(outcome.queued, [FIRST]);
-    }
-
-    #[test]
-    fn errors_say_which_setting_to_check() {
-        let path = || PathBuf::from("/config/mailkeep.db");
-        let denied = || io::Error::from_raw_os_error(13);
-        let errors = [
-            database_error(&DatabaseOpenError::NotFound { path: path() }),
-            database_error(&DatabaseOpenError::Empty { path: path() }),
-            database_error(&DatabaseOpenError::NotADatabase { path: path() }),
-            database_error(&DatabaseOpenError::DifferentVersion),
-            database_error(&DatabaseOpenError::Unusable(RepositoryError::Busy("database is locked".into()))),
-            database_error(&DatabaseOpenError::Unusable(RepositoryError::ReadOnly)),
-            storage_error(&StorageOpenError::NotFound { path: "/library".into() }),
-            storage_error(&StorageOpenError::Unreadable {
-                path: "/library/raw".into(),
-                source: denied(),
-            }),
-        ];
-        let lines: Vec<_> = errors.iter().map(ToString::to_string).collect();
-        insta::assert_snapshot!(lines.join("\n"), @"
-        No database found at /config/mailkeep.db. Check MAILKEEP__METADATA_PATH.
-        The database at /config/mailkeep.db is empty. Check MAILKEEP__METADATA_PATH.
-        /config/mailkeep.db is not a database. Check MAILKEEP__METADATA_PATH.
-        The database is from a different version of MailKeep. Run the same version as the server.
-        Couldn't open the database: Database busy: database is locked
-        Couldn't open the database: The database is read-only. Run this as the same user as the server.
-        Storage not found at /library. Check MAILKEEP__STORAGE_PATH and that it's mounted.
-        Storage unavailable: checking storage directory /library/raw: Permission denied (os error 13)
-        ");
-    }
-
-    #[test]
-    fn an_error_is_one_line_without_control_characters() {
-        let mut errors = vec![];
-        let mut console = Console {
-            input: &mut Typed {
-                early: "",
-                late: "",
-                discard_fails: false,
-            },
-            output: &mut io::sink(),
-            errors: &mut errors,
-            is_terminal: false,
-        };
-
-        let code = console.exit_code(Err(anyhow!("bad\nfile \u{1b}[2J").context("Couldn't read")));
-
-        assert_eq!(code, ExitCode::FAILURE);
-        assert_eq!(String::from_utf8(errors).unwrap(), "Error: Couldn't read: bad\\nfile \\u{1b}[2J\n");
     }
 }

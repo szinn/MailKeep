@@ -43,6 +43,7 @@ async fn run_command() -> anyhow::Result<std::process::ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Leftovers(args) => Ok(mailkeep::leftovers::run(args).await),
+        Commands::Check => Ok(mailkeep::check::run().await),
     }
 }
 

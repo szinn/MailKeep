@@ -1,9 +1,12 @@
 //! The tokio runtime that a command runs on, and how it ends.
 
 use std::{
+    io::Write,
     process::{ExitCode, Termination},
     time::Duration,
 };
+
+use crate::text::printable;
 
 /// How long threads that are still busy when a command has returned may hold up
 /// the exit.
@@ -31,6 +34,15 @@ pub fn run<T: Termination>(command: impl Future<Output = T>, limit: Duration) ->
     exit_code
 }
 
+/// The exit code for a command's `result`. Reports the error if it is one.
+pub(crate) fn exit_code(result: anyhow::Result<ExitCode>, errors: &mut dyn Write) -> ExitCode {
+    result.unwrap_or_else(|error| {
+        // If this can't be written either, only the exit code is left.
+        let _ = writeln!(errors, "Error: {}", printable(&format!("{error:#}"), usize::MAX));
+        ExitCode::FAILURE
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -38,7 +50,19 @@ mod tests {
         time::Instant,
     };
 
+    use anyhow::anyhow;
+
     use super::*;
+
+    #[test]
+    fn an_error_is_one_line_without_control_characters() {
+        let mut errors = vec![];
+
+        let code = exit_code(Err(anyhow!("bad\nfile \u{1b}[2J").context("Couldn't read")), &mut errors);
+
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(String::from_utf8(errors).unwrap(), "Error: Couldn't read: bad\\nfile \\u{1b}[2J\n");
+    }
 
     /// How long a stalled thread stays busy unless it is released. Reached only
     /// if a test fails.

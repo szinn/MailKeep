@@ -1,4 +1,5 @@
 pub mod account;
+pub mod archive_check;
 pub mod auth;
 pub mod crash;
 pub mod crypto;

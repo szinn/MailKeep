@@ -90,3 +90,25 @@ wrong, and you could delete mail that is still in use:
   use `--delete` in this setup.
 - **A damaged or edited database:** if accounts are missing from it, they look deleted.
   Restore a backup of the database before you use `--delete`.
+
+## Checking stored mail
+
+To check that every stored message and attachment can still be read, run:
+
+```sh
+mailkeep check
+```
+
+With Docker:
+
+```sh
+docker exec -it <container> /app/mailkeep check
+```
+
+This changes nothing, and the server can keep running. It reads all stored mail, so it can take
+hours on a large archive. After an upgrade, wait until every account has synced, because
+MailKeep may repair some files by itself.
+
+Without Docker, run the command as the same user and with the same settings as the server,
+including `MAILKEEP__ENCRYPTION_SECRET`. The list can show senders and subjects from every
+account, so take care where you save it.

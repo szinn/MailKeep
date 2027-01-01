@@ -43,6 +43,14 @@ pub enum Commands {
         disable_version_flag = true
     )]
     Leftovers(LeftoversArgs),
+
+    #[command(
+        display_order = 40,
+        about = "Check stored mail for damaged and missing files",
+        help_template = CHECK_HELP,
+        disable_version_flag = true
+    )]
+    Check,
 }
 
 // A template and not `long_about`, with which clap would put each option's
@@ -59,6 +67,26 @@ here. Anything else is listed as unrecognized and left alone.
 {usage-heading} {usage}
 
 {all-args}";
+
+const CHECK_HELP: &str = "\
+Check that every stored message and attachment can be read, and list those
+that are damaged or missing.
+
+This repairs nothing and changes nothing. It's safe to run while the server is
+running. It reads all stored mail, so it can take hours on a large archive.
+Press Ctrl+C to stop and see what was found so far.
+
+Use the same settings as the server, including MAILKEEP__ENCRYPTION_SECRET.
+
+{usage-heading} {usage}
+
+{all-args}
+
+Exit codes:
+  0  No problems found
+  1  The check couldn't start or didn't finish
+  2  Wrong arguments
+  3  Problems found";
 
 #[derive(Debug, clap::Args)]
 pub struct ImapArgs {
@@ -164,6 +192,52 @@ mod tests {
     fn leftovers_is_in_the_command_list() {
         let help = CommandLine::try_parse_from(["mailkeep", "--help"]).unwrap_err().to_string();
         assert!(help.contains("\n  leftovers  List or delete mail left behind by deleted accounts\n"), "{help}");
+    }
+
+    #[test]
+    fn check_has_the_approved_help() {
+        for flag in ["--help", "-h"] {
+            let help = CommandLine::try_parse_from(["mailkeep", "check", flag]).unwrap_err();
+            assert_eq!(help.exit_code(), 0);
+            insta::allow_duplicates! {
+                insta::assert_snapshot!(help, @"
+                Check that every stored message and attachment can be read, and list those
+                that are damaged or missing.
+
+                This repairs nothing and changes nothing. It's safe to run while the server is
+                running. It reads all stored mail, so it can take hours on a large archive.
+                Press Ctrl+C to stop and see what was found so far.
+
+                Use the same settings as the server, including MAILKEEP__ENCRYPTION_SECRET.
+
+                Usage: mailkeep check
+
+                Options:
+                  -h, --help  Print help
+
+                Exit codes:
+                  0  No problems found
+                  1  The check couldn't start or didn't finish
+                  2  Wrong arguments
+                  3  Problems found
+                ");
+            }
+        }
+    }
+
+    #[test]
+    fn check_is_in_the_command_list() {
+        let help = CommandLine::try_parse_from(["mailkeep", "--help"]).unwrap_err().to_string();
+        assert!(help.contains("\n  check      Check stored mail for damaged and missing files\n"), "{help}");
+    }
+
+    #[test]
+    fn check_has_no_arguments() {
+        // A secret on the command line could be seen by other users.
+        for argument in ["all", "--repair", "--secret=x"] {
+            let error = CommandLine::try_parse_from(["mailkeep", "check", argument]).unwrap_err();
+            assert_eq!((error.kind(), error.exit_code()), (ErrorKind::UnknownArgument, 2), "{argument}");
+        }
     }
 
     #[test]

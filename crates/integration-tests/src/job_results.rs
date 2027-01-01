@@ -289,6 +289,7 @@ fn with_test_repository(repos: &RepositoryService, lost: Arc<AtomicBool>, failur
         .message_attachment_repository(repos.message_attachment_repository().clone())
         .stats_repository(repos.stats_repository().clone())
         .unreadable_message_repository(repos.unreadable_message_repository().clone())
+        .expected_file_repository(repos.expected_file_repository().clone())
         .build()
         .unwrap();
     Arc::new(repos)

@@ -6,10 +6,13 @@
 //! itself.
 //! `open_filesystem_storage_scan` opens existing storage to list what it holds,
 //! without a key and without changing anything.
+//! `open_filesystem_storage_check` opens it to find damaged and missing files,
+//! and changes nothing either.
 
 mod atomic;
 mod attachment;
 mod blob;
+mod check;
 mod error;
 mod health;
 mod path;
@@ -19,6 +22,7 @@ mod setup;
 
 use std::{path::Path, sync::Arc};
 
+pub use check::open_filesystem_storage_check;
 pub use error::StorageOpenError;
 use mk_core::{
     crypto::CipherService,

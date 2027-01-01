@@ -1,4 +1,6 @@
 #[cfg(feature = "server")]
+pub mod check;
+#[cfg(feature = "server")]
 pub mod commands;
 #[cfg(feature = "server")]
 pub mod config;
@@ -11,6 +13,10 @@ pub mod leftovers;
 #[cfg(feature = "server")]
 pub mod logging;
 #[cfg(feature = "server")]
+mod opening;
+#[cfg(feature = "server")]
 pub mod runtime;
 #[cfg(feature = "server")]
 pub mod storage;
+#[cfg(feature = "server")]
+mod text;

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-/// Errors from `open_filesystem_storage_scan`. Never crosses a core trait.
+/// Errors from `open_filesystem_storage_scan` and
+/// `open_filesystem_storage_check`. Never crosses a core trait.
 #[derive(thiserror::Error, Debug)]
 pub enum StorageOpenError {
     /// There is no storage at `path`: it, or a folder it must hold, is missing.

@@ -54,6 +54,28 @@ pub enum Error {
     #[error("Storage unavailable: {0}")]
     StorageUnavailable(String),
 
+    /// While storage was being checked, the folder for messages or attachments
+    /// disappeared. Holds its path.
+    #[error("Storage became unavailable during the check: storage directory {0} is missing")]
+    StorageLost(String),
+
+    /// None of the saved account passwords opens with the encryption secret, so
+    /// no stored file would either.
+    #[error(
+        "MAILKEEP__ENCRYPTION_SECRET is not the secret that this archive was saved with. Use the same secret as the server. Nothing was checked, and this \
+         doesn't mean that files are damaged."
+    )]
+    WrongEncryptionSecret,
+
+    /// None of the saved account passwords can be read, so it can't be told
+    /// whether the encryption secret is right.
+    #[error("No account's password could be read from the database, so the encryption secret couldn't be tested. Nothing was checked.")]
+    EncryptionSecretUntested,
+
+    /// Without any account, no stored file would be expected.
+    #[error("The database has no accounts, so it may be new or incomplete. Nothing was checked.")]
+    NoAccountsToCheck,
+
     /// At start, none of the messages looked for was in storage, which is
     /// probably not mounted.
     #[error(
@@ -144,11 +166,14 @@ impl Error {
             | Self::CredentialsDeserialize(_)
             | Self::Unimplemented(_)
             | Self::Cancelled
+            | Self::EncryptionSecretUntested
             | Self::JobCrashed(_) => ErrorKind::Internal,
-            Self::StorageUnavailable(_) | Self::KnownMailNotFound { .. } | Self::KnownMailUnreadable { .. } => ErrorKind::ServiceUnavailable,
+            Self::StorageUnavailable(_) | Self::StorageLost(_) | Self::KnownMailNotFound { .. } | Self::KnownMailUnreadable { .. } => {
+                ErrorKind::ServiceUnavailable
+            }
             Self::BlobNotFound { .. } | Self::FolderNotFound(_) | Self::FolderRowNotFound(_) | Self::AccountRowNotFound => ErrorKind::NotFound,
             Self::RepositoryError(e) => e.kind(),
-            Self::LeftoverRefusal(_) => ErrorKind::Conflict,
+            Self::LeftoverRefusal(_) | Self::WrongEncryptionSecret | Self::NoAccountsToCheck => ErrorKind::Conflict,
             Self::OutcomeUnknown(cause) => cause.kind(),
             Self::FrontendError(_) => ErrorKind::Internal,
             #[cfg(any(test, feature = "test-support"))]
@@ -165,7 +190,7 @@ impl Error {
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::RepositoryError(RepositoryError::Connection(_) | RepositoryError::Busy(_)) | Self::StorageUnavailable(_)
+            Self::RepositoryError(RepositoryError::Connection(_) | RepositoryError::Busy(_)) | Self::StorageUnavailable(_) | Self::StorageLost(_)
         )
     }
 }
@@ -296,6 +321,30 @@ mod tests {
     fn storage_unavailable_kind_is_service_unavailable() {
         let e = Error::StorageUnavailable("x".into());
         assert_eq!(e.kind(), ErrorKind::ServiceUnavailable);
+    }
+
+    #[test]
+    fn storage_lost_has_the_approved_wording() {
+        let e = Error::StorageLost("/library/raw".into());
+        assert_eq!(
+            e.to_string(),
+            "Storage became unavailable during the check: storage directory /library/raw is missing"
+        );
+        assert_eq!(e.kind(), ErrorKind::ServiceUnavailable);
+        assert!(e.is_transient());
+    }
+
+    #[test]
+    fn reasons_not_to_check_have_the_approved_wording() {
+        assert_eq!(
+            [Error::WrongEncryptionSecret, Error::NoAccountsToCheck, Error::EncryptionSecretUntested].map(|e| e.to_string()),
+            [
+                "MAILKEEP__ENCRYPTION_SECRET is not the secret that this archive was saved with. Use the same secret as the server. Nothing was checked, and \
+                 this doesn't mean that files are damaged.",
+                "The database has no accounts, so it may be new or incomplete. Nothing was checked.",
+                "No account's password could be read from the database, so the encryption secret couldn't be tested. Nothing was checked.",
+            ]
+        );
     }
 
     #[test]
