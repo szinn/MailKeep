@@ -3,14 +3,18 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use axum::{
     Router,
     body::Body,
-    extract::{Extension, Path},
+    extract::{Extension, Path, State},
     http::{HeaderMap, Method, Request, StatusCode, header},
+    middleware::{Next, from_fn_with_state},
     response::Response,
     routing::get,
 };
@@ -370,6 +374,9 @@ pub(crate) struct Hold {
 pub(crate) struct TestApp {
     pub(crate) router: Router,
     pub(crate) hold: Arc<Hold>,
+    /// Removes the next request's session from memory just before its handler
+    /// runs, as a parallel request whose load failed can do.
+    pub(crate) lose_next_session: Arc<AtomicBool>,
 }
 
 impl TestApp {
@@ -404,9 +411,17 @@ impl TestApp {
         if let Some(cell) = oidc_cell {
             router = router.merge(oidc_router()).layer(Extension(Arc::new(cell)));
         }
-        let router = router.layer(Extension(pool.core_services)).layer(Extension(hold.clone()));
+        let lose_next_session = Arc::new(AtomicBool::default());
+        let router = router
+            .layer(Extension(pool.core_services))
+            .layer(Extension(hold.clone()))
+            .layer(from_fn_with_state(lose_next_session.clone(), lose_session));
         let router = with_session_layers(router, store);
-        Self { router, hold }
+        Self {
+            router,
+            hold,
+            lose_next_session,
+        }
     }
 
     /// Sends a request and returns the session cookie and body it answers
@@ -463,6 +478,14 @@ impl TestApp {
     pub(crate) async fn try_login(&self, username: &str, password: &str) -> (StatusCode, String, String) {
         let args = serde_json::json!({ "username": username, "password": password });
         self.call_from("/api/v1/auth/login", None, args).await
+    }
+
+    /// Calls `logout` and returns its status, body and session cookie.
+    pub(crate) async fn try_sign_out(&self, cookie: &str) -> (StatusCode, String, String) {
+        let response = self.request(Method::PUT, "/api/v1/logout", Some(cookie), serde_json::json!({})).await;
+        let status = response.status();
+        let cookie = session_cookie(response.headers());
+        (status, body_text(response.into_body()).await, cookie)
     }
 
     /// Calls `change_initial_password` and returns its status, body and
@@ -569,6 +592,15 @@ async fn whoami(auth_session: AuthSession) -> String {
         .current_user
         .filter(Authentication::is_authenticated)
         .map_or_else(|| "anonymous".to_owned(), |user| user.username)
+}
+
+/// Runs inside the session layers, so the session has passed their checks.
+async fn lose_session(State(lose): State<Arc<AtomicBool>>, auth_session: AuthSession, request: Request<Body>, next: Next) -> Response {
+    if lose.swap(false, Ordering::Relaxed) {
+        let session = auth_session.session;
+        session.get_store().force_memory_remove_session(session.get_session_id()).unwrap();
+    }
+    next.run(request).await
 }
 
 async fn hold_open(Extension(hold): Extension<Arc<Hold>>) {

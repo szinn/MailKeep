@@ -1,7 +1,5 @@
 use dioxus::prelude::*;
 
-#[cfg(feature = "server")]
-use crate::server::AuthSession;
 use crate::{
     Route,
     components::{
@@ -10,6 +8,8 @@ use crate::{
         set_theme_preference,
     },
 };
+#[cfg(feature = "server")]
+use crate::{routes::server_helpers::to_server_err, server::AuthSession};
 
 #[get("/api/v1/user/is_admin", auth_session: axum::Extension<AuthSession>)]
 pub(crate) async fn get_is_admin() -> Result<bool, ServerFnError> {
@@ -23,7 +23,12 @@ pub(crate) async fn get_is_admin() -> Result<bool, ServerFnError> {
 #[put("/api/v1/logout", auth_session: axum::Extension<AuthSession>)]
 async fn logout() -> Result<(), ServerFnError> {
     auth_session.logout_user();
-    Ok(())
+    // `logout_user` only changes the session in memory, and does nothing if it
+    // is no longer there. Deleting the stored one works either way.
+    auth_session.session.database_remove_session().await.map_err(|e| {
+        tracing::error!(error = %e, "Couldn't delete the stored session of a user who signed out");
+        to_server_err(e)
+    })
 }
 
 /// Settings gear icon — only rendered for admin / super-admin users.
@@ -377,11 +382,16 @@ pub(crate) fn NavBar() -> Element {
     let navigator = use_navigator();
     let mut user_menu_open = use_signal(|| false);
     let mut show_about = use_signal(|| false);
+    let mut logout_failed = use_signal(|| false);
     let on_logout = move |_| {
         user_menu_open.set(false);
+        logout_failed.set(false);
         spawn(async move {
-            let _ = logout().await;
-            navigator.push(Route::LandingPage { login_failed: None });
+            if logout().await.is_ok() {
+                navigator.push(Route::LandingPage { login_failed: None });
+            } else {
+                logout_failed.set(true);
+            }
         });
     };
 
@@ -457,6 +467,33 @@ pub(crate) fn NavBar() -> Element {
                                 onclick: on_logout,
                                 "Logout"
                             }
+                        }
+                    }
+                }
+            }
+        }
+        if logout_failed() {
+            div {
+                class: "flex items-center justify-between gap-3 px-3 sm:px-6 py-3 bg-red-50 dark:bg-red-950 border-b border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-sm",
+                role: "alert",
+                "Couldn't sign you out, so you may still be signed in. Please try again in a moment."
+                button {
+                    class: "shrink-0 p-1 -m-1 hover:opacity-70 cursor-pointer",
+                    r#type: "button",
+                    title: "Close",
+                    aria_label: "Close",
+                    onclick: move |_| logout_failed.set(false),
+                    svg {
+                        class: "w-4 h-4",
+                        fill: "none",
+                        view_box: "0 0 24 24",
+                        stroke_width: "2",
+                        stroke: "currentColor",
+                        "aria-hidden": "true",
+                        path {
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            d: "M6 18 18 6M6 6l12 12",
                         }
                     }
                 }

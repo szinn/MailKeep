@@ -15,6 +15,20 @@ use tracing::{
 #[derive(Clone, Default)]
 pub(crate) struct Logs(pub(crate) Arc<Mutex<Vec<String>>>);
 
+impl Logs {
+    /// Collects the log lines of all threads, for the rest of the process.
+    /// Server functions run on threads of their own, where a subscriber set
+    /// with `set_default` doesn't see them.
+    ///
+    /// This works once per process, which is enough because nextest runs every
+    /// test in its own.
+    pub(crate) fn capture_all_threads() -> Self {
+        let logs = Self::default();
+        tracing::subscriber::set_global_default(logs.clone()).unwrap();
+        logs
+    }
+}
+
 struct Line(String);
 
 impl Visit for Line {

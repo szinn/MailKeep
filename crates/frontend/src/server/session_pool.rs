@@ -104,7 +104,8 @@ pub(crate) fn with_session_layers(app: Router, store: SessionStore<BackendSessio
 ///
 /// A request that is already past this check can still lose its session from
 /// memory to a parallel failed load. The stored one stays as it is, but signing
-/// out or in with that request then does nothing, although it reports success.
+/// in with that request then does nothing, although it reports success. Signing
+/// out still works, because it also deletes the stored session.
 async fn refuse_failed_load(session: Session<BackendSessionPool>, request: Request, next: Next) -> Response {
     if session.get::<bool>(LOAD_FAILED_SESSION_KEY).is_some() {
         // The only error is that a parallel request has already removed it.
@@ -367,7 +368,7 @@ impl HasPermission<BackendSessionPool> for AuthUser {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::{collections::HashSet, sync::atomic::Ordering};
 
     use axum::{
         body::Body,
@@ -1223,6 +1224,94 @@ mod tests {
         assert_eq!(pool.load(MADE_UP_ID, "sessions").await.unwrap(), None);
 
         assert_eq!(*logs.0.lock().unwrap(), Vec::<String>::new());
+    }
+
+    // ─── signing out ─────────────────────────────────────────────────────────
+
+    const FAILED_SIGN_OUT: &str =
+        "ERROR message=Couldn't delete the stored session of a user who signed out error=Database delete error Database busy: database is locked";
+
+    /// Asserts that Bob has no saved session and that `cookie` is anonymous,
+    /// also after a restart.
+    async fn assert_signed_out(db: &Arc<FakeDb>, app: &TestApp, cookie: &str) {
+        assert_eq!(db.session_ids(BOB), Vec::<String>::new());
+        // A new server first, because asking `app` could save the session.
+        assert_eq!(TestApp::start(db).await.whoami(cookie).await, "anonymous");
+        assert_eq!(app.whoami(cookie).await, "anonymous");
+    }
+
+    #[tokio::test]
+    async fn signing_out_gives_a_new_cookie_and_ends_the_old_session() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let old = app.sign_in(BOB).await;
+        assert_eq!(app.whoami(&old).await, "bob");
+
+        let (status, body, new) = app.try_sign_out(&old).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ne!(new, old);
+        assert_signed_out(&db, &app, &old).await;
+        assert_signed_out(&db, &app, &new).await;
+    }
+
+    #[tokio::test]
+    async fn signing_out_ends_a_session_that_is_gone_from_memory() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let bob = app.sign_in(BOB).await;
+        app.lose_next_session.store(true, Ordering::Relaxed);
+
+        let (status, body, _) = app.try_sign_out(&bob).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_signed_out(&db, &app, &bob).await;
+    }
+
+    #[tokio::test]
+    async fn failing_to_end_a_session_that_is_gone_from_memory_is_an_error() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let bob = app.sign_in(BOB).await;
+        let bob_id = bob.strip_prefix("session=").unwrap();
+        *db.fail_session_writes.lock().unwrap() = true;
+        app.lose_next_session.store(true, Ordering::Relaxed);
+        let logs = Logs::capture_all_threads();
+
+        let (status, body, _) = app.try_sign_out(&bob).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!body.contains(bob_id), "{body}");
+        let logs = logs.0.lock().unwrap().clone();
+        assert_eq!(logs, [FAILED_SIGN_OUT]);
+        assert!(!logs[0].contains(bob_id));
+        // Still signed in, as the page warns, so trying again must work.
+        *db.fail_session_writes.lock().unwrap() = false;
+        assert_eq!(app.whoami(&bob).await, "bob");
+        let (status, body, _) = app.try_sign_out(&bob).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_signed_out(&db, &app, &bob).await;
+    }
+
+    /// Here the library also tries to delete the session, after `logout` has
+    /// returned its error.
+    #[tokio::test]
+    async fn failing_to_end_a_session_in_memory_is_an_error_and_can_be_repeated() {
+        let db = Arc::new(FakeDb::default());
+        let app = TestApp::start(&db).await;
+        let bob = app.sign_in(BOB).await;
+        *db.fail_session_writes.lock().unwrap() = true;
+        let logs = Logs::capture_all_threads();
+
+        let response = app.request(Method::PUT, "/api/v1/logout", Some(&bob), serde_json::json!({})).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(*logs.0.lock().unwrap(), [FAILED_SIGN_OUT]);
+        *db.fail_session_writes.lock().unwrap() = false;
+        let (status, body, new) = app.try_sign_out(&bob).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ne!(new, bob);
+        assert_signed_out(&db, &app, &bob).await;
     }
 
     // ─── expired sessions ────────────────────────────────────────────────────
