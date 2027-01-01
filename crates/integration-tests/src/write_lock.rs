@@ -19,8 +19,8 @@ use mk_database::{create_repository_service, open_database};
 use secrecy::SecretString;
 use tokio::{sync::Barrier, time::timeout};
 
-/// axum_session treats a session it can't load as missing and saves an empty
-/// one over it, which signs the user out for good.
+/// A request whose session can't be loaded is refused with a 503, so these
+/// reads must not wait for the lock.
 #[tokio::test]
 async fn sessions_can_be_read_while_another_program_writes() {
     let dir = tempfile::tempdir().unwrap();

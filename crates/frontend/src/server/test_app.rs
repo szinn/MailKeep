@@ -14,8 +14,7 @@ use axum::{
     response::Response,
     routing::get,
 };
-use axum_session::SessionLayer;
-use axum_session_auth::{AuthSessionLayer, Authentication};
+use axum_session_auth::Authentication;
 use dioxus::server::{DioxusRouterExt, ServeConfig};
 use futures::future::BoxFuture;
 use mk_core::{
@@ -29,15 +28,15 @@ use mk_core::{
     user::{OidcIdentity, User, UserId, UserToken, repository::user::MockUserRepository},
 };
 use tokio::sync::Notify;
-use tower::{ServiceBuilder, ServiceExt};
+use tower::ServiceExt;
 
 use crate::{
     FrontendConfig, MailKeepFrontend,
     server::{
-        AuthSession, AuthUser, BackendSessionPool, OidcClientCell,
+        AuthSession, BackendSessionPool, OidcClientCell,
         fake_provider::{FakeProvider, config_for},
         oidc::oidc_router,
-        session_pool::{auth_config, start_session_store},
+        session_pool::{start_session_store, with_session_layers},
     },
 };
 
@@ -80,8 +79,11 @@ pub(crate) struct FakeDb {
     /// Makes saving and deleting a session fail, as when another program
     /// keeps the database locked.
     pub(crate) fail_session_writes: Mutex<bool>,
-    /// Makes loading a session fail in the same way.
-    pub(crate) fail_session_loads: Mutex<bool>,
+    /// How many of the next session loads fail in the same way.
+    pub(crate) failing_session_loads: Mutex<usize>,
+    /// Sessions whose stored values can't be read. As in the real repository,
+    /// these load as missing until they are saved again.
+    pub(crate) unreadable_sessions: Mutex<HashSet<String>>,
 }
 
 impl FakeDb {
@@ -181,13 +183,21 @@ impl FakeDb {
     }
 
     pub(crate) fn store(&self, session: NewSession) -> Session {
+        self.unreadable_sessions.lock().unwrap().remove(&session.id);
         self.rows.lock().unwrap().insert(session.id.clone(), session.clone());
         to_session(session)
     }
 
     async fn load(&self, id: String) -> Result<Option<Session>, Error> {
-        if *self.fail_session_loads.lock().unwrap() {
-            return Err(Error::RepositoryError(RepositoryError::Busy("database is locked".into())));
+        {
+            let mut failing = self.failing_session_loads.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(Error::RepositoryError(RepositoryError::Busy("database is locked".into())));
+            }
+        }
+        if self.unreadable_sessions.lock().unwrap().contains(&id) {
+            return Ok(None);
         }
         let row = self.rows.lock().unwrap().get(&id).cloned();
         let hook = self.after_load.lock().unwrap().take();
@@ -394,11 +404,8 @@ impl TestApp {
         if let Some(cell) = oidc_cell {
             router = router.merge(oidc_router()).layer(Extension(Arc::new(cell)));
         }
-        let router = router.layer(Extension(pool.core_services.clone())).layer(Extension(hold.clone())).layer(
-            ServiceBuilder::new()
-                .layer(SessionLayer::new(store))
-                .layer(AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(pool)).with_config(auth_config())),
-        );
+        let router = router.layer(Extension(pool.core_services)).layer(Extension(hold.clone()));
+        let router = with_session_layers(router, store);
         Self { router, hold }
     }
 

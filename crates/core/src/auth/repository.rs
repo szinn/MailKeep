@@ -10,6 +10,8 @@ use crate::{
 pub trait SessionRepository: Send + Sync {
     async fn count(&self, transaction: &dyn Transaction) -> Result<i64, Error>;
     async fn store(&self, transaction: &dyn Transaction, session: NewSession) -> Result<Session, Error>;
+    /// Returns the session, or `None` if there is none or its stored values
+    /// can't be read. Any other failure is an error.
     async fn load(&self, transaction: &dyn Transaction, id: &str) -> Result<Option<Session>, Error>;
     async fn delete_by_id(&self, transaction: &dyn Transaction, id: &str) -> Result<(), Error>;
     async fn exists(&self, transaction: &dyn Transaction, id: &str) -> Result<bool, Error>;

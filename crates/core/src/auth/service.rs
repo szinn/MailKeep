@@ -17,7 +17,8 @@ use crate::{
 pub trait AuthService: Send + Sync {
     async fn count(&self) -> Result<i64, Error>;
     async fn store(&self, session: NewSession) -> Result<Session, Error>;
-    /// Returns the session, or `None` if there is none or it has expired.
+    /// Returns the session, or `None` if there is none, it has expired or its
+    /// stored values can't be read.
     async fn load(&self, id: &str) -> Result<Option<Session>, Error>;
     async fn delete_by_id(&self, id: &str) -> Result<(), Error>;
     async fn exists(&self, id: &str) -> Result<bool, Error>;

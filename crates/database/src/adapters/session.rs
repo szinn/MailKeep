@@ -7,7 +7,7 @@ use mk_core::{
 };
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, Condition, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter, QuerySelect,
+    ColumnTrait, Condition, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, RuntimeErr,
     sea_query::{IntoCondition, OnConflict},
 };
 
@@ -34,6 +34,12 @@ impl SessionRepositoryAdapter {
     pub(crate) fn new() -> Self {
         Self
     }
+}
+
+/// Whether a query reached the row but couldn't decode one of its values.
+/// Trying again can't help then, unlike after other errors.
+fn is_unreadable_row(error: &DbErr) -> bool {
+    matches!(error, DbErr::Query(RuntimeErr::SqlxError(error)) if matches!(**error, sqlx::Error::ColumnDecode { .. }))
 }
 
 /// Deletes the sessions matching `condition` and returns their ids.
@@ -72,6 +78,16 @@ impl SessionRepository for SessionRepositoryAdapter {
     async fn store(&self, transaction: &dyn Transaction, session: NewSession) -> Result<Session, Error> {
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
 
+        // An update would keep an unreadable `created_at`.
+        match prelude::Sessions::find_by_id(&session.id).one(transaction).await {
+            Err(e) if is_unreadable_row(&e) => {
+                prelude::Sessions::delete_by_id(&session.id).exec(transaction).await.map_err(handle_dberr)?;
+            }
+            existing => {
+                existing.map_err(handle_dberr)?;
+            }
+        }
+
         let model = sessions::ActiveModel {
             id: Set(session.id.clone()),
             session: Set(session.session),
@@ -103,17 +119,20 @@ impl SessionRepository for SessionRepositoryAdapter {
     async fn load(&self, transaction: &dyn Transaction, id: &str) -> Result<Option<Session>, Error> {
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
 
-        Ok(prelude::Sessions::find_by_id(id).one(transaction).await.map_err(handle_dberr)?.map(Into::into))
+        match prelude::Sessions::find_by_id(id).one(transaction).await {
+            Err(e) if is_unreadable_row(&e) => {
+                tracing::error!(error = %e, "Couldn't read a stored session, so the user has to sign in again");
+                Ok(None)
+            }
+            session => Ok(session.map_err(handle_dberr)?.map(Into::into)),
+        }
     }
 
     async fn delete_by_id(&self, transaction: &dyn Transaction, id: &str) -> Result<(), Error> {
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
 
-        let existing = prelude::Sessions::find_by_id(id).one(transaction).await.map_err(handle_dberr)?;
-
-        if let Some(existing) = existing {
-            existing.delete(transaction).await.map_err(handle_dberr)?;
-        }
+        // Without loading the row first, which fails if it is unreadable.
+        prelude::Sessions::delete_by_id(id).exec(transaction).await.map_err(handle_dberr)?;
 
         Ok(())
     }
@@ -196,15 +215,24 @@ impl SessionRepository for SessionRepositoryAdapter {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        fmt::{Debug, Write},
+        sync::{Arc, Mutex},
+    };
 
     use chrono::{Duration, Utc};
     use mk_core::{
+        Error, RepositoryError,
         auth::NewSession,
         repository::{RepositoryService, Transaction},
         user::UserId,
     };
-    use sea_orm::{ActiveModelTrait, Database, EntityTrait, IntoActiveModel};
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Database, EntityTrait, IntoActiveModel};
+    use tracing::{
+        Event, Metadata, Subscriber,
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+    };
 
     use crate::{create_repository_service, transaction::TransactionImpl};
 
@@ -487,6 +515,150 @@ mod tests {
 
         svc.session_repository().store(&*tx, owned("sess-1", None)).await.unwrap();
         assert_eq!(stored_user_id(&*tx, "sess-1").await, None);
+    }
+
+    // ===================
+    // Tests: unreadable rows
+    // ===================
+
+    /// Columns with an SQL value that can't be read from them.
+    const UNREADABLE: [(&str, &str); 5] = [
+        ("session", "CAST(X'FF' AS TEXT)"),
+        ("expires_at", "'not a date'"),
+        ("expires_at", "CAST(X'FF' AS TEXT)"),
+        // Saving over a readable row keeps this column.
+        ("created_at", "'not a date'"),
+        ("user_id", "'not a number'"),
+    ];
+
+    async fn execute(tx: &dyn Transaction, sql: &str) {
+        TransactionImpl::get_db_transaction(tx).unwrap().execute_unprepared(sql).await.unwrap();
+    }
+
+    /// Stores a readable session "other" and the session "sess-1", of user 1,
+    /// with an unreadable `column`.
+    async fn store_unreadable(svc: &RepositoryService, tx: &dyn Transaction, column: &str, value: &str) {
+        for id in ["other", "sess-1"] {
+            svc.session_repository().store(tx, owned(id, Some(1))).await.unwrap();
+        }
+        execute(tx, &format!("UPDATE sessions SET {column} = {value} WHERE id = 'sess-1'")).await;
+    }
+
+    /// The ERROR lines of this crate, with their fields.
+    #[derive(Clone, Default)]
+    struct Errors(Arc<Mutex<Vec<String>>>);
+
+    struct Line(String);
+
+    impl Visit for Line {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            write!(self.0, "{field}={value:?} ").unwrap();
+        }
+    }
+
+    impl Subscriber for Errors {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target().starts_with("mk_") && *metadata.level() == tracing::Level::ERROR
+        }
+
+        fn event(&self, event: &Event<'_>) {
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+
+        // Spans aren't captured.
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[tokio::test]
+    async fn test_load_unreadable_is_missing_and_logged_without_its_id() {
+        for (column, value) in UNREADABLE {
+            let svc = setup().await;
+            let tx = svc.repository().begin().await.unwrap();
+            store_unreadable(&svc, &*tx, column, value).await;
+            let errors = Errors::default();
+            let _guard = tracing::subscriber::set_default(errors.clone());
+
+            let loaded = svc.session_repository().load(&*tx, "sess-1").await;
+
+            assert!(matches!(loaded, Ok(None)), "{column} = {value}: {loaded:?}");
+            let errors = errors.0.lock().unwrap();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].contains("message=Couldn't read a stored session, so the user has to sign in again "),
+                "{errors:?}"
+            );
+            // The cause names the column.
+            assert!(errors[0].contains(&format!("\"{column}\"")), "{errors:?}");
+            assert!(!errors[0].contains("sess-1"), "{errors:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_store_replaces_unreadable_completely() {
+        for (column, value) in UNREADABLE {
+            let svc = setup().await;
+            let tx = svc.repository().begin().await.unwrap();
+            store_unreadable(&svc, &*tx, column, value).await;
+            let start = Utc::now();
+            let expires_at = start + Duration::hours(2);
+            let session = NewSession::new("sess-1", "new data", expires_at).unwrap().with_user_id(Some(2));
+
+            let stored = svc.session_repository().store(&*tx, session).await.unwrap();
+
+            let loaded = svc.session_repository().load(&*tx, "sess-1").await.unwrap().unwrap();
+            for session in [stored, loaded] {
+                assert_eq!(session.session, "new data", "{column} = {value}");
+                assert_eq!(session.expires_at, expires_at, "{column} = {value}");
+                assert!(session.created_at >= start, "{column} = {value}");
+            }
+            assert_eq!(stored_user_id(&*tx, "sess-1").await, Some(2), "{column} = {value}");
+            assert!(svc.session_repository().load(&*tx, "other").await.unwrap().is_some());
+            assert_eq!(svc.session_repository().count(&*tx).await.unwrap(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_by_id_deletes_unreadable() {
+        for (column, value) in UNREADABLE {
+            let svc = setup().await;
+            let tx = svc.repository().begin().await.unwrap();
+            store_unreadable(&svc, &*tx, column, value).await;
+
+            svc.session_repository().delete_by_id(&*tx, "sess-1").await.unwrap();
+
+            assert_eq!(svc.session_repository().get_ids(&*tx).await.unwrap(), ["other"], "{column} = {value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_missing_table_is_still_an_error() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        execute(&*tx, "DROP TABLE sessions").await;
+        let repo = svc.session_repository();
+
+        for result in [
+            repo.load(&*tx, "sess-1").await.map(|_| ()),
+            repo.store(&*tx, owned("sess-1", None)).await.map(|_| ()),
+            repo.delete_by_id(&*tx, "sess-1").await,
+        ] {
+            assert!(
+                matches!(&result, Err(Error::RepositoryError(RepositoryError::Database(cause))) if cause.contains("no such table")),
+                "{result:?}"
+            );
+        }
     }
 
     // ===================

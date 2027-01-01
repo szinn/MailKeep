@@ -1,7 +1,14 @@
 use std::{fmt::Debug, sync::Arc};
 
-use axum_session::{DatabaseError, DatabasePool, SessionConfig, SessionError, SessionStore};
-use axum_session_auth::{AuthConfig, HasPermission};
+use axum::{
+    Router,
+    extract::Request,
+    http::StatusCode,
+    middleware::{Next, from_fn},
+    response::{IntoResponse, Response},
+};
+use axum_session::{DatabaseError, DatabasePool, Session, SessionConfig, SessionError, SessionLayer, SessionStore};
+use axum_session_auth::{AuthConfig, AuthSessionLayer, HasPermission};
 use chrono::DateTime;
 use mk_core::{
     CoreServices, Error,
@@ -23,6 +30,13 @@ const SESSION_LIFETIME: Duration = Duration::days(7);
 /// Session data key holding the signed-in user's id. `auth_config` sets it,
 /// and `session_user_id` reads it back.
 const USER_ID_SESSION_KEY: &str = "user_auth_session_id";
+
+/// Session data key that marks the empty session standing in for one that
+/// couldn't be loaded. Only `load` sets it, and `store` never saves it.
+const LOAD_FAILED_SESSION_KEY: &str = "mailkeep_load_failed";
+
+/// The answer to a request whose session couldn't be loaded.
+const LOAD_FAILED_MESSAGE: &str = "MailKeep can't reach its database right now. Please try again in a moment.";
 
 #[derive(Clone)]
 pub(crate) struct BackendSessionPool {
@@ -72,8 +86,51 @@ pub(crate) async fn start_session_store(pool: BackendSessionPool, base_url: &str
     Ok(store)
 }
 
+/// Adds the session layers to `app`. A request passes through `SessionLayer`
+/// first, then `refuse_failed_load`, then `AuthSessionLayer`.
+pub(crate) fn with_session_layers(app: Router, store: SessionStore<BackendSessionPool>) -> Router {
+    let auth_layer = AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(store.client.clone()).with_config(auth_config());
+    // The layer added last runs first.
+    app.layer(auth_layer).layer(from_fn(refuse_failed_load)).layer(SessionLayer::new(store))
+}
+
+/// Answers 503 if the session couldn't be loaded. Its stand-in is removed from
+/// memory, so that the library has nothing to save and the next request loads
+/// the session again.
+///
+/// A session that isn't in memory is refused too. The library has just put it
+/// there, so a parallel request has removed it, usually after a failed load.
+/// The visitor would look signed out, and signing in would do nothing.
+///
+/// A request that is already past this check can still lose its session from
+/// memory to a parallel failed load. The stored one stays as it is, but signing
+/// out or in with that request then does nothing, although it reports success.
+async fn refuse_failed_load(session: Session<BackendSessionPool>, request: Request, next: Next) -> Response {
+    if session.get::<bool>(LOAD_FAILED_SESSION_KEY).is_some() {
+        // The only error is that a parallel request has already removed it.
+        let _ = session.get_store().force_memory_remove_session(session.get_session_id());
+    } else if session.data_exists() {
+        // Checked after the mark, which a missing session doesn't have either.
+        // The other way round, one removed in between would get through.
+        return next.run(request).await;
+    }
+    (StatusCode::SERVICE_UNAVAILABLE, LOAD_FAILED_MESSAGE).into_response()
+}
+
+/// Returns the serialized stand-in for a session that couldn't be loaded.
+fn failed_load_session() -> String {
+    // Each value under `data` is itself a JSON-encoded string.
+    serde_json::json!({ "data": { LOAD_FAILED_SESSION_KEY: "true" }, "longterm": false }).to_string()
+}
+
+/// Returns whether a serialized session is the stand-in for one that couldn't
+/// be loaded.
+fn is_failed_load(session: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(session).is_ok_and(|session| session["data"].get(LOAD_FAILED_SESSION_KEY).is_some())
+}
+
 /// Configuration for the authentication layer.
-pub(crate) fn auth_config() -> AuthConfig<UserId> {
+fn auth_config() -> AuthConfig<UserId> {
     // The library's user cache is off so that role changes and deletions apply
     // on the next request. It keeps a user for 6 hours, renewed by every
     // request, and also remembers a failed `load_user` as "no user".
@@ -222,6 +279,11 @@ impl DatabasePool for BackendSessionPool {
     }
 
     async fn store(&self, id: &str, session: &str, expires: i64, _table_name: &str) -> Result<(), DatabaseError> {
+        // A parallel request can find the stand-in before it is removed. An
+        // error would answer that request with an empty 500.
+        if is_failed_load(session) {
+            return Ok(());
+        }
         let expires_at = DateTime::from_timestamp(expires, 0).ok_or_else(|| DatabaseError::GenericInsertError(format!("invalid timestamp: {expires}")))?;
         let new_session = NewSession::new(id, session, expires_at)
             .map_err(|e| DatabaseError::GenericInsertError(e.to_string()))?
@@ -235,14 +297,15 @@ impl DatabasePool for BackendSessionPool {
     }
 
     async fn load(&self, id: &str, _table_name: &str) -> Result<Option<String>, DatabaseError> {
-        self.core_services
-            .auth_service
-            .load(id)
-            .await
-            .map(|opt| opt.map(|s| s.session))
-            // The library drops this error and starts an empty session instead.
-            .inspect_err(|e| tracing::error!(error = %e, "Couldn't load a session, so the user may be signed out"))
-            .map_err(|e| DatabaseError::GenericSelectError(e.to_string()))
+        // The library would drop an error and save an empty session over the
+        // stored one.
+        Ok(self.core_services.auth_service.load(id).await.map_or_else(
+            |e| {
+                tracing::error!(error = %e, "Couldn't load a session");
+                Some(failed_load_session())
+            },
+            |session| session.map(|s| s.session),
+        ))
     }
 
     async fn delete_one_by_id(&self, id: &str, _table_name: &str) -> Result<(), DatabaseError> {
@@ -307,17 +370,20 @@ mod tests {
     use std::collections::HashSet;
 
     use axum::{
-        http::{Method, StatusCode, header},
-        response::Response,
+        body::Body,
+        http::{Method, header},
+        routing::get,
     };
     use mk_core::user::UserToken;
-    use tokio::task::JoinHandle;
+    use tokio::task::{JoinHandle, JoinSet};
+    use tower::ServiceExt;
 
     use super::*;
     use crate::{
         FrontendConfig,
         server::{
             captured_log::Logs,
+            health::with_health_routes,
             test_app::{ALICE, BOB, CAROL, DAVE, FakeDb, Hold, NEW_PASSWORD, PASSWORD, PASSWORD_HASH, TestApp, body_text, send, session_cookie, session_pool},
         },
     };
@@ -959,26 +1025,193 @@ mod tests {
 
     const MADE_UP_ID: &str = "made-up-session-id";
 
+    const UNAVAILABLE: &str = "MailKeep can't reach its database right now. Please try again in a moment.";
+
+    /// Signs Bob in and restarts, so that his session is saved but not in
+    /// memory. Returns the server, his cookie and the saved session.
+    async fn app_with_saved_bob(db: &Arc<FakeDb>) -> (TestApp, String, NewSession) {
+        let bob = TestApp::start(db).await.sign_in(BOB).await;
+        let app = TestApp::start(db).await;
+        let saved = db.rows.lock().unwrap().values().next().cloned().unwrap();
+        assert_eq!(saved.user_id, Some(BOB));
+        (app, bob, saved)
+    }
+
+    /// Asserts that `saved` is still the only saved session and has the same
+    /// data.
+    fn assert_still_saved(db: &FakeDb, saved: &NewSession) {
+        let rows = db.rows.lock().unwrap();
+        let rows: Vec<_> = rows.values().map(|row| (&row.id, &row.session, row.user_id)).collect();
+        assert_eq!(rows, [(&saved.id, &saved.session, saved.user_id)]);
+    }
+
+    async fn assert_unavailable(response: Response) {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(body_text(response.into_body()).await, UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn failed_load_answers_503_and_keeps_the_session() {
+        let db = Arc::new(FakeDb::default());
+        let (app, bob, saved) = app_with_saved_bob(&db).await;
+        *db.failing_session_loads.lock().unwrap() = 1;
+
+        let response = app.request(Method::GET, "/whoami", Some(&bob), serde_json::json!({})).await;
+
+        assert_still_saved(&db, &saved);
+        assert_eq!(session_cookie(response.headers()), bob);
+        assert_unavailable(response).await;
+        assert_eq!(app.whoami(&bob).await, "bob");
+        assert_still_saved(&db, &saved);
+    }
+
+    /// `axum_session` tries a failed save again after 10 seconds. It reads the
+    /// system clock, so this asks for the save instead of waiting.
+    #[tokio::test]
+    async fn failed_load_and_save_keep_the_session_when_it_is_saved_later() {
+        let db = Arc::new(FakeDb::default());
+        let (app, bob, saved) = app_with_saved_bob(&db).await;
+        *db.failing_session_loads.lock().unwrap() = 1;
+        *db.fail_session_writes.lock().unwrap() = true;
+
+        let response = app.request(Method::GET, "/whoami", Some(&bob), serde_json::json!({})).await;
+        *db.fail_session_writes.lock().unwrap() = false;
+        app.save(&bob).await;
+
+        assert_still_saved(&db, &saved);
+        assert_unavailable(response).await;
+        assert_eq!(app.whoami(&bob).await, "bob");
+    }
+
+    #[tokio::test]
+    async fn signing_in_during_a_failed_load_answers_503_and_keeps_the_session() {
+        let db = Arc::new(FakeDb::default());
+        let (app, bob, saved) = app_with_saved_bob(&db).await;
+        *db.failing_session_loads.lock().unwrap() = 1;
+
+        let args = serde_json::json!({ "username": "alice", "password": PASSWORD });
+        let response = app.request(Method::POST, "/api/v1/auth/login", Some(&bob), args).await;
+
+        assert_still_saved(&db, &saved);
+        assert_unavailable(response).await;
+        assert_eq!(app.whoami(&bob).await, "bob");
+    }
+
+    /// Which requests overlap differs from round to round, but no order may
+    /// change the saved session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_requests_with_failed_loads_keep_the_session() {
+        let db = Arc::new(FakeDb::default());
+        let (_, bob, saved) = app_with_saved_bob(&db).await;
+        let mut refused = 0;
+
+        for _ in 0..50 {
+            // Nothing is in memory at the start of a round.
+            let app = TestApp::start(&db).await;
+            *db.failing_session_loads.lock().unwrap() = 3;
+            let mut requests = JoinSet::new();
+            for _ in 0..12 {
+                let request = Request::get("/save").header(header::COOKIE, &bob).body(Body::empty()).unwrap();
+                requests.spawn(app.router.clone().oneshot(request));
+            }
+            let responses = requests.join_all().await;
+            *db.failing_session_loads.lock().unwrap() = 0;
+
+            assert_still_saved(&db, &saved);
+            assert_eq!(app.whoami(&bob).await, "bob");
+            refused += responses.iter().flatten().filter(|r| r.status() == StatusCode::SERVICE_UNAVAILABLE).count();
+        }
+        assert!(refused > 0);
+    }
+
+    #[tokio::test]
+    async fn unreadable_session_is_signed_out_and_can_sign_in_again() {
+        for visit_first in [true, false] {
+            let db = Arc::new(FakeDb::default());
+            let (app, old, saved) = app_with_saved_bob(&db).await;
+            db.unreadable_sessions.lock().unwrap().insert(saved.id);
+
+            if visit_first {
+                assert_eq!(app.whoami(&old).await, "anonymous");
+            }
+            let args = serde_json::json!({ "username": "bob", "password": PASSWORD });
+            let (status, body, new) = app.call_from("/api/v1/auth/login", Some(&old), args).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_session_renewed(&db, &app, BOB, &old, &new).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn visitors_without_a_session_and_healthz_work_while_loads_fail() {
+        let db = Arc::new(FakeDb::default());
+        let (app, bob, _) = app_with_saved_bob(&db).await;
+        *db.failing_session_loads.lock().unwrap() = usize::MAX;
+
+        assert_eq!(app.send("/whoami", None).await.1, "anonymous");
+        let alice = app.sign_in(ALICE).await;
+        assert_eq!(app.whoami(&alice).await, "alice");
+
+        let health = session_pool(&db).core_services.health_service.clone();
+        let router = with_health_routes(app.router, health);
+        for (path, status) in [("/healthz", StatusCode::OK), ("/whoami", StatusCode::SERVICE_UNAVAILABLE)] {
+            let request = Request::get(path).header(header::COOKIE, &bob).body(Body::empty()).unwrap();
+            assert_eq!(router.clone().oneshot(request).await.unwrap().status(), status, "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn failing_to_load_a_session_is_logged_without_its_id() {
         let db = Arc::new(FakeDb::default());
-        *db.fail_session_loads.lock().unwrap() = true;
+        *db.failing_session_loads.lock().unwrap() = 1;
         let pool = session_pool(&db);
         let logs = Logs::default();
         let _guard = tracing::subscriber::set_default(logs.clone());
 
-        let result = pool.load(MADE_UP_ID, "sessions").await;
+        // An error would be dropped by the library.
+        pool.load(MADE_UP_ID, "sessions").await.unwrap();
 
-        assert!(
-            matches!(&result, Err(DatabaseError::GenericSelectError(cause)) if cause == "Database busy: database is locked"),
-            "{result:?}"
-        );
         let logs = logs.0.lock().unwrap();
-        assert_eq!(
-            *logs,
-            ["ERROR message=Couldn't load a session, so the user may be signed out error=Database busy: database is locked"]
-        );
+        assert_eq!(*logs, ["ERROR message=Couldn't load a session error=Database busy: database is locked"]);
         assert!(!logs[0].contains(MADE_UP_ID));
+    }
+
+    /// When two loads fail together, one request can remove the stand-in that
+    /// both share before the other looks at it.
+    #[tokio::test]
+    async fn session_missing_from_memory_answers_503_without_running_the_handler() {
+        async fn evict(session: Session<BackendSessionPool>, request: Request, next: Next) -> Response {
+            evict_sessions(session.get_store(), &[session.get_session_id()]);
+            next.run(request).await
+        }
+
+        let pool = session_pool(&Arc::new(FakeDb::default()));
+        let store = start_session_store(pool, &FrontendConfig::default().base_url).await.unwrap();
+        let app = Router::new()
+            .route("/", get(async || panic!("the handler ran")))
+            .layer(from_fn(refuse_failed_load))
+            .layer(from_fn(evict))
+            .layer(SessionLayer::new(store));
+
+        let response = app.oneshot(Request::get("/").body(Body::empty()).unwrap()).await.unwrap();
+
+        assert_unavailable(response).await;
+    }
+
+    /// A parallel request, or the library's cleanup, can find the stand-in for
+    /// a session that failed to load and try to save it.
+    #[tokio::test]
+    async fn stand_in_for_a_failed_load_is_not_saved_and_reports_success() {
+        let db = Arc::new(FakeDb::default());
+        let (_, _, saved) = app_with_saved_bob(&db).await;
+        let pool = session_pool(&db);
+        *db.failing_session_loads.lock().unwrap() = 1;
+        let stand_in = pool.load(&saved.id, "sessions").await.unwrap().unwrap();
+
+        pool.store(&saved.id, &stand_in, saved.expires_at.timestamp(), "sessions").await.unwrap();
+
+        assert_still_saved(&db, &saved);
     }
 
     #[tokio::test]

@@ -5,10 +5,8 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderName, Request},
 };
-use axum_session::SessionLayer;
-use axum_session_auth::AuthSessionLayer;
 use dioxus::server::DioxusRouterExt;
-use mk_core::{CoreServices, user::UserId};
+use mk_core::CoreServices;
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemHandle};
 use tower::ServiceBuilder;
 use tower_http::{
@@ -60,7 +58,7 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
         }
 
         let x_request_id = HeaderName::from_static(REQUEST_ID_HEADER);
-        let session_store = session_pool::start_session_store(backend_pool.clone(), &self.config.base_url).await?;
+        let session_store = session_pool::start_session_store(backend_pool, &self.config.base_url).await?;
 
         let middleware = ServiceBuilder::new()
             .layer(CompressionLayer::new())
@@ -79,11 +77,7 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
                     request_id = ?request_id,
                 )
             }))
-            .layer(PropagateRequestIdLayer::new(x_request_id))
-            .layer(SessionLayer::new(session_store))
-            .layer(
-                AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(backend_pool)).with_config(session_pool::auth_config()),
-            );
+            .layer(PropagateRequestIdLayer::new(x_request_id));
 
         let frontend_config = Arc::new(self.config.clone());
 
@@ -103,8 +97,8 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
         let app_router = app_router
             .merge(events::events_router())
             .layer(Extension(core_services))
-            .layer(Extension(frontend_config))
-            .layer(middleware);
+            .layer(Extension(frontend_config));
+        let app_router = session_pool::with_session_layers(app_router, session_store).layer(middleware);
 
         let router = health::with_health_routes(app_router, self.core_services.health_service.clone());
 
